@@ -79,7 +79,7 @@ Android 配套应用位于 `android_app/`（Kotlin + Jetpack Compose Material 3�
 5. **实时多通道示波器 & RL 策略控制台**：支持冻结波形、一键导出 14 通道 CSV、在线切换 `chassis_actor (125D)` / `full_actor (145D)` 与 `MIT 阻抗 / 纯力矩` 模式，以及触发 Cortex-M7 DWT 微秒级推理基准测试。
 
 ### 编译方式
-- **Android APK（GitHub Actions 云端自动构建）**：推送分支或手动触发 `.github/workflows/android-app.yml`，云端自动运行协议/轴向解算/CAD 运动学单元测试并产出 `MC02-Balance-Companion-APK` 构建产物直接下载安装。
+- **Android APK（GitHub Actions 云端自动构建）**：推送分支或手动触发 `.github/workflows/android-app.yml`，云端自动运行协议/轴向解算/CAD 运动学单元测试、使用 `apksigner` 校验 v1/v2/v3 签名，并同时产出已签名 R8 优化版 `MC02-Balance-Companion-Release-APK`（推荐实车手机安装）与 `MC02-Balance-Companion-Debug-APK`（推送 `v*` 标签或勾选 `publish_release` 时还会自动发布至 GitHub Releases）。
 - **Pico 2 W 桥接固件 (`.uf2`)**：
   ```bash
   PICO_SDK_PATH=~/.local/opt/pico-sdk \
