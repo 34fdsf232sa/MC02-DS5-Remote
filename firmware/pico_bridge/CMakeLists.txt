@@ -11,7 +11,15 @@ if(NOT DEFINED BLUEPAD32_ROOT)
   set(BLUEPAD32_ROOT $ENV{BLUEPAD32_ROOT})
 endif()
 
-set(BTSTACK_ROOT ${PICO_SDK_PATH}/lib/btstack)
+if(EXISTS "${BLUEPAD32_ROOT}/external/btstack/src")
+  set(BTSTACK_ROOT ${BLUEPAD32_ROOT}/external/btstack)
+  set(PICO_BTSTACK_PATH ${BTSTACK_ROOT})
+  if(EXISTS "${BTSTACK_ROOT}/src/hci_event_builder.c")
+    set(BTSTACK_MISSING_SOURCES ${BTSTACK_ROOT}/src/hci_event_builder.c)
+  endif()
+else()
+  set(BTSTACK_ROOT ${PICO_SDK_PATH}/lib/btstack)
+endif()
 include($ENV{PICO_SDK_PATH}/external/pico_sdk_import.cmake)
 
 project(mc02_ds5_pico_bridge C CXX ASM)
@@ -22,6 +30,7 @@ pico_sdk_init()
 
 add_executable(${PROJECT_NAME}
   src/main.c
+  ${BTSTACK_MISSING_SOURCES}
 )
 
 target_include_directories(${PROJECT_NAME} PRIVATE

@@ -6,6 +6,7 @@
 #include <hardware/uart.h>
 #include <pico/cyw43_arch.h>
 #include <pico/stdlib.h>
+#include <stdio.h>
 #include <string.h>
 #include <uni.h>
 
@@ -20,6 +21,9 @@
 static uni_hid_device_t* g_active_dev = NULL;
 static ds5_cmd_frame_t g_latest_cmd;
 static uint8_t g_tx_seq = 0;
+static uint32_t g_tx_frames = 0;
+static uint32_t g_rx_fb_frames = 0;
+static uint32_t g_rx_fb_bytes = 0;
 static btstack_timer_source_t g_uart_timer;
 
 static int16_t clamp_i16(int32_t v, int16_t lo, int16_t hi) {
@@ -41,6 +45,7 @@ static void poll_mc02_feedback(void) {
 
   while (uart_is_readable(BRIDGE_UART_ID)) {
     uint8_t byte = (uint8_t)uart_getc(BRIDGE_UART_ID);
+    ++g_rx_fb_bytes;
     if (idx == 0 && byte != DS5_REMOTE_SOF0) continue;
     if (idx == 1 && byte != DS5_REMOTE_SOF1) {
       idx = (byte == DS5_REMOTE_SOF0) ? 1 : 0;
@@ -52,14 +57,17 @@ static void poll_mc02_feedback(void) {
       memcpy(&fb, rx_buf, sizeof(fb));
       idx = 0;
       uint16_t crc = ds5_crc16_ccitt(rx_buf, sizeof(fb) - sizeof(uint16_t));
-      if (fb.msg_type == DS5_MSG_FEEDBACK_DOWN && crc == fb.crc16 && g_active_dev != NULL) {
-        if (g_active_dev->report_parser.set_lightbar_color) {
-          g_active_dev->report_parser.set_lightbar_color(g_active_dev, fb.led_r, fb.led_g, fb.led_b);
-        }
-        if ((fb.rumble_weak > 0 || fb.rumble_strong > 0) &&
-            g_active_dev->report_parser.play_dual_rumble) {
-          g_active_dev->report_parser.play_dual_rumble(g_active_dev, 0, 120, fb.rumble_weak,
-                                                       fb.rumble_strong);
+      if (fb.msg_type == DS5_MSG_FEEDBACK_DOWN && crc == fb.crc16) {
+        ++g_rx_fb_frames;
+        if (g_active_dev != NULL) {
+          if (g_active_dev->report_parser.set_lightbar_color) {
+            g_active_dev->report_parser.set_lightbar_color(g_active_dev, fb.led_r, fb.led_g, fb.led_b);
+          }
+          if ((fb.rumble_weak > 0 || fb.rumble_strong > 0) &&
+              g_active_dev->report_parser.play_dual_rumble) {
+            g_active_dev->report_parser.play_dual_rumble(g_active_dev, 0, 120, fb.rumble_weak,
+                                                         fb.rumble_strong);
+          }
         }
       }
     }
@@ -78,7 +86,14 @@ static void uart_timer_handler(btstack_timer_source_t* ts) {
   tx.crc16 = ds5_crc16_ccitt((const uint8_t*)&tx, sizeof(tx) - sizeof(uint16_t));
 
   uart_write_blocking(BRIDGE_UART_ID, (const uint8_t*)&tx, sizeof(tx));
+  ++g_tx_frames;
   poll_mc02_feedback();
+
+  if ((g_tx_frames % 100u) == 0u) {
+    printf("[pico_bridge] tx=%lu rx_fb=%lu (rx_bytes=%lu) bt=%d\n",
+           (unsigned long)g_tx_frames, (unsigned long)g_rx_fb_frames,
+           (unsigned long)g_rx_fb_bytes, g_active_dev != NULL ? 1 : 0);
+  }
 
   btstack_run_loop_set_timer(ts, BRIDGE_TX_PERIOD_MS);
   btstack_run_loop_add_timer(ts);
