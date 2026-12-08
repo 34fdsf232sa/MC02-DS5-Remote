@@ -1,0 +1,74 @@
+name: Build MC02 Balance Android App
+
+on:
+  push:
+    branches:
+      - main
+      - "feat/**"
+      - "fix/**"
+    paths:
+      - "android_app/**"
+      - "protocol/**"
+      - ".github/workflows/android-app.yml"
+  pull_request:
+    paths:
+      - "android_app/**"
+      - "protocol/**"
+      - ".github/workflows/android-app.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  android-apk:
+    name: Unit Test & Build Android APK
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up JDK 21 (Temurin)
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "21"
+
+      - name: Accept Android SDK licenses
+        run: |
+          yes | "${ANDROID_HOME}/cmdline-tools/latest/bin/sdkmanager" --licenses > /dev/null || true
+
+      - name: Set up Gradle 8.11.1
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: "8.11.1"
+          cache-read-only: false
+
+      - name: Run protocol, IMU solver & CAD leg kinematics unit tests
+        working-directory: android_app
+        run: gradle testDebugUnitTest --stacktrace --no-daemon
+
+      - name: Assemble Debug APK
+        working-directory: android_app
+        run: |
+          gradle assembleDebug --stacktrace --no-daemon
+          cp app/build/outputs/apk/debug/app-debug.apk MC02-Balance-Companion-debug.apk
+          ls -lh MC02-Balance-Companion-debug.apk
+
+      - name: Upload Unit Test Reports
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: android-unit-test-reports
+          path: android_app/app/build/reports/tests/testDebugUnitTest/
+          if-no-files-found: ignore
+
+      - name: Upload MC02 Balance Companion APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: MC02-Balance-Companion-APK
+          path: android_app/MC02-Balance-Companion-debug.apk
+          if-no-files-found: error
+          retention-days: 30

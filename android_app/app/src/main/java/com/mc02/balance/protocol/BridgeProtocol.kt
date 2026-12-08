@@ -1,0 +1,613 @@
+package com.mc02.balance.protocol
+
+import java.nio.ByteBuffer
+import java.nio.ByteOrder
+import kotlin.math.asin
+import kotlin.math.atan2
+import kotlin.math.hypot
+import kotlin.math.roundToInt
+import kotlin.math.sqrt
+
+/**
+ * Binary wire protocol shared across DM-MC02 (STM32H723), Pico 2 W, and Android Companion App.
+ * Matches `protocol/include/ds5_remote/protocol.h` byte-for-byte (little-endian, CRC-16/CCITT-FALSE).
+ */
+object BridgeProtocol {
+    const val SOF0: Byte = 0xA5.toByte()
+    const val SOF1: Byte = 0x5A.toByte()
+    const val DEFAULT_WIFI_HOST = "192.168.4.1"
+    const val DEFAULT_BROADCAST_HOST = "192.168.4.255"
+    const val DEFAULT_UDP_PORT = 14550
+    const val MAX_FRAME_SIZE = 84
+
+    // Frame message types
+    const val MSG_CMD_UP = 0x01
+    const val MSG_APP_CMD_UP = 0x02
+    const val MSG_APP_HELLO = 0x03
+    const val MSG_FEEDBACK_DOWN = 0x81
+    const val MSG_TELEMETRY_DOWN = 0x82
+    const val MSG_ACK_DOWN = 0x83
+    const val MSG_BRIDGE_STATUS_DOWN = 0x84
+
+    // Fixed frame lengths in bytes
+    const val SIZE_CMD_UP = 22
+    const val SIZE_APP_CMD_UP = 28
+    const val SIZE_APP_HELLO = 8
+    const val SIZE_FEEDBACK_DOWN = 12
+    const val SIZE_TELEMETRY_DOWN = 84
+    const val SIZE_ACK_DOWN = 24
+    const val SIZE_BRIDGE_STATUS_DOWN = 36
+
+    // 0x02 App calibration & control command IDs
+    const val ACT_EMERGENCY_STOP = 0x01
+    const val ACT_PING_SENSORS = 0x02
+    const val ACT_CALIBRATE_IMU = 0x03
+    const val ACT_SET_IMU_AXIS_MAP = 0x04
+    const val ACT_ZERO_HIPS_NOMINAL = 0x05
+    const val ACT_ZERO_HIPS_PRESET = 0x06
+    const val ACT_SET_HIP_ZERO_CUSTOM = 0x07
+    const val ACT_SET_WHEEL_MAP = 0x08
+    const val ACT_SET_MODEL_AND_MIT = 0x09
+    const val ACT_SET_TORQUE_SCALE = 0x0A
+    const val ACT_SET_TELEOP_LIMITS = 0x0B
+    const val ACT_ARM_TELEOP = 0x0C
+    const val ACT_TIMED_RUN = 0x0D
+    const val ACT_RUN_BENCHMARK = 0x0E
+
+    // Pico 2 W local commands
+    const val ACT_PICO_RUMBLE_LED_TEST = 0x20
+    const val ACT_PICO_LOCK_DS5_MAC = 0x21
+    const val ACT_PICO_FORGET_BT_KEYS = 0x22
+
+    // 0x83 ACK status codes
+    const val ACK_OK = 0x00
+    const val ACK_ERR_ARMED = 0x01
+    const val ACK_ERR_SENSOR_OFFLINE = 0x02
+    const val ACK_ERR_INVALID_ARG = 0x03
+    const val ACK_ERR_NOT_STATIONARY = 0x04
+    const val ACK_ERR_UNSUPPORTED = 0x05
+
+    // 0x82 status_flags bitmasks
+    const val TLM_STATUS_ARMED = 1 shl 0
+    const val TLM_STATUS_HW_ENABLED = 1 shl 1
+    const val TLM_STATUS_IMU_ONLINE = 1 shl 2
+    const val TLM_STATUS_HIPS_ONLINE = 1 shl 3
+    const val TLM_STATUS_WHEELS_ONLINE = 1 shl 4
+    const val TLM_STATUS_DS5_ONLINE = 1 shl 5
+    const val TLM_STATUS_DS5_DEADMAN = 1 shl 6
+    const val TLM_STATUS_FULL_MODEL = 1 shl 7
+
+    // 0x82 config_flags bitmasks
+    const val TLM_CFG_PURE_TORQUE = 1 shl 0
+    const val TLM_CFG_WL_ESC_SHIFT = 1
+    const val TLM_CFG_WR_ESC_SHIFT = 3
+    const val TLM_CFG_WL_SIGN_NEG = 1 shl 5
+    const val TLM_CFG_WR_SIGN_NEG = 1 shl 6
+
+    // 0x84 bridge_flags bitmasks
+    const val BRIDGE_FLAG_BT_CONNECTED = 1 shl 0
+    const val BRIDGE_FLAG_DEADMAN_L1 = 1 shl 1
+    const val BRIDGE_FLAG_MC02_ALIVE = 1 shl 2
+    const val BRIDGE_FLAG_MAC_LOCKED = 1 shl 3
+    const val BRIDGE_FLAG_BLE_CONNECTED = 1 shl 4
+    const val BRIDGE_FLAG_WIFI_AP_UP = 1 shl 5
+
+    // DS5 buttons bitmasks
+    const val BTN_CROSS = 1 shl 0
+    const val BTN_CIRCLE = 1 shl 1
+    const val BTN_SQUARE = 1 shl 2
+    const val BTN_TRIANGLE = 1 shl 3
+    const val BTN_L1 = 1 shl 4
+    const val BTN_R1 = 1 shl 5
+    const val BTN_L2_DIG = 1 shl 6
+    const val BTN_R2_DIG = 1 shl 7
+    const val BTN_L3 = 1 shl 8
+    const val BTN_R3 = 1 shl 9
+    const val BTN_UP = 1 shl 10
+    const val BTN_DOWN = 1 shl 11
+    const val BTN_LEFT = 1 shl 12
+    const val BTN_RIGHT = 1 shl 13
+    const val BTN_CREATE = 1 shl 14
+    const val BTN_OPTIONS = 1 shl 15
+
+    val NOMINAL_HIPS_RAD = floatArrayOf(0.425f, -0.225f, 0.425f, -0.225f)
+    val PRESET_HIP_OFFSETS_RAD = floatArrayOf(0.1679f, -1.9874f, -0.1683f, 1.9870f)
+    val HIP_NAMES = arrayOf("LF 左前 (ID5)", "LR 左后 (ID3)", "RF 右前 (ID4)", "RR 右后 (ID2)")
+
+    fun expectedFrameSize(msgType: Int): Int = when (msgType and 0xFF) {
+        MSG_CMD_UP -> SIZE_CMD_UP
+        MSG_APP_CMD_UP -> SIZE_APP_CMD_UP
+        MSG_APP_HELLO -> SIZE_APP_HELLO
+        MSG_FEEDBACK_DOWN -> SIZE_FEEDBACK_DOWN
+        MSG_TELEMETRY_DOWN -> SIZE_TELEMETRY_DOWN
+        MSG_ACK_DOWN -> SIZE_ACK_DOWN
+        MSG_BRIDGE_STATUS_DOWN -> SIZE_BRIDGE_STATUS_DOWN
+        else -> 0
+    }
+
+    /**
+     * CRC-16/CCITT-FALSE (poly=0x1021, init=0xFFFF).
+     */
+    fun crc16Ccitt(data: ByteArray, offset: Int = 0, length: Int = data.size - offset): Int {
+        var crc = 0xFFFF
+        for (i in 0 until length) {
+            val b = data[offset + i].toInt() and 0xFF
+            crc = crc xor (b shl 8)
+            for (bit in 0 until 8) {
+                crc = if ((crc and 0x8000) != 0) {
+                    ((crc shl 1) xor 0x1021) and 0xFFFF
+                } else {
+                    (crc shl 1) and 0xFFFF
+                }
+            }
+        }
+        return crc
+    }
+
+    fun encodeAppHello(seq: Int, subscribeTelemetry: Boolean = true): ByteArray {
+        val buf = ByteBuffer.allocate(SIZE_APP_HELLO).order(ByteOrder.LITTLE_ENDIAN)
+        buf.put(SOF0)
+        buf.put(SOF1)
+        buf.put(MSG_APP_HELLO.toByte())
+        buf.put((seq and 0xFF).toByte())
+        buf.put((if (subscribeTelemetry) 0x01 else 0x00).toByte())
+        buf.put(0)
+        val raw = buf.array()
+        val crc = crc16Ccitt(raw, 0, SIZE_APP_HELLO - 2)
+        buf.putShort(crc.toShort())
+        return raw
+    }
+
+    fun encodeAppCommand(
+        seq: Int,
+        cmdId: Int,
+        argU8: Int = 0,
+        argI16: IntArray = IntArray(4),
+        argF32: FloatArray = FloatArray(3)
+    ): ByteArray {
+        val buf = ByteBuffer.allocate(SIZE_APP_CMD_UP).order(ByteOrder.LITTLE_ENDIAN)
+        buf.put(SOF0)
+        buf.put(SOF1)
+        buf.put(MSG_APP_CMD_UP.toByte())
+        buf.put((seq and 0xFF).toByte())
+        buf.put((cmdId and 0xFF).toByte())
+        buf.put((argU8 and 0xFF).toByte())
+        for (i in 0 until 4) {
+            val v = if (i < argI16.size) argI16[i].coerceIn(-32768, 32767) else 0
+            buf.putShort(v.toShort())
+        }
+        for (i in 0 until 3) {
+            val v = if (i < argF32.size) argF32[i] else 0f
+            buf.putFloat(v)
+        }
+        val raw = buf.array()
+        val crc = crc16Ccitt(raw, 0, SIZE_APP_CMD_UP - 2)
+        buf.putShort(crc.toShort())
+        return raw
+    }
+
+    fun rlModeName(mode: Int): String = when (mode) {
+        0 -> "Disabled (安全锁定)"
+        1 -> "SoftStart (缓启动)"
+        2 -> "Active (闭环平衡)"
+        3 -> "Fault (故障保护)"
+        else -> "Unknown($mode)"
+    }
+
+    fun rlFaultName(fault: Int): String = when (fault) {
+        0 -> "无故障"
+        1 -> "IMU 超时离线"
+        2 -> "髋关节超时离线"
+        3 -> "驱动轮超时离线"
+        4 -> "机身倾角超限"
+        5 -> "髋角行程/差角超限"
+        6 -> "神经网络推理异常"
+        else -> "未知故障($fault)"
+    }
+
+    fun ackStatusMessage(status: Int): String = when (status) {
+        ACK_OK -> "执行成功"
+        ACK_ERR_ARMED -> "底盘处于解锁态，请先点击【急停 / 锁定】后再执行校准"
+        ACK_ERR_SENSOR_OFFLINE -> "关键传感器或电机无反馈，请检查 CAN / 24V 供电"
+        ACK_ERR_INVALID_ARG -> "参数越界或格式非法"
+        ACK_ERR_NOT_STATIONARY -> "采样期间检测到车身晃动，请保持底盘完全静止后重试"
+        ACK_ERR_UNSUPPORTED -> "目标固件不支持该指令"
+        else -> "未知应答状态 ($status)"
+    }
+
+    fun cmdName(cmdId: Int): String = when (cmdId) {
+        ACT_EMERGENCY_STOP -> "紧急停机"
+        ACT_PING_SENSORS -> "总线零增益体检"
+        ACT_CALIBRATE_IMU -> "IMU 静止水平校准"
+        ACT_SET_IMU_AXIS_MAP -> "写入 IMU 轴向映射"
+        ACT_ZERO_HIPS_NOMINAL -> "捕获四髋站姿零点"
+        ACT_ZERO_HIPS_PRESET -> "应用预设/原始零点"
+        ACT_SET_HIP_ZERO_CUSTOM -> "微调写入四髋零点"
+        ACT_SET_WHEEL_MAP -> "更新双轮电调映射"
+        ACT_SET_MODEL_AND_MIT -> "切换策略模型 / MIT 模式"
+        ACT_SET_TORQUE_SCALE -> "更新力矩安全总增益"
+        ACT_SET_TELEOP_LIMITS -> "更新遥控速度/高度限幅"
+        ACT_ARM_TELEOP -> "切换遥控解锁状态"
+        ACT_TIMED_RUN -> "吊架定时平衡试运行"
+        ACT_RUN_BENCHMARK -> "Cortex-M7 推理基准测试"
+        ACT_PICO_RUMBLE_LED_TEST -> "手柄灯条与震动测试"
+        ACT_PICO_LOCK_DS5_MAC -> "手柄蓝牙 MAC 白名单绑定"
+        ACT_PICO_FORGET_BT_KEYS -> "清除 Pico 蓝牙配对密钥"
+        else -> "指令 0x${cmdId.toString(16).uppercase()}"
+    }
+
+    fun decodeTelemetry(raw: ByteArray, offset: Int = 0): TelemetryFrame? {
+        if (raw.size - offset < SIZE_TELEMETRY_DOWN) return null
+        if (raw[offset] != SOF0 || raw[offset + 1] != SOF1) return null
+        if ((raw[offset + 2].toInt() and 0xFF) != MSG_TELEMETRY_DOWN) return null
+
+        val buf = ByteBuffer.wrap(raw, offset, SIZE_TELEMETRY_DOWN).order(ByteOrder.LITTLE_ENDIAN)
+        val wireCrc = buf.getShort(SIZE_TELEMETRY_DOWN - 2).toInt() and 0xFFFF
+        if (wireCrc != crc16Ccitt(raw, offset, SIZE_TELEMETRY_DOWN - 2)) return null
+
+        buf.position(3)
+        val seq = buf.get().toInt() and 0xFF
+        val uptimeMs = buf.int.toLong() and 0xFFFFFFFFL
+        val rlMode = buf.get().toInt() and 0xFF
+        val rlFault = buf.get().toInt() and 0xFF
+        val statusFlags = buf.get().toInt() and 0xFF
+        val configFlags = buf.get().toInt() and 0xFF
+
+        val qwRaw = buf.short / 32767f
+        val qxRaw = buf.short / 32767f
+        val qyRaw = buf.short / 32767f
+        val qzRaw = buf.short / 32767f
+        val qNorm = sqrt(qwRaw * qwRaw + qxRaw * qxRaw + qyRaw * qyRaw + qzRaw * qzRaw)
+            .let { if (it > 1e-4f) it else 1f }
+        val qw = qwRaw / qNorm
+        val qx = qxRaw / qNorm
+        val qy = qyRaw / qNorm
+        val qz = qzRaw / qNorm
+
+        val gyro = FloatArray(3) { buf.short * 0.001f }
+        val acc = FloatArray(3) { buf.short * 0.01f }
+        val qHip = FloatArray(4) { buf.short * 0.001f }
+        val pHipRaw = FloatArray(4) { buf.short * 0.001f }
+        val tauHip = FloatArray(4) { buf.short * 0.01f }
+        val dqWheel = FloatArray(2) { buf.short * 0.01f }
+        val tauWheel = FloatArray(2) { buf.short * 0.001f }
+
+        val cmdVx = buf.short * 0.001f
+        val cmdWz = buf.short * 0.001f
+        val cmdDz = buf.short * 0.0001f
+        val torqueScalePct = buf.get().toInt() and 0xFF
+        val imuAxisCode = buf.get().toInt() and 0xFF
+        val loopHz = buf.short.toInt() and 0xFFFF
+        val inferLastUs = buf.short.toInt() and 0xFFFF
+        val inferMaxUs = buf.short.toInt() and 0xFFFF
+        val motorOnlineMask = buf.get().toInt() and 0xFF
+        val maxMotorTempC = buf.get().toInt() and 0xFF
+        val ds5Battery = buf.get().toInt() and 0xFF
+        val linkMeta = buf.get().toInt() and 0xFF
+
+        // ZYX Euler angles & UpInBody matching control::MahonyAhrs
+        val upX = 2f * (qx * qz - qw * qy)
+        val upY = 2f * (qy * qz + qw * qx)
+        val upZ = 1f - 2f * (qx * qx + qy * qy)
+
+        val sinp = (-upX).coerceIn(-1f, 1f)
+        val pitchRad = asin(sinp)
+        val rollRad = atan2(upY, upZ)
+        val yawRad = atan2(
+            2f * (qw * qz + qx * qy),
+            1f - 2f * (qy * qy + qz * qz)
+        )
+
+        val leftWheelEsc = ((configFlags shr TLM_CFG_WL_ESC_SHIFT) and 0x03) + 1
+        val rightWheelEsc = ((configFlags shr TLM_CFG_WR_ESC_SHIFT) and 0x03) + 1
+        val leftWheelSign = if ((configFlags and TLM_CFG_WL_SIGN_NEG) != 0) -1 else 1
+        val rightWheelSign = if ((configFlags and TLM_CFG_WR_SIGN_NEG) != 0) -1 else 1
+
+        return TelemetryFrame(
+            seq = seq,
+            uptimeMs = uptimeMs,
+            rlMode = rlMode,
+            rlFault = rlFault,
+            statusFlags = statusFlags,
+            configFlags = configFlags,
+            qw = qw,
+            qx = qx,
+            qy = qy,
+            qz = qz,
+            rollDeg = Math.toDegrees(rollRad.toDouble()).toFloat(),
+            pitchDeg = Math.toDegrees(pitchRad.toDouble()).toFloat(),
+            yawDeg = Math.toDegrees(yawRad.toDouble()).toFloat(),
+            upInBody = floatArrayOf(upX, upY, upZ),
+            gyroRadS = gyro,
+            accMps2 = acc,
+            qHipRad = qHip,
+            pHipRawRad = pHipRaw,
+            tauHipNm = tauHip,
+            dqWheelRadS = dqWheel,
+            tauWheelNm = tauWheel,
+            cmdVxMps = cmdVx,
+            cmdWzRadS = cmdWz,
+            cmdDzM = cmdDz,
+            torqueScalePct = torqueScalePct,
+            imuAxisCode = imuAxisCode,
+            loopHz = loopHz,
+            inferLastUs = inferLastUs,
+            inferMaxUs = inferMaxUs,
+            motorOnlineMask = motorOnlineMask,
+            maxMotorTempC = maxMotorTempC,
+            ds5Battery = ds5Battery,
+            linkMeta = linkMeta,
+            leftWheelEscId = leftWheelEsc,
+            rightWheelEscId = rightWheelEsc,
+            leftWheelSign = leftWheelSign,
+            rightWheelSign = rightWheelSign
+        )
+    }
+
+    fun decodeAck(raw: ByteArray, offset: Int = 0): AckFrame? {
+        if (raw.size - offset < SIZE_ACK_DOWN) return null
+        if (raw[offset] != SOF0 || raw[offset + 1] != SOF1) return null
+        if ((raw[offset + 2].toInt() and 0xFF) != MSG_ACK_DOWN) return null
+
+        val buf = ByteBuffer.wrap(raw, offset, SIZE_ACK_DOWN).order(ByteOrder.LITTLE_ENDIAN)
+        val wireCrc = buf.getShort(SIZE_ACK_DOWN - 2).toInt() and 0xFFFF
+        if (wireCrc != crc16Ccitt(raw, offset, SIZE_ACK_DOWN - 2)) return null
+
+        buf.position(3)
+        val seq = buf.get().toInt() and 0xFF
+        val cmdId = buf.get().toInt() and 0xFF
+        val status = buf.get().toInt() and 0xFF
+        val results = IntArray(4) { buf.short.toInt() }
+        val detail = buf.int.toLong() and 0xFFFFFFFFL
+        return AckFrame(seq = seq, cmdId = cmdId, status = status, resultI16 = results, detailU32 = detail)
+    }
+
+    fun decodeBridgeStatus(raw: ByteArray, offset: Int = 0): BridgeStatusFrame? {
+        if (raw.size - offset < SIZE_BRIDGE_STATUS_DOWN) return null
+        if (raw[offset] != SOF0 || raw[offset + 1] != SOF1) return null
+        if ((raw[offset + 2].toInt() and 0xFF) != MSG_BRIDGE_STATUS_DOWN) return null
+
+        val buf = ByteBuffer.wrap(raw, offset, SIZE_BRIDGE_STATUS_DOWN).order(ByteOrder.LITTLE_ENDIAN)
+        val wireCrc = buf.getShort(SIZE_BRIDGE_STATUS_DOWN - 2).toInt() and 0xFFFF
+        if (wireCrc != crc16Ccitt(raw, offset, SIZE_BRIDGE_STATUS_DOWN - 2)) return null
+
+        buf.position(3)
+        val seq = buf.get().toInt() and 0xFF
+        val picoUptimeMs = buf.int.toLong() and 0xFFFFFFFFL
+        val bridgeFlags = buf.get().toInt() and 0xFF
+        val ds5Battery = buf.get().toInt() and 0xFF
+        val macBytes = ByteArray(6)
+        buf.get(macBytes)
+        val allZeroMac = macBytes.all { it.toInt() == 0 }
+        val macStr = if (allZeroMac) {
+            "未绑定"
+        } else {
+            macBytes.joinToString(":") { "%02X".format(it.toInt() and 0xFF) }
+        }
+        val lx = (buf.short / 512f).coerceIn(-1f, 1f)
+        val ly = (buf.short / 512f).coerceIn(-1f, 1f)
+        val rx = (buf.short / 512f).coerceIn(-1f, 1f)
+        val ry = (buf.short / 512f).coerceIn(-1f, 1f)
+        val l2 = ((buf.short.toInt() and 0xFFFF) / 1023f).coerceIn(0f, 1f)
+        val r2 = ((buf.short.toInt() and 0xFFFF) / 1023f).coerceIn(0f, 1f)
+        val buttons = buf.short.toInt() and 0xFFFF
+        val mc02RxLo = buf.short.toInt() and 0xFFFF
+        val uartTxLo = buf.short.toInt() and 0xFFFF
+
+        return BridgeStatusFrame(
+            seq = seq,
+            picoUptimeMs = picoUptimeMs,
+            bridgeFlags = bridgeFlags,
+            ds5Battery = ds5Battery,
+            ds5Mac = macStr,
+            lx = lx,
+            ly = ly,
+            rx = rx,
+            ry = ry,
+            l2 = l2,
+            r2 = r2,
+            buttons = buttons,
+            mc02RxFramesLo = mc02RxLo,
+            uartTxFramesLo = uartTxLo
+        )
+    }
+}
+
+sealed interface ParsedDownlinkFrame
+data class TelemetryFrame(
+    val seq: Int = 0,
+    val uptimeMs: Long = 0L,
+    val rlMode: Int = 0,
+    val rlFault: Int = 0,
+    val statusFlags: Int = 0,
+    val configFlags: Int = 0,
+    val qw: Float = 1f,
+    val qx: Float = 0f,
+    val qy: Float = 0f,
+    val qz: Float = 0f,
+    val rollDeg: Float = 0f,
+    val pitchDeg: Float = 0f,
+    val yawDeg: Float = 0f,
+    val upInBody: FloatArray = floatArrayOf(0f, 0f, 1f),
+    val gyroRadS: FloatArray = FloatArray(3),
+    val accMps2: FloatArray = floatArrayOf(0f, 0f, 9.81f),
+    val qHipRad: FloatArray = BridgeProtocol.NOMINAL_HIPS_RAD.copyOf(),
+    val pHipRawRad: FloatArray = FloatArray(4),
+    val tauHipNm: FloatArray = FloatArray(4),
+    val dqWheelRadS: FloatArray = FloatArray(2),
+    val tauWheelNm: FloatArray = FloatArray(2),
+    val cmdVxMps: Float = 0f,
+    val cmdWzRadS: Float = 0f,
+    val cmdDzM: Float = 0f,
+    val torqueScalePct: Int = 100,
+    val imuAxisCode: Int = 0,
+    val loopHz: Int = 0,
+    val inferLastUs: Int = 0,
+    val inferMaxUs: Int = 0,
+    val motorOnlineMask: Int = 0,
+    val maxMotorTempC: Int = 0,
+    val ds5Battery: Int = 0,
+    val linkMeta: Int = 0,
+    val leftWheelEscId: Int = 2,
+    val rightWheelEscId: Int = 4,
+    val leftWheelSign: Int = 1,
+    val rightWheelSign: Int = -1
+) : ParsedDownlinkFrame {
+    val isArmed: Boolean get() = (statusFlags and BridgeProtocol.TLM_STATUS_ARMED) != 0
+    val isHwEnabled: Boolean get() = (statusFlags and BridgeProtocol.TLM_STATUS_HW_ENABLED) != 0
+    val isImuOnline: Boolean get() = (statusFlags and BridgeProtocol.TLM_STATUS_IMU_ONLINE) != 0
+    val areHipsOnline: Boolean get() = (statusFlags and BridgeProtocol.TLM_STATUS_HIPS_ONLINE) != 0
+    val areWheelsOnline: Boolean get() = (statusFlags and BridgeProtocol.TLM_STATUS_WHEELS_ONLINE) != 0
+    val isDs5Online: Boolean get() = (statusFlags and BridgeProtocol.TLM_STATUS_DS5_ONLINE) != 0
+    val isDs5Deadman: Boolean get() = (statusFlags and BridgeProtocol.TLM_STATUS_DS5_DEADMAN) != 0
+    val isFullModel: Boolean get() = (statusFlags and BridgeProtocol.TLM_STATUS_FULL_MODEL) != 0
+    val isPureTorqueMit: Boolean get() = (configFlags and BridgeProtocol.TLM_CFG_PURE_TORQUE) != 0
+
+    fun isHipMotorOnline(index: Int): Boolean =
+        index in 0..3 && (motorOnlineMask and (1 shl index)) != 0
+
+    fun isWheelMotorOnline(index: Int): Boolean =
+        index in 0..1 && (motorOnlineMask and (1 shl (4 + index))) != 0
+
+    val accNormMps2: Float
+        get() = hypot(hypot(accMps2[0].toDouble(), accMps2[1].toDouble()), accMps2[2].toDouble()).toFloat()
+}
+
+data class AckFrame(
+    val seq: Int,
+    val cmdId: Int,
+    val status: Int,
+    val resultI16: IntArray,
+    val detailU32: Long
+) : ParsedDownlinkFrame {
+    val isOk: Boolean get() = status == BridgeProtocol.ACK_OK
+}
+
+data class BridgeStatusFrame(
+    val seq: Int = 0,
+    val picoUptimeMs: Long = 0L,
+    val bridgeFlags: Int = 0,
+    val ds5Battery: Int = 0,
+    val ds5Mac: String = "未绑定",
+    val lx: Float = 0f,
+    val ly: Float = 0f,
+    val rx: Float = 0f,
+    val ry: Float = 0f,
+    val l2: Float = 0f,
+    val r2: Float = 0f,
+    val buttons: Int = 0,
+    val mc02RxFramesLo: Int = 0,
+    val uartTxFramesLo: Int = 0
+) : ParsedDownlinkFrame {
+    val isBtConnected: Boolean get() = (bridgeFlags and BridgeProtocol.BRIDGE_FLAG_BT_CONNECTED) != 0
+    val isDeadmanPressed: Boolean get() = (bridgeFlags and BridgeProtocol.BRIDGE_FLAG_DEADMAN_L1) != 0
+    val isMc02Alive: Boolean get() = (bridgeFlags and BridgeProtocol.BRIDGE_FLAG_MC02_ALIVE) != 0
+    val isMacLocked: Boolean get() = (bridgeFlags and BridgeProtocol.BRIDGE_FLAG_MAC_LOCKED) != 0
+    val isBleConnected: Boolean get() = (bridgeFlags and BridgeProtocol.BRIDGE_FLAG_BLE_CONNECTED) != 0
+    val isWifiApUp: Boolean get() = (bridgeFlags and BridgeProtocol.BRIDGE_FLAG_WIFI_AP_UP) != 0
+    val batteryPercent: Int get() = ((ds5Battery.coerceIn(0, 255) * 100f) / 255f).roundToInt()
+}
+
+/**
+ * Sliding-window stream frame parser handling UDP datagrams and chunked BLE notifications (MTU 23..247).
+ */
+class StreamFrameParser {
+    private val buf = ByteArray(BridgeProtocol.MAX_FRAME_SIZE)
+    private var len = 0
+    var validFrames: Long = 0L
+        private set
+    var crcErrors: Long = 0L
+        private set
+
+    fun reset() {
+        len = 0
+    }
+
+    fun feed(data: ByteArray, offset: Int = 0, count: Int = data.size - offset): List<ParsedDownlinkFrame> {
+        val out = ArrayList<ParsedDownlinkFrame>(2)
+        for (i in 0 until count) {
+            feedByte(data[offset + i], out)
+        }
+        return out
+    }
+
+    private fun shiftLeft(shift: Int) {
+        if (shift >= len) {
+            len = 0
+            return
+        }
+        val rem = len - shift
+        System.arraycopy(buf, shift, buf, 0, rem)
+        len = rem
+    }
+
+    private fun resyncFrom(start: Int) {
+        for (pos in start until len) {
+            if (buf[pos] != BridgeProtocol.SOF0) continue
+            if (pos + 1 < len && buf[pos + 1] != BridgeProtocol.SOF1) continue
+            shiftLeft(pos)
+            return
+        }
+        len = 0
+    }
+
+    private fun feedByte(byte: Byte, out: MutableList<ParsedDownlinkFrame>) {
+        if (len == 0) {
+            if (byte == BridgeProtocol.SOF0) buf[len++] = byte
+            return
+        }
+        if (len == 1) {
+            if (byte == BridgeProtocol.SOF1) {
+                buf[len++] = byte
+            } else if (byte == BridgeProtocol.SOF0) {
+                buf[0] = BridgeProtocol.SOF0
+                len = 1
+            } else {
+                len = 0
+            }
+            return
+        }
+
+        if (len < buf.size) {
+            buf[len++] = byte
+        } else {
+            crcErrors++
+            resyncFrom(1)
+        }
+
+        while (len >= 3) {
+            val msgType = buf[2].toInt() and 0xFF
+            val expected = BridgeProtocol.expectedFrameSize(msgType)
+            val isDownlink = msgType == BridgeProtocol.MSG_TELEMETRY_DOWN ||
+                msgType == BridgeProtocol.MSG_ACK_DOWN ||
+                msgType == BridgeProtocol.MSG_BRIDGE_STATUS_DOWN
+            if (!isDownlink || expected <= 0 || expected > buf.size) {
+                crcErrors++
+                resyncFrom(1)
+                continue
+            }
+            if (len < expected) return
+
+            val frame: ParsedDownlinkFrame? = when (msgType) {
+                BridgeProtocol.MSG_TELEMETRY_DOWN -> BridgeProtocol.decodeTelemetry(buf, 0)
+                BridgeProtocol.MSG_ACK_DOWN -> BridgeProtocol.decodeAck(buf, 0)
+                BridgeProtocol.MSG_BRIDGE_STATUS_DOWN -> BridgeProtocol.decodeBridgeStatus(buf, 0)
+                else -> null
+            }
+            if (frame == null) {
+                crcErrors++
+                resyncFrom(1)
+                continue
+            }
+
+            validFrames++
+            out.add(frame)
+            shiftLeft(expected)
+            if (len > 0 && buf[0] != BridgeProtocol.SOF0) {
+                resyncFrom(0)
+            } else if (len >= 2 && buf[1] != BridgeProtocol.SOF1) {
+                resyncFrom(1)
+            }
+        }
+    }
+}
