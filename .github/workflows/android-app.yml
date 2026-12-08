@@ -8,10 +8,6 @@ on:
       - "fix/**"
     tags:
       - "v*"
-    paths:
-      - "android_app/**"
-      - "protocol/**"
-      - ".github/workflows/android-app.yml"
   pull_request:
     paths:
       - "android_app/**"
@@ -167,11 +163,26 @@ jobs:
               MC02-Balance-Companion-v1.0.0-debug.apk \
               SHA256SUMS.txt --clobber
           else
+            NOTES_FILE="${RUNNER_TEMP}/release-notes.md"
+            {
+              echo "## MC02 Balance Companion ${TAG_NAME}"
+              echo ""
+              echo "配套 **DM-MC02 + Pico 2 W 三模无线遥测桥接** 的 Android 首次装车校准、3D 四元数姿态/闭链多连杆实时同步与示波器调参应用（GitHub Actions 云编译自动签名发布）。"
+              echo ""
+              echo "### 安装包选择"
+              echo "- **\`MC02-Balance-Companion-v1.0.0-release.apk\`（推荐实车手机安装）**：R8 代码与资源收缩（~1.2 MB），APK Signature Scheme v2/v3 已签名，包名 \`com.mc02.balance\`，50 Hz 3D 姿态与示波器全帧率运行。"
+              echo "- **\`MC02-Balance-Companion-v1.0.0-debug.apk\`**：调试版，包名 \`com.mc02.balance.debug\`，可与正式版并存安装。"
+              echo ""
+              echo "### SHA-256 校验值"
+              echo '```text'
+              cat SHA256SUMS.txt
+              echo '```'
+            } > "${NOTES_FILE}"
             gh release create "${TAG_NAME}" \
               MC02-Balance-Companion-v1.0.0-release.apk \
               MC02-Balance-Companion-v1.0.0-debug.apk \
               SHA256SUMS.txt \
               --target "${GITHUB_SHA}" \
               --title "MC02 Balance Companion ${TAG_NAME}" \
-              --notes "Signed Android Release & Debug APKs built via GitHub Actions cloud CI."
+              --notes-file "${NOTES_FILE}"
           fi
