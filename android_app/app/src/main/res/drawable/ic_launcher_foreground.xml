@@ -1,27 +1,78 @@
 <?xml version="1.0" encoding="utf-8"?>
+<!--
+  MC02 "Inky Mono Instrument" launcher foreground.
+  Strict 2-ink discipline: off-white paper ink (#F2F5F8) linework + one cyan signal accent (#00E5FF),
+  with the ISO-13850 red (#FF2442) reserved for the forward E-STOP nose block.
+  All geometry stays inside the 66dp adaptive-icon safe zone (radius 33 around 54,54).
+-->
 <vector xmlns:android="http://schemas.android.com/apk/res/android"
     android:width="108dp"
     android:height="108dp"
     android:viewportWidth="108"
     android:viewportHeight="108">
-    <!-- Chassis top deck -->
+
+    <!-- Chassis deck (side elevation) -->
+    <path
+        android:fillColor="#181E28"
+        android:strokeColor="#F2F5F8"
+        android:strokeWidth="2.2"
+        android:strokeLineJoin="miter"
+        android:pathData="M35,34h38v8h-38z" />
+
+    <!-- Forward +X E-STOP nose block -->
+    <path
+        android:fillColor="#FF2442"
+        android:pathData="M67.5,36h4v4h-4z" />
+
+    <!-- Deck index hairlines (Swiss registration) -->
+    <path
+        android:strokeColor="#5F6C7F"
+        android:strokeWidth="1.0"
+        android:pathData="M39,38h4M46,38h4M53,38h4" />
+
+    <!-- Closed-chain leg: hip -> knee -> wheel axle (ink) -->
+    <path
+        android:strokeColor="#F2F5F8"
+        android:strokeWidth="3.0"
+        android:strokeLineCap="square"
+        android:strokeLineJoin="miter"
+        android:pathData="M45,42L39,56L54,67" />
+
+    <!-- Front crank / rocker link (single cyan signal accent) -->
+    <path
+        android:strokeColor="#00E5FF"
+        android:strokeWidth="2.0"
+        android:strokeLineCap="square"
+        android:strokeLineJoin="miter"
+        android:pathData="M61,42L65,53L54,67" />
+
+    <!-- Virtual leg L0 datum (hip-to-axle) -->
+    <path
+        android:strokeColor="#5F6C7F"
+        android:strokeWidth="1.0"
+        android:pathData="M54,42v16" />
+
+    <!-- Drive wheel ring + cyan hub -->
+    <path
+        android:fillColor="#090C10"
+        android:strokeColor="#F2F5F8"
+        android:strokeWidth="2.8"
+        android:pathData="M54,67m-9,0a9,9 0,1 1,18 0a9,9 0,1 1,-18 0" />
     <path
         android:fillColor="#00E5FF"
-        android:pathData="M30,34h48c2.2,0 4,1.8 4,4v6c0,2.2 -1.8,4 -4,4H30c-2.2,0 -4,-1.8 -4,-4v-6c0,-2.2 1.8,-4 4,-4z" />
-    <!-- Five-bar linkage arms -->
+        android:pathData="M54,67m-2.6,0a2.6,2.6 0,1 1,5.2 0a2.6,2.6 0,1 1,-5.2 0" />
+
+    <!-- Pin joints -->
     <path
-        android:strokeColor="#00E676"
-        android:strokeWidth="4.2"
-        android:strokeLineCap="round"
-        android:strokeLineJoin="round"
-        android:pathData="M44,44L36,58L54,74M64,44L72,58L54,74" />
-    <!-- Wheel hub & tire -->
+        android:fillColor="#F2F5F8"
+        android:pathData="M45,42m-2.4,0a2.4,2.4 0,1 1,4.8 0a2.4,2.4 0,1 1,-4.8 0" />
     <path
-        android:strokeColor="#FFB300"
-        android:strokeWidth="4.5"
-        android:fillColor="#00000000"
-        android:pathData="M54,74m-11,0a11,11 0,1 1,22 0a11,11 0,1 1,-22 0" />
+        android:fillColor="#F2F5F8"
+        android:pathData="M39,56m-2.2,0a2.2,2.2 0,1 1,4.4 0a2.2,2.2 0,1 1,-4.4 0" />
+
+    <!-- Hatched ground datum -->
     <path
-        android:fillColor="#FFFFFF"
-        android:pathData="M54,74m-3.5,0a3.5,3.5 0,1 1,7 0a3.5,3.5 0,1 1,-7 0" />
+        android:strokeColor="#5F6C7F"
+        android:strokeWidth="1.2"
+        android:pathData="M40,77.5h28M43,77.5l-2.5,3M49,77.5l-2.5,3M55,77.5l-2.5,3M61,77.5l-2.5,3M67,77.5l-2.5,3" />
 </vector>

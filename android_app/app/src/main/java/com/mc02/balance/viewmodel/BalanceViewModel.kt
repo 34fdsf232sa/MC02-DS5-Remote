@@ -70,6 +70,8 @@ data class BalanceUiState(
     },
     val lastAckBanner: String = "",
     val lastAckSuccess: Boolean = true,
+    val lastAckTimestamp: String = "",
+    val ackBannerVisible: Boolean = false,
     val pose1LevelSensorAcc: FloatArray? = null,
     val pose2NoseDownSensorAcc: FloatArray? = null,
     val imuSolveResult: TwoPoseSolveResult? = null,
@@ -84,6 +86,19 @@ data class BalanceUiState(
 class BalanceViewModel(application: Application) : AndroidViewModel(application), TransportListener {
     companion object {
         const val MAX_SCOPE_SAMPLES = 240
+
+        /** Commands the MCU rejects with ACK_ERR_ARMED; blocked locally too while telemetry reports ARMED. */
+        private val ARMED_INTERLOCKED_CMDS = setOf(
+            BridgeProtocol.ACT_CALIBRATE_IMU,
+            BridgeProtocol.ACT_SET_IMU_AXIS_MAP,
+            BridgeProtocol.ACT_ZERO_HIPS_NOMINAL,
+            BridgeProtocol.ACT_ZERO_HIPS_PRESET,
+            BridgeProtocol.ACT_SET_HIP_ZERO_CUSTOM,
+            BridgeProtocol.ACT_SET_WHEEL_MAP,
+            BridgeProtocol.ACT_SET_MODEL_AND_MIT,
+            BridgeProtocol.ACT_TIMED_RUN,
+            BridgeProtocol.ACT_RUN_BENCHMARK
+        )
     }
 
     private val _uiState = MutableStateFlow(BalanceUiState())
@@ -238,10 +253,25 @@ class BalanceViewModel(application: Application) : AndroidViewModel(application)
             prev.copy(
                 lastAckBanner = banner,
                 lastAckSuccess = ack.isOk,
+                lastAckTimestamp = nowHms(),
+                ackBannerVisible = true,
                 benchmarkResult = newBench,
                 hipOffsetsMrad = newOffsets
             )
         }
+    }
+
+    private fun nowHms(): String {
+        val cal = java.util.Calendar.getInstance()
+        return "%02d:%02d:%02d".format(
+            cal.get(java.util.Calendar.HOUR_OF_DAY),
+            cal.get(java.util.Calendar.MINUTE),
+            cal.get(java.util.Calendar.SECOND)
+        )
+    }
+
+    fun dismissAckBanner() {
+        _uiState.update { it.copy(ackBannerVisible = false) }
     }
 
     // ---- Link Lifecycle ----
@@ -314,7 +344,9 @@ class BalanceViewModel(application: Application) : AndroidViewModel(application)
                 _uiState.update {
                     it.copy(
                         lastAckBanner = "尚未连接 Pico 2 W（可先开启 Wi-Fi / BLE 或离线仿真）",
-                        lastAckSuccess = false
+                        lastAckSuccess = false,
+                        lastAckTimestamp = nowHms(),
+                        ackBannerVisible = true
                     )
                 }
             }
@@ -327,6 +359,22 @@ class BalanceViewModel(application: Application) : AndroidViewModel(application)
         argI16: IntArray = IntArray(4),
         argF32: FloatArray = FloatArray(3)
     ) {
+        // Defense-in-depth ARMED interlock: mirror the MCU-side ACK_ERR_ARMED command set so
+        // calibration / policy-switch writes are never even transmitted while the chassis is armed.
+        // The firmware interlock remains authoritative; E-STOP never passes through this path.
+        val snapshot = _uiState.value
+        if (cmdId in ARMED_INTERLOCKED_CMDS && snapshot.linkConnected && snapshot.telemetry.isArmed) {
+            _uiState.update {
+                it.copy(
+                    lastAckBanner = "[${BridgeProtocol.cmdName(cmdId)}] 已在本机拦截: " +
+                        BridgeProtocol.ackStatusMessage(BridgeProtocol.ACK_ERR_ARMED),
+                    lastAckSuccess = false,
+                    lastAckTimestamp = nowHms(),
+                    ackBannerVisible = true
+                )
+            }
+            return
+        }
         val raw = BridgeProtocol.encodeAppCommand(
             seq = cmdSeq.getAndIncrement(),
             cmdId = cmdId,
@@ -370,7 +418,9 @@ class BalanceViewModel(application: Application) : AndroidViewModel(application)
                 imuSolveResult = null,
                 lastAckBanner = "已采样姿态 1（水平直立）: sensor=[%.2f, %.2f, %.2f] m/s²"
                     .format(sensorAcc[0], sensorAcc[1], sensorAcc[2]),
-                lastAckSuccess = true
+                lastAckSuccess = true,
+                lastAckTimestamp = nowHms(),
+                ackBannerVisible = true
             )
         }
     }
@@ -379,7 +429,12 @@ class BalanceViewModel(application: Application) : AndroidViewModel(application)
         val pose1 = _uiState.value.pose1LevelSensorAcc
         if (pose1 == null) {
             _uiState.update {
-                it.copy(lastAckBanner = "请先采集【姿态 1：水平直立】后再采集低头姿态", lastAckSuccess = false)
+                it.copy(
+                    lastAckBanner = "请先采集【姿态 1：水平直立】后再采集低头姿态",
+                    lastAckSuccess = false,
+                    lastAckTimestamp = nowHms(),
+                    ackBannerVisible = true
+                )
             }
             return
         }
@@ -391,7 +446,9 @@ class BalanceViewModel(application: Application) : AndroidViewModel(application)
                 pose2NoseDownSensorAcc = sensorAcc2,
                 imuSolveResult = solved,
                 lastAckBanner = solved.message,
-                lastAckSuccess = solved.ok
+                lastAckSuccess = solved.ok,
+                lastAckTimestamp = nowHms(),
+                ackBannerVisible = true
             )
         }
     }

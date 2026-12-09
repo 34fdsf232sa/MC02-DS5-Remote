@@ -23,7 +23,7 @@ on:
       release_tag:
         description: "Release tag when publish_release is enabled"
         required: false
-        default: "v1.0.0"
+        default: "v2.0.0"
         type: string
 
 permissions:
@@ -74,6 +74,31 @@ jobs:
           gradle-version: "8.11.1"
           cache-read-only: false
 
+      - name: Resolve APK version (tag > dispatch input > build.gradle.kts versionName)
+        working-directory: android_app
+        env:
+          INPUT_TAG: ${{ inputs.release_tag }}
+          INPUT_PUBLISH: ${{ inputs.publish_release }}
+        run: |
+          GRADLE_VERSION_NAME="$(grep -oP 'versionName\s*=\s*"\K[^"]+' app/build.gradle.kts | head -n 1)"
+          if [ -z "${GRADLE_VERSION_NAME}" ]; then
+            echo "::error::Unable to parse versionName from app/build.gradle.kts"
+            exit 1
+          fi
+          if [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
+            APK_VERSION="${GITHUB_REF#refs/tags/}"
+          elif [ "${INPUT_PUBLISH}" = "true" ] && [ -n "${INPUT_TAG}" ]; then
+            APK_VERSION="${INPUT_TAG}"
+          else
+            APK_VERSION="v${GRADLE_VERSION_NAME}"
+          fi
+          if [ "${APK_VERSION#v}" != "${GRADLE_VERSION_NAME}" ]; then
+            echo "::warning::Release tag ${APK_VERSION} differs from build.gradle.kts versionName ${GRADLE_VERSION_NAME}"
+          fi
+          echo "APK_VERSION=${APK_VERSION}" >> "${GITHUB_ENV}"
+          echo "GRADLE_VERSION_NAME=${GRADLE_VERSION_NAME}" >> "${GITHUB_ENV}"
+          echo "Resolved APK_VERSION=${APK_VERSION} (versionName=${GRADLE_VERSION_NAME})"
+
       - name: Run unit tests & assemble signed Release and Debug APKs
         working-directory: android_app
         env:
@@ -86,27 +111,29 @@ jobs:
       - name: Verify APK v1/v2/v3 signatures & generate SHA-256 summary
         working-directory: android_app
         run: |
+          REL_APK="MC02-Balance-Companion-${APK_VERSION}-release.apk"
+          DBG_APK="MC02-Balance-Companion-${APK_VERSION}-debug.apk"
           mkdir -p dist
-          cp app/build/outputs/apk/release/app-release.apk dist/MC02-Balance-Companion-v1.0.0-release.apk
-          cp app/build/outputs/apk/debug/app-debug.apk dist/MC02-Balance-Companion-v1.0.0-debug.apk
+          cp app/build/outputs/apk/release/app-release.apk "dist/${REL_APK}"
+          cp app/build/outputs/apk/debug/app-debug.apk "dist/${DBG_APK}"
 
           APKSIGNER="$(ls -1 "${ANDROID_HOME}"/build-tools/*/apksigner | sort -V | tail -n 1)"
           echo "Verifying APK signatures with ${APKSIGNER}..."
-          "${APKSIGNER}" verify --verbose --print-certs dist/MC02-Balance-Companion-v1.0.0-release.apk | tee dist/apksigner-release.txt
-          "${APKSIGNER}" verify --verbose dist/MC02-Balance-Companion-v1.0.0-debug.apk
+          "${APKSIGNER}" verify --verbose --print-certs "dist/${REL_APK}" | tee dist/apksigner-release.txt
+          "${APKSIGNER}" verify --verbose "dist/${DBG_APK}"
 
           (cd dist && sha256sum *.apk > SHA256SUMS.txt)
           ls -lh dist/
 
           {
-            echo "## MC02 Balance Companion APK Cloud Build"
+            echo "## MC02 Balance Companion ${APK_VERSION} APK Cloud Build"
             echo ""
             echo "| Variant | File | Size | Package ID |"
             echo "| :--- | :--- | :--- | :--- |"
-            REL_SIZE="$(du -h dist/MC02-Balance-Companion-v1.0.0-release.apk | cut -f1)"
-            DBG_SIZE="$(du -h dist/MC02-Balance-Companion-v1.0.0-debug.apk | cut -f1)"
-            echo "| **Release (Signed + R8 Optimized, Recommended)** | \`MC02-Balance-Companion-v1.0.0-release.apk\` | ${REL_SIZE} | \`com.mc02.balance\` |"
-            echo "| **Debug** | \`MC02-Balance-Companion-v1.0.0-debug.apk\` | ${DBG_SIZE} | \`com.mc02.balance.debug\` |"
+            REL_SIZE="$(du -h "dist/${REL_APK}" | cut -f1)"
+            DBG_SIZE="$(du -h "dist/${DBG_APK}" | cut -f1)"
+            echo "| **Release (Signed + R8 Optimized, Recommended)** | \`${REL_APK}\` | ${REL_SIZE} | \`com.mc02.balance\` |"
+            echo "| **Debug** | \`${DBG_APK}\` | ${DBG_SIZE} | \`com.mc02.balance.debug\` |"
             echo ""
             echo "### SHA-256 Checksums"
             echo '```text'
@@ -130,17 +157,17 @@ jobs:
       - name: Upload Signed Release APK
         uses: actions/upload-artifact@v4
         with:
-          name: MC02-Balance-Companion-Release-APK
-          path: android_app/dist/MC02-Balance-Companion-v1.0.0-release.apk
+          name: MC02-Balance-Companion-${{ env.APK_VERSION }}-Release-APK
+          path: android_app/dist/MC02-Balance-Companion-${{ env.APK_VERSION }}-release.apk
           if-no-files-found: error
           retention-days: 30
 
       - name: Upload Debug APK & Checksums
         uses: actions/upload-artifact@v4
         with:
-          name: MC02-Balance-Companion-Debug-APK
+          name: MC02-Balance-Companion-${{ env.APK_VERSION }}-Debug-APK
           path: |
-            android_app/dist/MC02-Balance-Companion-v1.0.0-debug.apk
+            android_app/dist/MC02-Balance-Companion-${{ env.APK_VERSION }}-debug.apk
             android_app/dist/SHA256SUMS.txt
           if-no-files-found: error
           retention-days: 30
@@ -150,37 +177,49 @@ jobs:
         working-directory: android_app/dist
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          INPUT_TAG: ${{ inputs.release_tag }}
         run: |
-          if [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
-            TAG_NAME="${GITHUB_REF#refs/tags/}"
-          else
-            TAG_NAME="${INPUT_TAG:-v1.0.0}"
-          fi
+          TAG_NAME="${APK_VERSION}"
+          REL_APK="MC02-Balance-Companion-${APK_VERSION}-release.apk"
+          DBG_APK="MC02-Balance-Companion-${APK_VERSION}-debug.apk"
           if gh release view "${TAG_NAME}" >/dev/null 2>&1; then
             gh release upload "${TAG_NAME}" \
-              MC02-Balance-Companion-v1.0.0-release.apk \
-              MC02-Balance-Companion-v1.0.0-debug.apk \
+              "${REL_APK}" \
+              "${DBG_APK}" \
               SHA256SUMS.txt --clobber
           else
             NOTES_FILE="${RUNNER_TEMP}/release-notes.md"
             {
               echo "## MC02 Balance Companion ${TAG_NAME}"
               echo ""
-              echo "配套 **DM-MC02 + Pico 2 W 三模无线遥测桥接** 的 Android 首次装车校准、3D 四元数姿态/闭链多连杆实时同步与示波器调参应用（GitHub Actions 云编译自动签名发布）。"
+              echo "配套 **DM-MC02 + Pico 2 W 三模无线遥测桥接**（Wi-Fi UDP / BLE GATT / 50 Hz 离线仿真）的 Android 首次装车校准、3D 四元数姿态/闭链多连杆实时同步、示波器与 RL 调参应用（GitHub Actions 云编译自动签名发布）。"
+              echo ""
+              echo "### v2.0.0 亮点：Inky Mono Instrument 全新界面"
+              echo "- **瑞士工业仪表视觉语言**：碳墨分层表面 + 1dp 发丝网格 + 2–6dp 锐利圆角，离线内置 JetBrains Mono（SIL OFL 1.1）等宽表格数字，中英文分离排版，50 Hz 遥测数字零抖动。"
+              echo "- **常驻 ISO-13850 急停**：顶部 92×54dp 急停键 1 次点击即三连发停机指令 + 触觉确认；顶栏紧凑显示链路 / 状态 / 回路频率 / 推理耗时 / 力矩增益 / 电机温度，ACK 提示条可关闭并带时间戳。"
+              echo "- **ARMED 双重互锁**：校准写入、策略模型 / MIT 模式切换、定时试车与推理基准在解锁态下由 App 本机拦截，MCU 固件互锁仍为最终裁决。"
+              echo "- **5 屏仪表化重构**：01 链路手柄（双摇杆雷达 + 14 键矩阵）· 02 五步校准（单行步骤条 + ±35 mrad 容差条 + 双向轮速表）· 03 3D 姿态（PFD 视口 + 俯仰梯 / 横滚刻度 ADI + 双侧 CAD 闭链腿）· 04 示波器（1-2-5 自动量程 Tek 刻度 + 冻结 / CSV）· 05 RL 控制台（定制发丝推子 + MCU 同步标记 + 20 段 DWT 预算表）。"
+              echo "- 全面适配 targetSdk 35 Edge-to-Edge，输入法弹出时自动隐藏底部导航坞。"
               echo ""
               echo "### 安装包选择"
-              echo "- **\`MC02-Balance-Companion-v1.0.0-release.apk\`（推荐实车手机安装）**：R8 代码与资源收缩（~1.2 MB），APK Signature Scheme v2/v3 已签名，包名 \`com.mc02.balance\`，50 Hz 3D 姿态与示波器全帧率运行。"
-              echo "- **\`MC02-Balance-Companion-v1.0.0-debug.apk\`**：调试版，包名 \`com.mc02.balance.debug\`，可与正式版并存安装。"
+              echo "- **\`${REL_APK}\`（推荐实车手机安装）**：R8 代码与资源收缩，APK Signature Scheme v1/v2/v3 已签名，包名 \`com.mc02.balance\`，50 Hz 3D 姿态与示波器全帧率运行。"
+              echo "- **\`${DBG_APK}\`**：调试版，包名 \`com.mc02.balance.debug\`，可与正式版并存安装。"
               echo ""
-              echo "### SHA-256 校验值"
+              echo "### 安装步骤"
+              echo "1. 在 Android 8.0+（API 26+）手机上下载上方 Release APK。"
+              echo "2. 首次安装请在系统设置中允许浏览器 / 文件管理器“安装未知应用”。"
+              echo "3. 若已安装 v1.x 且签名一致，可直接覆盖升级（versionCode 2）；若提示签名冲突，请先卸载旧版。"
+              echo "4. 连接 Pico 2 W SoftAP（默认 192.168.4.1:14550）或开启蓝牙后，在 **01 链路** 页选择 Wi-Fi UDP / BLE GATT；无硬件时可用 50 Hz 离线仿真体验全部功能。"
+              echo "5. 也可通过 ADB 安装：\`adb install -r ${REL_APK}\`"
+              echo ""
+              echo "### SHA-256 校验值（SHA256SUMS.txt）"
+              echo "下载后可执行 \`sha256sum -c SHA256SUMS.txt\` 校验完整性。"
               echo '```text'
               cat SHA256SUMS.txt
               echo '```'
             } > "${NOTES_FILE}"
             gh release create "${TAG_NAME}" \
-              MC02-Balance-Companion-v1.0.0-release.apk \
-              MC02-Balance-Companion-v1.0.0-debug.apk \
+              "${REL_APK}" \
+              "${DBG_APK}" \
               SHA256SUMS.txt \
               --target "${GITHUB_SHA}" \
               --title "MC02 Balance Companion ${TAG_NAME}" \
