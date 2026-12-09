@@ -12,8 +12,7 @@ import com.mc02.balance.R
 
 /**
  * Offline-bundled JetBrains Mono (SIL OFL 1.1) for crisp zero-ambiguity numerals,
- * index tags (01/05), uppercase micro-labels, and 50 Hz tabular telemetry readouts.
- * Only Normal (400) and Bold (700) are loaded to match the bundled static TTF weights.
+ * protocol tags, and 50 Hz tabular telemetry readouts.
  */
 val MonoDisplayFamily: FontFamily = FontFamily(
     Font(resId = R.font.jetbrains_mono_regular, weight = FontWeight.Normal),
@@ -22,7 +21,7 @@ val MonoDisplayFamily: FontFamily = FontFamily(
 
 /**
  * System neutral sans-serif (Noto Sans CJK SC on Chinese Android devices) for CJK prose & labels.
- * Always split Chinese labels and tabular numeric values into separate Text nodes to avoid
+ * Always split CJK labels and tabular numeric values into separate Text nodes to avoid
  * CJK/Latin baseline wobble during 50 Hz telemetry updates.
  */
 val UiSansFamily: FontFamily = FontFamily.SansSerif
@@ -34,12 +33,25 @@ private val CrispLineHeightStyle = LineHeightStyle(
 )
 
 object Mc02TextStyles {
-    val heroTelemetry = TextStyle(
+    // ---- MATRIX // VOID v3.0 Typography Tokens ----
+
+    val telemetryHero = TextStyle(
         fontFamily = MonoDisplayFamily,
         fontWeight = FontWeight.Bold,
-        fontSize = 26.sp,
-        lineHeight = 30.sp,
+        fontSize = 32.sp,
+        lineHeight = 36.sp,
         letterSpacing = (-0.5).sp,
+        fontFeatureSettings = "tnum",
+        platformStyle = CrispPlatformStyle,
+        lineHeightStyle = CrispLineHeightStyle
+    )
+
+    val telemetryLarge = TextStyle(
+        fontFamily = MonoDisplayFamily,
+        fontWeight = FontWeight.Bold,
+        fontSize = 20.sp,
+        lineHeight = 24.sp,
+        letterSpacing = 0.sp,
         fontFeatureSettings = "tnum",
         platformStyle = CrispPlatformStyle,
         lineHeightStyle = CrispLineHeightStyle
@@ -48,8 +60,8 @@ object Mc02TextStyles {
     val metricValue = TextStyle(
         fontFamily = MonoDisplayFamily,
         fontWeight = FontWeight.Bold,
-        fontSize = 15.sp,
-        lineHeight = 19.sp,
+        fontSize = 16.sp,
+        lineHeight = 20.sp,
         letterSpacing = (-0.2).sp,
         fontFeatureSettings = "tnum",
         platformStyle = CrispPlatformStyle,
@@ -66,7 +78,67 @@ object Mc02TextStyles {
         lineHeightStyle = CrispLineHeightStyle
     )
 
-    val indexTag = TextStyle(
+    val codeTag = TextStyle(
+        fontFamily = MonoDisplayFamily,
+        fontWeight = FontWeight.Normal,
+        fontSize = 11.sp,
+        lineHeight = 14.sp,
+        letterSpacing = 0.4.sp,
+        fontFeatureSettings = "tnum",
+        platformStyle = CrispPlatformStyle,
+        lineHeightStyle = CrispLineHeightStyle
+    )
+
+    val microLabel = TextStyle(
+        fontFamily = MonoDisplayFamily,
+        fontWeight = FontWeight.Normal,
+        fontSize = 10.sp,
+        lineHeight = 13.sp,
+        letterSpacing = 0.8.sp,
+        fontFeatureSettings = "tnum",
+        platformStyle = CrispPlatformStyle,
+        lineHeightStyle = CrispLineHeightStyle
+    )
+
+    val titleModule = TextStyle(
+        fontFamily = UiSansFamily,
+        fontWeight = FontWeight.Bold,
+        fontSize = 17.sp,
+        lineHeight = 22.sp,
+        platformStyle = CrispPlatformStyle,
+        lineHeightStyle = CrispLineHeightStyle
+    )
+
+    val titlePanel = TextStyle(
+        fontFamily = UiSansFamily,
+        fontWeight = FontWeight.Bold,
+        fontSize = 14.sp,
+        lineHeight = 19.sp,
+        platformStyle = CrispPlatformStyle,
+        lineHeightStyle = CrispLineHeightStyle
+    )
+
+    val keyLabel = TextStyle(
+        fontFamily = UiSansFamily,
+        fontWeight = FontWeight.Bold,
+        fontSize = 14.sp,
+        lineHeight = 18.sp,
+        platformStyle = CrispPlatformStyle,
+        lineHeightStyle = CrispLineHeightStyle
+    )
+
+    val bodyUi = TextStyle(
+        fontFamily = UiSansFamily,
+        fontWeight = FontWeight.Normal,
+        fontSize = 13.sp,
+        lineHeight = 18.sp,
+        platformStyle = CrispPlatformStyle,
+        lineHeightStyle = CrispLineHeightStyle
+    )
+
+    // ---- Legacy compatibility aliases for Stage 1 ----
+    val heroTelemetry: TextStyle = telemetryHero
+    val indexTag: TextStyle = TextStyle(
         fontFamily = MonoDisplayFamily,
         fontWeight = FontWeight.Bold,
         fontSize = 11.sp,
@@ -76,47 +148,9 @@ object Mc02TextStyles {
         platformStyle = CrispPlatformStyle,
         lineHeightStyle = CrispLineHeightStyle
     )
-
-    val microLabel = TextStyle(
-        fontFamily = MonoDisplayFamily,
-        fontWeight = FontWeight.Normal,
-        fontSize = 9.5.sp,
-        lineHeight = 12.sp,
-        letterSpacing = 1.1.sp,
-        fontFeatureSettings = "tnum",
-        platformStyle = CrispPlatformStyle,
-        lineHeightStyle = CrispLineHeightStyle
-    )
-
-    val captionMono = TextStyle(
-        fontFamily = MonoDisplayFamily,
-        fontWeight = FontWeight.Normal,
-        fontSize = 11.sp,
-        lineHeight = 15.sp,
-        fontFeatureSettings = "tnum",
-        platformStyle = CrispPlatformStyle,
-        lineHeightStyle = CrispLineHeightStyle
-    )
-
-    val sectionTitle = TextStyle(
-        fontFamily = UiSansFamily,
-        fontWeight = FontWeight.Bold,
-        fontSize = 14.sp,
-        lineHeight = 19.sp,
-        platformStyle = CrispPlatformStyle,
-        lineHeightStyle = CrispLineHeightStyle
-    )
-
-    val bodyUi = TextStyle(
-        fontFamily = UiSansFamily,
-        fontWeight = FontWeight.Normal,
-        fontSize = 12.sp,
-        lineHeight = 17.sp,
-        platformStyle = CrispPlatformStyle,
-        lineHeightStyle = CrispLineHeightStyle
-    )
-
-    val labelUi = TextStyle(
+    val captionMono: TextStyle = codeTag
+    val sectionTitle: TextStyle = titlePanel
+    val labelUi: TextStyle = TextStyle(
         fontFamily = UiSansFamily,
         fontWeight = FontWeight.SemiBold,
         fontSize = 12.sp,
@@ -124,24 +158,17 @@ object Mc02TextStyles {
         platformStyle = CrispPlatformStyle,
         lineHeightStyle = CrispLineHeightStyle
     )
-
-    val buttonLabel = TextStyle(
-        fontFamily = UiSansFamily,
-        fontWeight = FontWeight.Bold,
-        fontSize = 13.sp,
-        lineHeight = 17.sp,
-        platformStyle = CrispPlatformStyle,
-        lineHeightStyle = CrispLineHeightStyle
-    )
+    val buttonLabel: TextStyle = keyLabel
 }
 
 val Mc02Typography = Typography(
-    displaySmall = Mc02TextStyles.heroTelemetry,
-    titleMedium = Mc02TextStyles.sectionTitle,
+    displaySmall = Mc02TextStyles.telemetryHero,
+    titleLarge = Mc02TextStyles.titleModule,
+    titleMedium = Mc02TextStyles.titlePanel,
     titleSmall = Mc02TextStyles.labelUi,
     bodyMedium = Mc02TextStyles.bodyUi,
-    bodySmall = Mc02TextStyles.captionMono,
-    labelLarge = Mc02TextStyles.buttonLabel,
+    bodySmall = Mc02TextStyles.codeTag,
+    labelLarge = Mc02TextStyles.keyLabel,
     labelMedium = Mc02TextStyles.indexTag,
     labelSmall = Mc02TextStyles.microLabel
 )

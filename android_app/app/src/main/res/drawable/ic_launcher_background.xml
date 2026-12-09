@@ -4,19 +4,21 @@
     android:height="108dp"
     android:viewportWidth="108"
     android:viewportHeight="108">
-    <!-- Deep Carbon-Ink canvas -->
+    <!-- Pure Void canvas (MATRIX // VOID) -->
     <path
-        android:fillColor="#090C10"
+        android:fillColor="#000000"
         android:pathData="M0,0h108v108h-108z" />
-    <!-- Swiss-Tech hairline registration grid -->
+    <!-- Exposed 1px matrix registration grid -->
     <path
-        android:strokeColor="#1A222E"
+        android:strokeColor="#262626"
         android:strokeWidth="1.0"
         android:pathData="M0,27L108,27M0,54L108,54M0,81L108,81M27,0L27,108M54,0L54,108M81,0L81,108" />
-    <!-- Corner L-bracket fiducials inside adaptive safe zone -->
+    <!-- Stepped cobalt cells (Pin 3 signature) -->
     <path
-        android:strokeColor="#3C4A60"
-        android:strokeWidth="1.6"
-        android:strokeLineCap="square"
-        android:pathData="M24,32L24,24L32,24M76,24L84,24L84,32M24,76L24,84L32,84M76,84L84,84L84,76" />
+        android:fillColor="#0102FD"
+        android:pathData="M27,27h27v27h-27zM54,54h27v27h-27z" />
+    <!-- 4x4 square corner fiducials inside adaptive safe zone -->
+    <path
+        android:fillColor="#4D4D4D"
+        android:pathData="M23,23h4v4h-4zM81,23h4v4h-4zM23,81h4v4h-4zM81,81h4v4h-4z" />
 </vector>

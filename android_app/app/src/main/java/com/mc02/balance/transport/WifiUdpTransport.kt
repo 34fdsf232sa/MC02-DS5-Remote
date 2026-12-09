@@ -75,7 +75,7 @@ class WifiUdpTransport(
                 socket = udp
 
                 listener.onConnectionChanged(
-                    connected = true,
+                    connected = false,
                     message = "Wi-Fi UDP 正在连接 $host:$port (等待 Pico 2 W 心跳)..."
                 )
 
@@ -108,19 +108,27 @@ class WifiUdpTransport(
                 while (isActive) {
                     try {
                         udp.receive(rxPacket)
-                        if (!receivedAnyPacket.getAndSet(true)) {
-                            rxPacket.address?.let { sender ->
-                                targetAddress = sender
-                                listener.onConnectionChanged(
-                                    connected = true,
-                                    message = "Wi-Fi UDP 已连接 Pico 2 W (${sender.hostAddress}:$targetPort)"
-                                )
-                            }
-                        }
-                        lastRxTimeMs = System.currentTimeMillis()
                         val frames = parser.feed(rxPacket.data, rxPacket.offset, rxPacket.length)
-                        for (f in frames) {
-                            listener.onDownlinkFrame(f)
+                        if (frames.isNotEmpty()) {
+                            if (!receivedAnyPacket.getAndSet(true)) {
+                                val sender = rxPacket.address
+                                if (sender != null) {
+                                    targetAddress = sender
+                                    listener.onConnectionChanged(
+                                        connected = true,
+                                        message = "Wi-Fi UDP 已连接 Pico 2 W (${sender.hostAddress}:$targetPort)"
+                                    )
+                                } else {
+                                    listener.onConnectionChanged(
+                                        connected = true,
+                                        message = "Wi-Fi UDP 已连接 Pico 2 W ($host:$targetPort)"
+                                    )
+                                }
+                            }
+                            lastRxTimeMs = System.currentTimeMillis()
+                            for (f in frames) {
+                                listener.onDownlinkFrame(f)
+                            }
                         }
                     } catch (_: SocketTimeoutException) {
                         val idleMs = System.currentTimeMillis() - lastRxTimeMs

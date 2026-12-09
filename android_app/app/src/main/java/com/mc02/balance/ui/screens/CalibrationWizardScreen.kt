@@ -3,6 +3,7 @@ package com.mc02.balance.ui.screens
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -11,9 +12,9 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.rememberScrollState
-import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Text
@@ -21,44 +22,46 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
-import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.role
+import androidx.compose.ui.semantics.selected
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.mc02.balance.kinematics.ImuAxisSolver
 import com.mc02.balance.protocol.BridgeProtocol
-import com.mc02.balance.ui.components.BidirectionalGaugeBar
+import com.mc02.balance.ui.components.BidirectionalGauge
 import com.mc02.balance.ui.components.ChecklistRow
-import com.mc02.balance.ui.components.InstrumentModuleCard
-import com.mc02.balance.ui.components.InterlockHazardBanner
+import com.mc02.balance.ui.components.DangerKey
+import com.mc02.balance.ui.components.HoldToConfirmKey
+import com.mc02.balance.ui.components.InterlockStrip
+import com.mc02.balance.ui.components.MatrixCell
+import com.mc02.balance.ui.components.ModuleIndexBand
+import com.mc02.balance.ui.components.Panel
+import com.mc02.balance.ui.components.PixelArrowRight
+import com.mc02.balance.ui.components.PixelNumeral
+import com.mc02.balance.ui.components.PressInvertIndication
+import com.mc02.balance.ui.components.PrimaryKey
+import com.mc02.balance.ui.components.SecondaryKey
 import com.mc02.balance.ui.components.SegmentedKeyChip
-import com.mc02.balance.ui.components.StatusPill
-import com.mc02.balance.ui.components.TactileKeyButton
-import com.mc02.balance.ui.components.TelemetryMetricCell
-import com.mc02.balance.ui.theme.BgCell
-import com.mc02.balance.ui.theme.BgPanel
-import com.mc02.balance.ui.theme.BorderHairline
-import com.mc02.balance.ui.theme.CanvasDeep
-import com.mc02.balance.ui.theme.DangerSurface
-import com.mc02.balance.ui.theme.InkMuted
-import com.mc02.balance.ui.theme.InkPrimary
-import com.mc02.balance.ui.theme.InkSecondary
+import com.mc02.balance.ui.components.StatusBlock
+import com.mc02.balance.ui.components.ToggleKey
+import com.mc02.balance.ui.components.exposedMatrix
+import com.mc02.balance.ui.shell.LocalMc02WidthClass
+import com.mc02.balance.ui.shell.Mc02WidthClass
 import com.mc02.balance.ui.theme.Mc02Dimens
 import com.mc02.balance.ui.theme.Mc02TextStyles
-import com.mc02.balance.ui.theme.MintSurface
-import com.mc02.balance.ui.theme.SignalAmber
-import com.mc02.balance.ui.theme.SignalCyan
-import com.mc02.balance.ui.theme.SignalDanger
-import com.mc02.balance.ui.theme.SignalMint
-import com.mc02.balance.ui.theme.SignalViolet
+import com.mc02.balance.ui.theme.Mc02Theme
 import com.mc02.balance.viewmodel.BalanceUiState
 import com.mc02.balance.viewmodel.BalanceViewModel
 import kotlin.math.abs
@@ -68,6 +71,9 @@ fun CalibrationWizardScreen(
     state: BalanceUiState,
     viewModel: BalanceViewModel
 ) {
+    val p = Mc02Theme.palette
+    val hairline = Mc02Dimens.hairlineDp()
+    val widthClass = LocalMc02WidthClass.current
     var activeStep by rememberSaveable { mutableIntStateOf(0) }
     val t = state.telemetry
 
@@ -77,6 +83,9 @@ fun CalibrationWizardScreen(
     var stagedLeftSign by remember { mutableIntStateOf(t.leftWheelSign) }
     var stagedRightSign by remember { mutableIntStateOf(t.rightWheelSign) }
     var manualAxisCode by remember { mutableIntStateOf(t.imuAxisCode) }
+    var rightHandedOnly by rememberSaveable { mutableStateOf(true) }
+
+    val rhCodes = remember { ImuAxisSolver.allProperRightHandedConfigs().map { it.code } }
 
     LaunchedEffect(t.leftWheelEscId, t.rightWheelEscId, t.leftWheelSign, t.rightWheelSign) {
         stagedLeftEsc = t.leftWheelEscId
@@ -88,7 +97,7 @@ fun CalibrationWizardScreen(
         manualAxisCode = t.imuAxisCode
     }
 
-    // Live hardware verification indicators for step rail top accent bars
+    // Live hardware verification indicators for step rail
     val step1Ready = t.isImuOnline && (t.accNormMps2 in 8.5f..11.2f) && t.areHipsOnline && t.areWheelsOnline
     val step2Ready = t.isImuOnline && t.upInBody[2] > 0.94f
     val step3Ready = t.areHipsOnline && (0..3).all {
@@ -109,68 +118,86 @@ fun CalibrationWizardScreen(
     Column(
         modifier = Modifier
             .fillMaxSize()
-            .verticalScroll(rememberScrollState())
-            .padding(Mc02Dimens.ScreenPadding),
-        verticalArrangement = Arrangement.spacedBy(Mc02Dimens.ModuleSpacing)
+            .background(p.bg)
+            .verticalScroll(rememberScrollState()),
+        verticalArrangement = Arrangement.spacedBy(Mc02Dimens.PanelGap)
     ) {
-        // Single-row 5-column segmented calibration step rail
-        Row(
-            modifier = Modifier
-                .fillMaxWidth()
-                .clip(RoundedCornerShape(Mc02Dimens.RadiusKey))
-                .background(BgPanel)
-                .border(1.dp, BorderHairline, RoundedCornerShape(Mc02Dimens.RadiusKey)),
-            horizontalArrangement = Arrangement.spacedBy(1.dp)
-        ) {
-            stepItems.forEachIndexed { idx, (code, label) ->
-                val selected = activeStep == idx
-                val verified = stepVerified[idx]
-                val topAccent = when {
-                    selected -> SignalCyan
-                    verified -> SignalMint
-                    else -> BorderHairline
-                }
-                Column(
-                    modifier = Modifier
-                        .weight(1f)
-                        .background(if (selected) BgCell else BgPanel)
-                        .clickable { activeStep = idx },
-                    horizontalAlignment = Alignment.CenterHorizontally
-                ) {
-                    Box(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .height(2.5.dp)
-                            .background(topAccent)
-                    )
+        Column(modifier = Modifier.fillMaxWidth()) {
+            ModuleIndexBand(
+                index = "02",
+                title = "五步校准向导",
+                tag = "CALIBRATION // 5-STEP WIZARD"
+            )
+
+            // 5-Step Pixel StepRail (Pin 2 cobalt + lime active block, exposed matrix)
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .background(p.surface)
+                    .exposedMatrix(cols = 5, rows = 1, lineColor = p.matrixLine)
+            ) {
+                stepItems.forEachIndexed { idx, (code, label) ->
+                    val isSelected = activeStep == idx
+                    val verified = stepVerified[idx]
+                    val interactionSource = remember { MutableInteractionSource() }
+                    val topBar = when {
+                        isSelected -> p.lime
+                        verified -> p.mint
+                        else -> Color.Transparent
+                    }
+
                     Column(
-                        modifier = Modifier.padding(vertical = 9.dp),
-                        horizontalAlignment = Alignment.CenterHorizontally,
-                        verticalArrangement = Arrangement.spacedBy(2.dp)
+                        modifier = Modifier
+                            .weight(1f)
+                            .heightIn(min = Mc02Dimens.MinTouch)
+                            .background(if (isSelected) p.cobalt else Color.Transparent)
+                            .semantics {
+                                role = Role.Tab
+                                selected = isSelected
+                            }
+                            .clickable(
+                                interactionSource = interactionSource,
+                                indication = PressInvertIndication(p.ink),
+                                onClick = { activeStep = idx }
+                            ),
+                        horizontalAlignment = Alignment.CenterHorizontally
                     ) {
-                        Text(
-                            text = code,
-                            color = when {
-                                selected -> SignalCyan
-                                verified -> SignalMint
-                                else -> InkMuted
-                            },
-                            style = Mc02TextStyles.microLabel.copy(fontWeight = FontWeight.Bold)
+                        Box(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .height(Mc02Dimens.ActiveBar)
+                                .background(topBar)
                         )
-                        Text(
-                            text = label,
-                            color = if (selected) InkPrimary else InkSecondary,
-                            style = Mc02TextStyles.labelUi.copy(fontSize = 11.sp),
-                            maxLines = 1
-                        )
+                        Column(
+                            modifier = Modifier.padding(vertical = 8.dp),
+                            horizontalAlignment = Alignment.CenterHorizontally,
+                            verticalArrangement = Arrangement.spacedBy(4.dp)
+                        ) {
+                            PixelNumeral(
+                                text = code,
+                                cell = 2.5.dp,
+                                color = when {
+                                    isSelected -> p.lime
+                                    verified -> p.mintInk
+                                    else -> p.ink3
+                                }
+                            )
+                            Text(
+                                text = label,
+                                color = if (isSelected) Color.White else p.ink2,
+                                style = Mc02TextStyles.labelUi.copy(fontSize = 11.sp),
+                                maxLines = 1
+                            )
+                        }
                     }
                 }
             }
+            HorizontalDivider(thickness = hairline, color = p.matrixLine)
         }
 
         // High-contrast ARMED safety interlock warning for Steps 1..4
         if (t.isArmed && activeStep != 4) {
-            InterlockHazardBanner(
+            InterlockStrip(
                 title = "底盘处于解锁态 (ARMED) · 禁止写入校准参数",
                 detail = "传感器轴向、四髋零点与双轮电调映射仅允许在安全锁定态写入。请先一键锁定或点击右上角急停。",
                 actionLabel = "立即锁定为零力矩校准模式",
@@ -178,24 +205,21 @@ fun CalibrationWizardScreen(
             )
         }
 
-        val writeAreaAlpha = if (t.isArmed && activeStep != 4) 0.62f else 1f
+        val writeAreaAlpha = if (t.isArmed && activeStep != 4) 0.58f else 1f
 
         when (activeStep) {
             // ================= STEP 1: PRE-FLIGHT SENSOR CHECK =================
             0 -> {
-                InstrumentModuleCard(
-                    indexTag = "01/05",
+                Panel(
+                    index = 1,
                     title = "CAN 总线与传感器零增益体检",
-                    microTag = "0x02 PING_SENSORS",
-                    subtitle = "向 FDCAN1/2/3 下发 kp=0, kd=0, tau=0 零力矩轮询帧，仅核对 BMI088、4 路小米髋关节与 2 路 M3508 编码器及在线状态。",
-                    accent = SignalCyan
+                    tag = "0x02 PING_SENSORS",
+                    subtitle = "向 FDCAN1/2/3 下发 kp=0, kd=0, tau=0 零力矩轮询帧，仅核对 BMI088、4 路小米髋关节与 2 路 M3508 编码器及在线状态。"
                 ) {
-                    TactileKeyButton(
+                    PrimaryKey(
                         text = "发送零增益编码器轮询 (0x02 PING)",
                         sublabel = "ZERO-TORQUE BUS PROBE",
                         onClick = viewModel::pingSensors,
-                        accent = SignalCyan,
-                        filled = true,
                         modifier = Modifier.fillMaxWidth()
                     )
 
@@ -238,81 +262,76 @@ fun CalibrationWizardScreen(
                         ok = t.isWheelMotorOnline(1)
                     )
 
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.SpaceBetween,
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        StatusPill(
-                            text = if (step1Ready) "7/7 硬件在线通过" else "存在离线传感器",
-                            color = if (step1Ready) SignalMint else SignalAmber,
-                            showDot = true,
-                            modifier = Modifier
-                                .weight(1f, fill = false)
-                                .padding(end = 8.dp)
-                        )
-                        TactileKeyButton(
-                            text = "下一步：IMU 轴向 →",
-                            onClick = { activeStep = 1 },
-                            accent = SignalCyan,
-                            filled = false,
-                            minHeight = 48.dp
-                        )
-                    }
+                    StatusBlock(
+                        text = if (step1Ready) "7/7 硬件在线通过" else "存在离线传感器",
+                        fillColor = if (step1Ready) p.mint else p.amber,
+                        textColor = Color.Black,
+                        showDot = true,
+                        modifier = Modifier.fillMaxWidth()
+                    )
+
+                    NextStepKey(
+                        text = "下一步：IMU 轴向",
+                        onClick = { activeStep = 1 }
+                    )
                 }
             }
 
             // ================= STEP 2: IMU AXIS AUTO-SOLVER & LEVEL =================
             1 -> {
                 val curCfg = ImuAxisSolver.unpack(t.imuAxisCode)
-                InstrumentModuleCard(
-                    indexTag = "02/05",
+                Panel(
+                    index = 2,
                     title = "BMI088 安装轴向与水平校准",
-                    microTag = "AXIS #${t.imuAxisCode}",
-                    subtitle = "对齐 MuJoCo 机体系 (+X 前 / +Y 左 / +Z 上)。当前生效：${curCfg?.formatLabel() ?: "#${t.imuAxisCode}"}",
-                    accent = SignalCyan
+                    tag = "AXIS #${t.imuAxisCode}",
+                    subtitle = "对齐 MuJoCo 机体系 (+X 前 / +Y 左 / +Z 上)。当前生效：${curCfg?.formatLabel() ?: "#${t.imuAxisCode}"}"
                 ) {
-                    // 3-column live attitude tabular matrix
+                    // 3-column live attitude matrix
                     Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .background(p.surfaceRaised)
+                            .exposedMatrix(cols = 3, rows = 1, lineColor = p.matrixLine, drawOuterBorder = true)
                     ) {
-                        TelemetryMetricCell(
+                        MatrixCell(
                             label = "ROLL",
                             value = "%+06.1f".format(t.rollDeg),
                             unit = "DEG",
-                            valueColor = SignalCyan,
+                            valueColor = p.cobaltInk,
+                            valueStyle = Mc02TextStyles.telemetryLarge,
                             modifier = Modifier.weight(1f)
                         )
-                        TelemetryMetricCell(
+                        MatrixCell(
                             label = "PITCH",
                             value = "%+06.1f".format(t.pitchDeg),
                             unit = "DEG",
-                            valueColor = SignalMint,
+                            valueColor = p.mintInk,
+                            valueStyle = Mc02TextStyles.telemetryLarge,
                             modifier = Modifier.weight(1f)
                         )
-                        TelemetryMetricCell(
+                        MatrixCell(
                             label = "YAW",
                             value = "%+06.1f".format(t.yawDeg),
                             unit = "DEG",
-                            valueColor = SignalViolet,
+                            valueColor = p.cad3,
+                            valueStyle = Mc02TextStyles.telemetryLarge,
                             modifier = Modifier.weight(1f)
                         )
                     }
 
-                    // UpInBody & Gyro raw well
+                    // UpInBody & Gyro readout well
                     Text(
                         text = "UpInBody [%+.2f,%+.2f,%+.2f]\nGyro     [%+.2f,%+.2f,%+.2f] r/s".format(
                             t.upInBody[0], t.upInBody[1], t.upInBody[2],
                             t.gyroRadS[0], t.gyroRadS[1], t.gyroRadS[2]
                         ),
-                        color = InkSecondary,
-                        style = Mc02TextStyles.captionMono,
+                        color = p.ink2,
+                        style = Mc02TextStyles.codeTag,
                         modifier = Modifier
                             .fillMaxWidth()
-                            .background(CanvasDeep, RoundedCornerShape(Mc02Dimens.RadiusKey))
-                            .border(1.dp, BorderHairline, RoundedCornerShape(Mc02Dimens.RadiusKey))
-                            .padding(horizontal = 8.dp, vertical = 6.dp)
+                            .background(p.surfaceRaised)
+                            .border(1.dp, p.matrixLine)
+                            .padding(horizontal = 8.dp, vertical = 7.dp)
                     )
 
                     ChecklistRow(
@@ -331,12 +350,12 @@ fun CalibrationWizardScreen(
                         ok = t.rollDeg > 8f && t.upInBody[1] > 0.14f
                     )
 
-                    HorizontalDivider(thickness = 1.dp, color = BorderHairline)
+                    HorizontalDivider(thickness = hairline, color = p.matrixLine)
 
                     // Method 1: Two-Pose Static Gravity Auto-Solver
                     Text(
                         text = "AUTO-SOLVER // 方式一：两步静态重力自动解算 (免查原理图)",
-                        color = SignalMint,
+                        color = p.mintInk,
                         style = Mc02TextStyles.microLabel.copy(fontWeight = FontWeight.Bold)
                     )
                     Row(
@@ -346,20 +365,19 @@ fun CalibrationWizardScreen(
                         horizontalArrangement = Arrangement.spacedBy(8.dp)
                     ) {
                         val p1Done = state.pose1LevelSensorAcc != null
-                        TactileKeyButton(
+                        SecondaryKey(
                             text = if (p1Done) "1.水平已采 ✓" else "1.采水平直立",
                             sublabel = "POSE A LEVEL",
+                            accent = if (p1Done) p.mintInk else p.ink,
+                            ledColor = if (p1Done) p.mint else null,
                             onClick = viewModel::captureImuPose1Level,
-                            accent = if (p1Done) SignalMint else InkPrimary,
-                            filled = false,
                             modifier = Modifier.weight(1f)
                         )
-                        TactileKeyButton(
+                        SecondaryKey(
                             text = "2.低头30°解算",
                             sublabel = "POSE B PITCH+",
+                            accent = p.cobaltInk,
                             onClick = viewModel::captureImuPose2NoseDownAndSolve,
-                            accent = SignalCyan,
-                            filled = false,
                             modifier = Modifier.weight(1f)
                         )
                     }
@@ -369,8 +387,8 @@ fun CalibrationWizardScreen(
                             Column(
                                 modifier = Modifier
                                     .fillMaxWidth()
-                                    .background(MintSurface, RoundedCornerShape(Mc02Dimens.RadiusKey))
-                                    .border(1.dp, SignalMint, RoundedCornerShape(Mc02Dimens.RadiusKey))
+                                    .background(p.surfaceRaised)
+                                    .border(1.5.dp, p.mint)
                                     .padding(10.dp),
                                 verticalArrangement = Arrangement.spacedBy(8.dp)
                             ) {
@@ -381,36 +399,52 @@ fun CalibrationWizardScreen(
                                 ) {
                                     Text(
                                         text = res.config.formatLabel(),
-                                        color = SignalMint,
+                                        color = p.mintInk,
                                         style = Mc02TextStyles.metricCompact,
                                         modifier = Modifier
                                             .weight(1f)
                                             .padding(end = 8.dp)
                                     )
-                                    StatusPill(
+                                    StatusBlock(
                                         text = "置信度 ${(res.confidence * 100f).toInt()}%",
-                                        color = SignalMint
+                                        fillColor = p.mint,
+                                        textColor = Color.Black
                                     )
                                 }
-                                TactileKeyButton(
+                                PrimaryKey(
                                     text = "一键写入解算轴向并重校准",
                                     onClick = { viewModel.applyImuAxisCode(res.config.code) },
-                                    accent = SignalMint,
-                                    filled = true,
                                     modifier = Modifier.fillMaxWidth()
                                 )
                             }
                         }
                     }
 
-                    HorizontalDivider(thickness = 1.dp, color = BorderHairline)
+                    HorizontalDivider(thickness = hairline, color = p.matrixLine)
 
-                    // Method 2: Manual 48-State Selector & Stationary Gyro Calibration
-                    Text(
-                        text = "MANUAL 48-STATE // 方式二：手动轴向编码 & 静止陀螺零偏校准",
-                        color = SignalViolet,
-                        style = Mc02TextStyles.microLabel.copy(fontWeight = FontWeight.Bold)
-                    )
+                    // Method 2: Manual Stepper with Right-Handed 24-State Filter
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Text(
+                            text = "MANUAL // 手动轴向编码 & 静止校准",
+                            color = p.ink2,
+                            style = Mc02TextStyles.microLabel.copy(fontWeight = FontWeight.Bold),
+                            modifier = Modifier
+                                .weight(1f)
+                                .padding(end = 8.dp)
+                        )
+                        SegmentedKeyChip(
+                            label = if (rightHandedOnly) "仅右手系 24" else "全部 48 态",
+                            selected = rightHandedOnly,
+                            onClick = { rightHandedOnly = !rightHandedOnly },
+                            accent = p.cobalt,
+                            minHeight = 36.dp
+                        )
+                    }
+
                     Row(
                         modifier = Modifier
                             .fillMaxWidth()
@@ -418,34 +452,47 @@ fun CalibrationWizardScreen(
                         horizontalArrangement = Arrangement.spacedBy(8.dp),
                         verticalAlignment = Alignment.CenterVertically
                     ) {
-                        TactileKeyButton(
+                        SecondaryKey(
                             text = "-1",
-                            onClick = { manualAxisCode = (manualAxisCode + 47) % 48 },
-                            accent = SignalViolet,
-                            filled = false,
-                            minHeight = 48.dp
+                            onClick = {
+                                manualAxisCode = if (rightHandedOnly) {
+                                    val idx = rhCodes.indexOf(manualAxisCode)
+                                    if (idx >= 0) rhCodes[(idx - 1 + rhCodes.size) % rhCodes.size] else rhCodes.first()
+                                } else {
+                                    (manualAxisCode + 47) % 48
+                                }
+                            },
+                            accent = p.cobaltInk,
+                            minHeight = Mc02Dimens.MinTouch
                         )
                         Box(
                             modifier = Modifier
                                 .weight(1f)
-                                .background(CanvasDeep, RoundedCornerShape(Mc02Dimens.RadiusKey))
-                                .border(1.dp, BorderHairline, RoundedCornerShape(Mc02Dimens.RadiusKey))
+                                .heightIn(min = Mc02Dimens.MinTouch)
+                                .background(p.surfaceRaised)
+                                .border(1.dp, p.matrixLine)
                                 .padding(horizontal = 8.dp, vertical = 10.dp),
                             contentAlignment = Alignment.Center
                         ) {
                             Text(
                                 text = ImuAxisSolver.unpack(manualAxisCode)?.formatLabel() ?: "#$manualAxisCode",
-                                color = InkPrimary,
-                                style = Mc02TextStyles.captionMono.copy(fontWeight = FontWeight.Bold),
+                                color = p.ink,
+                                style = Mc02TextStyles.codeTag.copy(fontWeight = FontWeight.Bold),
                                 textAlign = TextAlign.Center
                             )
                         }
-                        TactileKeyButton(
+                        SecondaryKey(
                             text = "+1",
-                            onClick = { manualAxisCode = (manualAxisCode + 1) % 48 },
-                            accent = SignalViolet,
-                            filled = false,
-                            minHeight = 48.dp
+                            onClick = {
+                                manualAxisCode = if (rightHandedOnly) {
+                                    val idx = rhCodes.indexOf(manualAxisCode)
+                                    if (idx >= 0) rhCodes[(idx + 1) % rhCodes.size] else rhCodes.first()
+                                } else {
+                                    (manualAxisCode + 1) % 48
+                                }
+                            },
+                            accent = p.cobaltInk,
+                            minHeight = Mc02Dimens.MinTouch
                         )
                     }
 
@@ -455,45 +502,34 @@ fun CalibrationWizardScreen(
                             .alpha(writeAreaAlpha),
                         horizontalArrangement = Arrangement.spacedBy(8.dp)
                     ) {
-                        TactileKeyButton(
+                        SecondaryKey(
                             text = "写入手动 #$manualAxisCode",
                             onClick = { viewModel.applyImuAxisCode(manualAxisCode) },
-                            accent = SignalViolet,
-                            filled = false,
+                            accent = p.cobaltInk,
+                            minHeight = Mc02Dimens.PrimaryKey,
                             modifier = Modifier.weight(1f)
                         )
-                        TactileKeyButton(
+                        PrimaryKey(
                             text = "静止校准陀螺/水平",
                             onClick = viewModel::calibrateImuStationary,
-                            accent = SignalCyan,
-                            filled = true,
                             modifier = Modifier.weight(1.1f)
                         )
                     }
 
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.End
-                    ) {
-                        TactileKeyButton(
-                            text = "下一步：四髋零点 →",
-                            onClick = { activeStep = 2 },
-                            accent = SignalCyan,
-                            filled = false,
-                            minHeight = 48.dp
-                        )
-                    }
+                    NextStepKey(
+                        text = "下一步：四髋零点",
+                        onClick = { activeStep = 2 }
+                    )
                 }
             }
 
             // ================= STEP 3: FOUR-HIP STANDING ZERO =================
             2 -> {
-                InstrumentModuleCard(
-                    indexTag = "03/05",
+                Panel(
+                    index = 3,
                     title = "四路小米髋关节站姿零点捕获",
-                    microTag = "NOMINAL +0.425 / -0.225",
-                    subtitle = "将底盘置于标定架名义站姿（前髋 +0.425 rad / +24.4°，后髋 -0.225 rad / -12.9°），一键捕获反推编码器零偏；绿区代表 ±35 mrad 合格带。",
-                    accent = SignalMint
+                    tag = "NOMINAL +0.425 / -0.225",
+                    subtitle = "将底盘置于标定架名义站姿（前髋 +0.425 rad / +24.4°，后髋 -0.225 rad / -12.9°），一键捕获反推编码器零偏；斜纹绿区代表 ±35 mrad 合格带。"
                 ) {
                     Row(
                         modifier = Modifier
@@ -501,86 +537,46 @@ fun CalibrationWizardScreen(
                             .alpha(writeAreaAlpha),
                         horizontalArrangement = Arrangement.spacedBy(8.dp)
                     ) {
-                        TactileKeyButton(
+                        SecondaryKey(
                             text = "刷新编码器",
                             onClick = viewModel::pingSensors,
-                            accent = SignalCyan,
-                            filled = false,
+                            minHeight = Mc02Dimens.PrimaryKey,
                             modifier = Modifier.weight(0.9f)
                         )
-                        TactileKeyButton(
+                        PrimaryKey(
                             text = "捕获名义站姿零点",
                             sublabel = "0x05 ZERO_HIPS",
                             onClick = viewModel::captureHipNominalStandingZero,
-                            accent = SignalMint,
-                            filled = true,
                             modifier = Modifier.weight(1.3f)
                         )
                     }
 
-                    for (i in 0..3) {
-                        val nom = BridgeProtocol.NOMINAL_HIPS_RAD[i]
-                        val errMrad = ((t.qHipRad[i] - nom) * 1000f).toInt()
-                        val inBand = abs(errMrad) <= 35
-                        Column(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .background(BgCell, RoundedCornerShape(Mc02Dimens.RadiusKey))
-                                .border(
-                                    1.dp,
-                                    if (inBand) SignalMint.copy(alpha = 0.35f) else BorderHairline,
-                                    RoundedCornerShape(Mc02Dimens.RadiusKey)
-                                )
-                                .padding(10.dp),
-                            verticalArrangement = Arrangement.spacedBy(7.dp)
-                        ) {
+                    if (widthClass == Mc02WidthClass.COMPACT) {
+                        for (i in 0..3) {
+                            HipZeroCell(
+                                hipIdx = i,
+                                pRawRad = t.pHipRawRad[i],
+                                qHipRad = t.qHipRad[i],
+                                offsetMrad = state.hipOffsetsMrad[i],
+                                writeAreaAlpha = writeAreaAlpha,
+                                onNudge = { delta -> viewModel.nudgeHipZeroOffset(i, delta) }
+                            )
+                        }
+                    } else {
+                        for (row in 0..1) {
                             Row(
                                 modifier = Modifier.fillMaxWidth(),
-                                horizontalArrangement = Arrangement.SpaceBetween,
-                                verticalAlignment = Alignment.CenterVertically
+                                horizontalArrangement = Arrangement.spacedBy(8.dp)
                             ) {
-                                Text(
-                                    text = BridgeProtocol.HIP_NAMES[i],
-                                    color = InkPrimary,
-                                    style = Mc02TextStyles.labelUi
-                                )
-                                StatusPill(
-                                    text = "误差 %+d mrad".format(errMrad),
-                                    color = if (inBand) SignalMint else SignalAmber
-                                )
-                            }
-
-                            BidirectionalGaugeBar(
-                                value = errMrad.toFloat(),
-                                maxAbs = 120f,
-                                toleranceBandAbs = 35f
-                            )
-
-                            Row(
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .background(CanvasDeep, RoundedCornerShape(Mc02Dimens.RadiusTag))
-                                    .padding(horizontal = 7.dp, vertical = 4.dp),
-                                horizontalArrangement = Arrangement.SpaceBetween
-                            ) {
-                                Text("p=%+.3f".format(t.pHipRawRad[i]), color = InkSecondary, style = Mc02TextStyles.microLabel.copy(letterSpacing = 0.2.sp))
-                                Text("off=%+dm".format(state.hipOffsetsMrad[i]), color = SignalCyan, style = Mc02TextStyles.microLabel.copy(fontWeight = FontWeight.Bold, letterSpacing = 0.2.sp))
-                                Text("q=%+.3f".format(t.qHipRad[i]), color = InkPrimary, style = Mc02TextStyles.microLabel.copy(letterSpacing = 0.2.sp))
-                                Text("nom=%+.2f".format(nom), color = InkMuted, style = Mc02TextStyles.microLabel.copy(letterSpacing = 0.2.sp))
-                            }
-
-                            Row(
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .alpha(writeAreaAlpha),
-                                horizontalArrangement = Arrangement.spacedBy(5.dp)
-                            ) {
-                                listOf(-20, -5, +5, +20).forEach { delta ->
-                                    SegmentedKeyChip(
-                                        label = "%+d".format(delta),
-                                        selected = false,
-                                        onClick = { viewModel.nudgeHipZeroOffset(i, delta) },
-                                        accent = SignalCyan,
+                                for (col in 0..1) {
+                                    val i = row * 2 + col
+                                    HipZeroCell(
+                                        hipIdx = i,
+                                        pRawRad = t.pHipRawRad[i],
+                                        qHipRad = t.qHipRad[i],
+                                        offsetMrad = state.hipOffsetsMrad[i],
+                                        writeAreaAlpha = writeAreaAlpha,
+                                        onNudge = { delta -> viewModel.nudgeHipZeroOffset(i, delta) },
                                         modifier = Modifier.weight(1f)
                                     )
                                 }
@@ -592,123 +588,127 @@ fun CalibrationWizardScreen(
                         modifier = Modifier
                             .fillMaxWidth()
                             .alpha(writeAreaAlpha),
-                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        horizontalArrangement = Arrangement.spacedBy(Mc02Dimens.DeadZone)
                     ) {
-                        TactileKeyButton(
+                        SecondaryKey(
                             text = "恢复实车预设零点",
                             onClick = { viewModel.applyHipZeroPreset(clearToRaw = false) },
-                            accent = SignalCyan,
-                            filled = false,
+                            minHeight = Mc02Dimens.PrimaryKey,
                             modifier = Modifier.weight(1f)
                         )
-                        TactileKeyButton(
+                        HoldToConfirmKey(
                             text = "清零偏移(原始角)",
-                            onClick = { viewModel.applyHipZeroPreset(clearToRaw = true) },
-                            accent = SignalAmber,
-                            filled = false,
+                            sublabel = "HOLD 1.2S CLEAR",
+                            durationMs = 1200,
+                            fillColor = p.amber,
+                            fillInkColor = Color.Black,
+                            onConfirm = { viewModel.applyHipZeroPreset(clearToRaw = true) },
                             modifier = Modifier.weight(1f)
                         )
                     }
 
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.End
-                    ) {
-                        TactileKeyButton(
-                            text = "下一步：双轮极性 →",
-                            onClick = { activeStep = 3 },
-                            accent = SignalCyan,
-                            filled = false,
-                            minHeight = 48.dp
-                        )
-                    }
+                    NextStepKey(
+                        text = "下一步：双轮极性",
+                        onClick = { activeStep = 3 }
+                    )
                 }
             }
 
             // ================= STEP 4: WHEEL ESC ID & POLARITY =================
             3 -> {
-                InstrumentModuleCard(
-                    indexTag = "04/05",
+                Panel(
+                    index = 4,
                     title = "M3508 双轮电调 ID 与前进极性",
-                    microTag = "0x08 WHEEL_MAP",
-                    subtitle = "悬空手推校验：向前拨动左轮应有 dq_L > 0，向前拨动右轮应有 dq_R > 0（进度条向右亮绿）。若向左亮红请翻转对应极性。",
-                    accent = SignalCyan
+                    tag = "0x08 WHEEL_MAP",
+                    subtitle = "悬空手推校验：向前拨动左轮应有 dq_L > 0，向前拨动右轮应有 dq_R > 0（进度条向右亮绿）。若向左亮红请翻转对应极性。"
                 ) {
-                    WheelConfigCard(
-                        label = "左轮 M3508",
-                        selectedEsc = stagedLeftEsc,
-                        sign = stagedLeftSign,
-                        liveSpeedRadS = t.dqWheelRadS[0],
-                        onSelectEsc = { stagedLeftEsc = it },
-                        onToggleSign = { stagedLeftSign = -stagedLeftSign }
-                    )
-
-                    WheelConfigCard(
-                        label = "右轮 M3508",
-                        selectedEsc = stagedRightEsc,
-                        sign = stagedRightSign,
-                        liveSpeedRadS = t.dqWheelRadS[1],
-                        onSelectEsc = { stagedRightEsc = it },
-                        onToggleSign = { stagedRightSign = -stagedRightSign }
-                    )
+                    if (widthClass == Mc02WidthClass.COMPACT) {
+                        WheelConfigCell(
+                            label = "左轮 M3508",
+                            selectedEsc = stagedLeftEsc,
+                            sign = stagedLeftSign,
+                            liveSpeedRadS = t.dqWheelRadS[0],
+                            onSelectEsc = { stagedLeftEsc = it },
+                            onToggleSign = { stagedLeftSign = -stagedLeftSign }
+                        )
+                        WheelConfigCell(
+                            label = "右轮 M3508",
+                            selectedEsc = stagedRightEsc,
+                            sign = stagedRightSign,
+                            liveSpeedRadS = t.dqWheelRadS[1],
+                            onSelectEsc = { stagedRightEsc = it },
+                            onToggleSign = { stagedRightSign = -stagedRightSign }
+                        )
+                    } else {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            WheelConfigCell(
+                                label = "左轮 M3508",
+                                selectedEsc = stagedLeftEsc,
+                                sign = stagedLeftSign,
+                                liveSpeedRadS = t.dqWheelRadS[0],
+                                onSelectEsc = { stagedLeftEsc = it },
+                                onToggleSign = { stagedLeftSign = -stagedLeftSign },
+                                modifier = Modifier.weight(1f)
+                            )
+                            WheelConfigCell(
+                                label = "右轮 M3508",
+                                selectedEsc = stagedRightEsc,
+                                sign = stagedRightSign,
+                                liveSpeedRadS = t.dqWheelRadS[1],
+                                onSelectEsc = { stagedRightEsc = it },
+                                onToggleSign = { stagedRightSign = -stagedRightSign },
+                                modifier = Modifier.weight(1f)
+                            )
+                        }
+                    }
 
                     val conflict = stagedLeftEsc == stagedRightEsc
                     if (conflict) {
                         Row(
                             modifier = Modifier
                                 .fillMaxWidth()
-                                .background(DangerSurface, RoundedCornerShape(Mc02Dimens.RadiusKey))
-                                .border(1.dp, SignalDanger, RoundedCornerShape(Mc02Dimens.RadiusKey))
-                                .padding(horizontal = 10.dp, vertical = 7.dp),
+                                .background(p.danger)
+                                .padding(horizontal = 10.dp, vertical = 8.dp),
                             horizontalArrangement = Arrangement.spacedBy(8.dp),
                             verticalAlignment = Alignment.CenterVertically
                         ) {
-                            StatusPill(text = "CONFLICT", color = SignalDanger, filled = true)
+                            StatusBlock(text = "CONFLICT", fillColor = Color.Black, textColor = p.danger)
                             Text(
                                 text = "左右轮电调 ESC ID 不能相同！",
-                                color = SignalDanger,
-                                style = Mc02TextStyles.labelUi
+                                color = Color.Black,
+                                style = Mc02TextStyles.labelUi.copy(fontWeight = FontWeight.Bold)
                             )
                         }
                     }
 
-                    TactileKeyButton(
+                    PrimaryKey(
                         text = "写入轮映射 L=ESC$stagedLeftEsc(${if (stagedLeftSign > 0) "+1" else "-1"}) · R=ESC$stagedRightEsc(${if (stagedRightSign > 0) "+1" else "-1"})",
                         onClick = {
                             viewModel.applyWheelMap(stagedLeftEsc, stagedRightEsc, stagedLeftSign, stagedRightSign)
                         },
                         enabled = !conflict,
-                        accent = SignalCyan,
-                        filled = true,
                         modifier = Modifier
                             .fillMaxWidth()
                             .alpha(writeAreaAlpha)
                     )
 
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.End
-                    ) {
-                        TactileKeyButton(
-                            text = "下一步：吊架试车 →",
-                            onClick = { activeStep = 4 },
-                            accent = SignalCyan,
-                            filled = false,
-                            minHeight = 48.dp
-                        )
-                    }
+                    NextStepKey(
+                        text = "下一步：吊架试车",
+                        onClick = { activeStep = 4 }
+                    )
                 }
             }
 
             // ================= STEP 5: TETHERED LOW-GAIN TRIAL =================
             4 -> {
-                InstrumentModuleCard(
-                    indexTag = "05/05",
+                Panel(
+                    index = 5,
                     title = "保护吊架低增益试车与遥控解锁",
-                    microTag = "TETHERED TRIAL // ARM",
-                    subtitle = "首次闭环强烈建议先设 25%~40% 力矩增益并在吊绳保护下运行 2.0s 定时试车，确认平衡收敛方向无误后再逐步升至 100%。",
-                    accent = SignalMint,
-                    showLeftStripe = t.isArmed
+                    tag = "TETHERED TRIAL // ARM",
+                    subtitle = "首次闭环强烈建议先设 25%~40% 力矩增益并在吊绳保护下运行 2.0s 定时试车，确认平衡收敛方向无误后再逐步升至 100%。"
                 ) {
                     ChecklistRow(
                         name = "试车前自动安全联锁检查",
@@ -724,12 +724,13 @@ fun CalibrationWizardScreen(
                     ) {
                         Text(
                             text = "1. 安全力矩总增益预设",
-                            color = InkPrimary,
+                            color = p.ink,
                             style = Mc02TextStyles.labelUi
                         )
-                        StatusPill(
+                        StatusBlock(
                             text = "MCU ${t.torqueScalePct}%",
-                            color = if (t.torqueScalePct <= 40) SignalAmber else SignalCyan
+                            fillColor = if (t.torqueScalePct <= 40) p.amber else p.mint,
+                            textColor = Color.Black
                         )
                     }
                     Row(
@@ -742,90 +743,116 @@ fun CalibrationWizardScreen(
                                 label = "$pct%",
                                 selected = active,
                                 onClick = { viewModel.applyTorqueScale(pct) },
-                                accent = if (pct <= 40) SignalAmber else SignalCyan,
+                                accent = if (pct <= 40) p.amber else p.cobalt,
                                 modifier = Modifier.weight(1f)
                             )
                         }
                     }
 
-                    HorizontalDivider(thickness = 1.dp, color = BorderHairline)
+                    HorizontalDivider(thickness = hairline, color = p.matrixLine)
 
-                    // 2) Tethered timed runs
+                    // 2) Tethered timed runs (HoldToConfirmKey 1.2s safety gate)
                     Text(
-                        text = "2. 吊架原地定时闭环试运行 (到期或倾角超限自动失能)",
-                        color = InkPrimary,
+                        text = "2. 吊架原地定时闭环试运行 (长按 1.2s 触发，到期或倾角超限自动失能)",
+                        color = p.ink,
                         style = Mc02TextStyles.labelUi
                     )
                     Row(
                         modifier = Modifier.fillMaxWidth(),
                         horizontalArrangement = Arrangement.spacedBy(8.dp)
                     ) {
-                        TactileKeyButton(
+                        HoldToConfirmKey(
                             text = "试运行 2.0 秒",
-                            sublabel = "TIMED 2000MS",
-                            onClick = { viewModel.startTetheredTimedRun(durationMs = 2000) },
-                            accent = SignalCyan,
-                            filled = true,
+                            sublabel = "HOLD 1.2S · 2000MS",
+                            durationMs = 1200,
+                            fillColor = p.cobalt,
+                            fillInkColor = Color.White,
+                            onConfirm = { viewModel.startTetheredTimedRun(durationMs = 2000) },
                             modifier = Modifier.weight(1f)
                         )
-                        TactileKeyButton(
+                        HoldToConfirmKey(
                             text = "试运行 4.0 秒",
-                            sublabel = "TIMED 4000MS",
-                            onClick = { viewModel.startTetheredTimedRun(durationMs = 4000) },
-                            accent = SignalViolet,
-                            filled = true,
+                            sublabel = "HOLD 1.2S · 4000MS",
+                            durationMs = 1200,
+                            fillColor = p.violet,
+                            fillInkColor = Color.White,
+                            onConfirm = { viewModel.startTetheredTimedRun(durationMs = 4000) },
                             modifier = Modifier.weight(1f)
                         )
                     }
 
-                    HorizontalDivider(thickness = 1.dp, color = BorderHairline)
+                    HorizontalDivider(thickness = hairline, color = p.matrixLine)
 
                     // 3) Master Arm / Disarm control
                     Text(
                         text = "3. 正式交由 DualSense 手柄 L1 死区键控制",
-                        color = InkPrimary,
+                        color = p.ink,
                         style = Mc02TextStyles.labelUi
                     )
-                    TactileKeyButton(
-                        text = if (t.isArmed) "已解锁待命 — 点击立即上锁停机" else "解锁底盘 (按住 DS5 L1 使能闭环)",
-                        sublabel = if (t.isArmed) "ARMED · TAP TO DISARM" else "SAFE LOCKED · TAP TO ARM",
-                        onClick = { viewModel.setArmTeleop(!t.isArmed) },
-                        accent = if (t.isArmed) SignalDanger else SignalMint,
-                        filled = true,
-                        minHeight = 54.dp,
-                        contentColorOverride = if (t.isArmed) Color.White else Color(0xFF041D0E),
-                        modifier = Modifier.fillMaxWidth()
-                    )
+                    if (t.isArmed) {
+                        DangerKey(
+                            text = "已解锁待命 — 点击立即上锁停机",
+                            sublabel = "ARMED · TAP TO DISARM",
+                            onClick = { viewModel.setArmTeleop(false) },
+                            modifier = Modifier.fillMaxWidth()
+                        )
+                    } else {
+                        HoldToConfirmKey(
+                            text = "解锁底盘 (按住 DS5 L1 使能闭环)",
+                            sublabel = "SAFE LOCKED · HOLD 1.2S TO ARM",
+                            durationMs = 1200,
+                            fillColor = p.amber,
+                            fillInkColor = Color.Black,
+                            onConfirm = { viewModel.setArmTeleop(true) },
+                            modifier = Modifier.fillMaxWidth()
+                        )
+                    }
                 }
             }
         }
 
-        Spacer(modifier = Modifier.height(12.dp))
+        Spacer(modifier = Modifier.height(Mc02Dimens.PanelGap))
     }
 }
 
 @Composable
-private fun WheelConfigCard(
-    label: String,
-    selectedEsc: Int,
-    sign: Int,
-    liveSpeedRadS: Float,
-    onSelectEsc: (Int) -> Unit,
-    onToggleSign: () -> Unit
+private fun NextStepKey(
+    text: String,
+    onClick: () -> Unit
 ) {
-    val forwardOk = liveSpeedRadS > 0.4f
-    val reverseWarn = liveSpeedRadS < -0.4f
-    val statusColor = when {
-        forwardOk -> SignalMint
-        reverseWarn -> SignalDanger
-        else -> SignalCyan
-    }
+    val p = Mc02Theme.palette
+    SecondaryKey(
+        text = text,
+        onClick = onClick,
+        accent = p.cobaltInk,
+        minHeight = Mc02Dimens.MinTouch,
+        trailing = {
+            PixelArrowRight(cell = 2.dp, color = p.cobaltInk)
+        },
+        modifier = Modifier.fillMaxWidth()
+    )
+}
+
+@Composable
+private fun HipZeroCell(
+    hipIdx: Int,
+    pRawRad: Float,
+    qHipRad: Float,
+    offsetMrad: Int,
+    writeAreaAlpha: Float,
+    onNudge: (Int) -> Unit,
+    modifier: Modifier = Modifier
+) {
+    val p = Mc02Theme.palette
+    val nom = BridgeProtocol.NOMINAL_HIPS_RAD[hipIdx]
+    val errMrad = ((qHipRad - nom) * 1000f).toInt()
+    val inBand = abs(errMrad) <= 35
 
     Column(
-        modifier = Modifier
+        modifier = modifier
             .fillMaxWidth()
-            .background(BgCell, RoundedCornerShape(Mc02Dimens.RadiusKey))
-            .border(1.dp, BorderHairline, RoundedCornerShape(Mc02Dimens.RadiusKey))
+            .background(p.surfaceRaised)
+            .border(1.dp, if (inBand) p.mint else p.matrixLine)
             .padding(10.dp),
         verticalArrangement = Arrangement.spacedBy(7.dp)
     ) {
@@ -834,32 +861,120 @@ private fun WheelConfigCard(
             horizontalArrangement = Arrangement.SpaceBetween,
             verticalAlignment = Alignment.CenterVertically
         ) {
-            Text(text = label, color = InkPrimary, style = Mc02TextStyles.labelUi, maxLines = 1, modifier = Modifier.padding(end = 8.dp))
-            StatusPill(
+            Text(
+                text = BridgeProtocol.HIP_NAMES[hipIdx],
+                color = p.ink,
+                style = Mc02TextStyles.labelUi
+            )
+            StatusBlock(
+                text = "误差 %+d mrad".format(errMrad),
+                fillColor = if (inBand) p.mint else p.amber,
+                textColor = Color.Black
+            )
+        }
+
+        BidirectionalGauge(
+            value = errMrad.toFloat(),
+            maxAbs = 120f,
+            toleranceBandAbs = 35f
+        )
+
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .background(p.surface)
+                .exposedMatrix(cols = 4, rows = 1, lineColor = p.matrixLine, drawOuterBorder = true)
+                .padding(horizontal = 6.dp, vertical = 5.dp),
+            horizontalArrangement = Arrangement.SpaceBetween
+        ) {
+            Text("p=%+.3f".format(pRawRad), color = p.ink2, style = Mc02TextStyles.microLabel.copy(letterSpacing = 0.2.sp))
+            Text("off=%+dm".format(offsetMrad), color = p.cobaltInk, style = Mc02TextStyles.microLabel.copy(fontWeight = FontWeight.Bold, letterSpacing = 0.2.sp))
+            Text("q=%+.3f".format(qHipRad), color = p.ink, style = Mc02TextStyles.microLabel.copy(letterSpacing = 0.2.sp))
+            Text("nom=%+.2f".format(nom), color = p.ink3, style = Mc02TextStyles.microLabel.copy(letterSpacing = 0.2.sp))
+        }
+
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .alpha(writeAreaAlpha),
+            horizontalArrangement = Arrangement.spacedBy(5.dp)
+        ) {
+            listOf(-20, -5, +5, +20).forEach { delta ->
+                SegmentedKeyChip(
+                    label = "%+d".format(delta),
+                    selected = false,
+                    onClick = { onNudge(delta) },
+                    accent = p.cobalt,
+                    modifier = Modifier.weight(1f)
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun WheelConfigCell(
+    label: String,
+    selectedEsc: Int,
+    sign: Int,
+    liveSpeedRadS: Float,
+    onSelectEsc: (Int) -> Unit,
+    onToggleSign: () -> Unit,
+    modifier: Modifier = Modifier
+) {
+    val p = Mc02Theme.palette
+    val forwardOk = liveSpeedRadS > 0.4f
+    val reverseWarn = liveSpeedRadS < -0.4f
+    val badgeFill = when {
+        forwardOk -> p.mint
+        reverseWarn -> p.danger
+        else -> p.knockout
+    }
+
+    Column(
+        modifier = modifier
+            .fillMaxWidth()
+            .background(p.surfaceRaised)
+            .border(1.dp, p.matrixLine)
+            .padding(10.dp),
+        verticalArrangement = Arrangement.spacedBy(7.dp)
+    ) {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Text(
+                text = label,
+                color = p.ink,
+                style = Mc02TextStyles.labelUi,
+                maxLines = 1,
+                modifier = Modifier.padding(end = 8.dp)
+            )
+            StatusBlock(
                 text = "dq=%+.2f".format(liveSpeedRadS) + when {
                     forwardOk -> " 正向 ✓"
                     reverseWarn -> " 反向! 请翻转"
                     else -> " rad/s"
                 },
-                color = statusColor,
-                modifier = Modifier.weight(1f, fill = false)
+                fillColor = badgeFill,
+                textColor = if (forwardOk || reverseWarn) Color.Black else p.onKnockout
             )
         }
 
-        // Centered bidirectional velocity gauge (-15 .. 0 .. +15 rad/s)
-        BidirectionalGaugeBar(
+        BidirectionalGauge(
             value = liveSpeedRadS,
             maxAbs = 15f,
-            positiveColor = SignalMint,
-            negativeColor = SignalDanger
+            positiveColor = p.mint,
+            negativeColor = p.danger
         )
         Row(
             modifier = Modifier.fillMaxWidth(),
             horizontalArrangement = Arrangement.SpaceBetween
         ) {
-            Text("-15 REV", color = InkMuted, style = Mc02TextStyles.microLabel.copy(fontSize = 9.sp))
-            Text("0.0", color = InkSecondary, style = Mc02TextStyles.microLabel.copy(fontSize = 9.sp))
-            Text("+15 FWD", color = InkMuted, style = Mc02TextStyles.microLabel.copy(fontSize = 9.sp))
+            Text("-15 REV", color = p.ink3, style = Mc02TextStyles.microLabel)
+            Text("0.0", color = p.ink2, style = Mc02TextStyles.microLabel)
+            Text("+15 FWD", color = p.ink3, style = Mc02TextStyles.microLabel)
         }
 
         Row(
@@ -872,17 +987,19 @@ private fun WheelConfigCard(
                     label = "ESC$id",
                     selected = selectedEsc == id,
                     onClick = { onSelectEsc(id) },
-                    accent = SignalCyan,
+                    accent = p.cobalt,
                     modifier = Modifier.weight(1f)
                 )
             }
-            TactileKeyButton(
+            ToggleKey(
                 text = if (sign > 0) "+1" else "-1",
                 sublabel = "极性",
-                onClick = onToggleSign,
-                accent = if (sign > 0) SignalMint else SignalAmber,
-                filled = true,
-                minHeight = 48.dp
+                checked = sign > 0,
+                onCheckedChange = { onToggleSign() },
+                checkedFill = p.mint,
+                checkedInk = Color.Black,
+                minHeight = Mc02Dimens.MinTouch,
+                modifier = Modifier.weight(1.25f)
             )
         }
     }

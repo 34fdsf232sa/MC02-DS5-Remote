@@ -1,6 +1,9 @@
 package com.mc02.balance.viewmodel
 
 import android.app.Application
+import android.content.Context
+import android.net.Uri
+import androidx.core.content.FileProvider
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.mc02.balance.kinematics.ClosedChainLegPose
@@ -18,6 +21,7 @@ import com.mc02.balance.transport.DemoSimulatorTransport
 import com.mc02.balance.transport.LinkMode
 import com.mc02.balance.transport.TransportListener
 import com.mc02.balance.transport.WifiUdpTransport
+import com.mc02.balance.ui.theme.Mc02ThemeMode
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -26,6 +30,7 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import java.io.File
 import java.util.concurrent.atomic.AtomicInteger
 import kotlin.math.roundToInt
 
@@ -33,6 +38,7 @@ data class ScopeSample(
     val timeSec: Float,
     val rollDeg: Float,
     val pitchDeg: Float,
+    val yawDeg: Float = 0f,
     val gyroYRadS: Float,
     val qHipLf: Float,
     val qHipLr: Float,
@@ -40,6 +46,8 @@ data class ScopeSample(
     val qHipRr: Float,
     val tauHipLf: Float,
     val tauHipLr: Float,
+    val tauHipRf: Float = 0f,
+    val tauHipRr: Float = 0f,
     val dqWheelL: Float,
     val dqWheelR: Float,
     val tauWheelL: Float,
@@ -61,6 +69,8 @@ data class BalanceUiState(
     val wifiHostInput: String = BridgeProtocol.DEFAULT_WIFI_HOST,
     val telemetryHz: Int = 0,
     val rxTelemetryCount: Long = 0L,
+    val lastTelemetryEpochMs: Long = 0L,
+    val isTelemetryStale: Boolean = false,
     val telemetry: TelemetryFrame = TelemetryFrame(),
     val bridgeStatus: BridgeStatusFrame = BridgeStatusFrame(),
     val leftLegPose: ClosedChainLegPose = WheelLegKinematics.solveLeft(0.425f, -0.225f),
@@ -86,6 +96,9 @@ data class BalanceUiState(
 class BalanceViewModel(application: Application) : AndroidViewModel(application), TransportListener {
     companion object {
         const val MAX_SCOPE_SAMPLES = 240
+        private const val PREFS_NAME = "mc02_prefs"
+        private const val KEY_THEME_MODE = "theme_mode"
+        private const val STALE_THRESHOLD_MS = 500L
 
         /** Commands the MCU rejects with ACK_ERR_ARMED; blocked locally too while telemetry reports ARMED. */
         private val ARMED_INTERLOCKED_CMDS = setOf(
@@ -100,6 +113,10 @@ class BalanceViewModel(application: Application) : AndroidViewModel(application)
             BridgeProtocol.ACT_RUN_BENCHMARK
         )
     }
+
+    private val prefs = application.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+    private val _themeMode = MutableStateFlow(loadSavedThemeMode())
+    val themeMode: StateFlow<Mc02ThemeMode> = _themeMode.asStateFlow()
 
     private val _uiState = MutableStateFlow(BalanceUiState())
     val uiState: StateFlow<BalanceUiState> = _uiState.asStateFlow()
@@ -119,24 +136,60 @@ class BalanceViewModel(application: Application) : AndroidViewModel(application)
     private var scopeDecimator = 0
 
     init {
-        // Measure live incoming 0x82 telemetry Hz once per second
+        // Measure live incoming 0x82 telemetry Hz once per second & monitor 500 ms link staleness
         viewModelScope.launch(Dispatchers.Default) {
+            var tick = 0
             while (isActive) {
-                delay(1000L)
-                val hz = rxWindowCount.getAndSet(0)
-                _uiState.update { it.copy(telemetryHz = hz) }
+                delay(250L)
+                tick++
+                val now = System.currentTimeMillis()
+                val updateHz = (tick % 4) == 0
+                val hz = if (updateHz) rxWindowCount.getAndSet(0) else -1
+                _uiState.update { prev ->
+                    val stale = prev.linkConnected &&
+                        prev.lastTelemetryEpochMs > 0L &&
+                        (now - prev.lastTelemetryEpochMs) > STALE_THRESHOLD_MS
+                    val nextHz = if (updateHz) hz else prev.telemetryHz
+                    if (stale == prev.isTelemetryStale && nextHz == prev.telemetryHz) {
+                        prev
+                    } else {
+                        prev.copy(
+                            telemetryHz = nextHz,
+                            isTelemetryStale = stale
+                        )
+                    }
+                }
             }
         }
     }
 
+    private fun loadSavedThemeMode(): Mc02ThemeMode {
+        val raw = prefs.getString(KEY_THEME_MODE, Mc02ThemeMode.VOID.name)
+        return runCatching { Mc02ThemeMode.valueOf(raw ?: Mc02ThemeMode.VOID.name) }
+            .getOrDefault(Mc02ThemeMode.VOID)
+    }
+
+    fun setThemeMode(mode: Mc02ThemeMode) {
+        if (_themeMode.value == mode) return
+        _themeMode.value = mode
+        prefs.edit().putString(KEY_THEME_MODE, mode.name).apply()
+    }
+
     override fun onConnectionChanged(connected: Boolean, message: String) {
-        _uiState.update { it.copy(linkConnected = connected, linkMessage = message) }
+        _uiState.update {
+            it.copy(
+                linkConnected = connected,
+                linkMessage = message,
+                isTelemetryStale = if (!connected) false else it.isTelemetryStale
+            )
+        }
     }
 
     override fun onDownlinkFrame(frame: ParsedDownlinkFrame) {
         when (frame) {
             is TelemetryFrame -> {
                 rxWindowCount.incrementAndGet()
+                val nowMs = System.currentTimeMillis()
                 val leftPose = WheelLegKinematics.solveLeft(frame.qHipRad[0], frame.qHipRad[1])
                 val rightPose = WheelLegKinematics.solveRight(frame.qHipRad[2], frame.qHipRad[3])
 
@@ -155,11 +208,12 @@ class BalanceViewModel(application: Application) : AndroidViewModel(application)
                 if (!_uiState.value.scopePaused) {
                     scopeDecimator++
                     if ((scopeDecimator and 1) == 0) {
-                        val tSec = (System.currentTimeMillis() - scopeStartMs) * 0.001f
+                        val tSec = (nowMs - scopeStartMs) * 0.001f
                         val sample = ScopeSample(
                             timeSec = tSec,
                             rollDeg = frame.rollDeg,
                             pitchDeg = frame.pitchDeg,
+                            yawDeg = frame.yawDeg,
                             gyroYRadS = frame.gyroRadS[1],
                             qHipLf = frame.qHipRad[0],
                             qHipLr = frame.qHipRad[1],
@@ -167,6 +221,8 @@ class BalanceViewModel(application: Application) : AndroidViewModel(application)
                             qHipRr = frame.qHipRad[3],
                             tauHipLf = frame.tauHipNm[0],
                             tauHipLr = frame.tauHipNm[1],
+                            tauHipRf = frame.tauHipNm[2],
+                            tauHipRr = frame.tauHipNm[3],
                             dqWheelL = frame.dqWheelRadS[0],
                             dqWheelR = frame.dqWheelRadS[1],
                             tauWheelL = frame.tauWheelNm[0],
@@ -186,6 +242,8 @@ class BalanceViewModel(application: Application) : AndroidViewModel(application)
                     prev.copy(
                         linkConnected = true,
                         rxTelemetryCount = prev.rxTelemetryCount + 1L,
+                        lastTelemetryEpochMs = nowMs,
+                        isTelemetryStale = false,
                         telemetry = frame,
                         leftLegPose = leftPose,
                         rightLegPose = rightPose,
@@ -284,7 +342,14 @@ class BalanceViewModel(application: Application) : AndroidViewModel(application)
         val host = _uiState.value.wifiHostInput.ifBlank { BridgeProtocol.DEFAULT_WIFI_HOST }
         disconnectAllInternal()
         resetScope()
-        _uiState.update { it.copy(linkMode = LinkMode.WIFI_UDP) }
+        _uiState.update {
+            it.copy(
+                linkMode = LinkMode.WIFI_UDP,
+                linkConnected = false,
+                lastTelemetryEpochMs = 0L,
+                isTelemetryStale = false
+            )
+        }
         wifiTransport.start(host, BridgeProtocol.DEFAULT_UDP_PORT)
     }
 
@@ -299,14 +364,27 @@ class BalanceViewModel(application: Application) : AndroidViewModel(application)
     fun connectBle(address: String) {
         disconnectAllInternal()
         resetScope()
-        _uiState.update { it.copy(linkMode = LinkMode.BLE_GATT) }
+        _uiState.update {
+            it.copy(
+                linkMode = LinkMode.BLE_GATT,
+                linkConnected = false,
+                lastTelemetryEpochMs = 0L,
+                isTelemetryStale = false
+            )
+        }
         bleTransport.connect(address)
     }
 
     fun startDemoSimulator() {
         disconnectAllInternal()
         resetScope()
-        _uiState.update { it.copy(linkMode = LinkMode.DEMO_SIM) }
+        _uiState.update {
+            it.copy(
+                linkMode = LinkMode.DEMO_SIM,
+                lastTelemetryEpochMs = 0L,
+                isTelemetryStale = false
+            )
+        }
         simTransport.start()
     }
 
@@ -317,6 +395,8 @@ class BalanceViewModel(application: Application) : AndroidViewModel(application)
                 linkMode = LinkMode.DISCONNECTED,
                 linkConnected = false,
                 telemetryHz = 0,
+                lastTelemetryEpochMs = 0L,
+                isTelemetryStale = false,
                 linkMessage = "已断开连接"
             )
         }
@@ -536,15 +616,27 @@ class BalanceViewModel(application: Application) : AndroidViewModel(application)
 
     fun exportScopeCsv(): String {
         val samples = _uiState.value.scopeSamples
-        val sb = StringBuilder(samples.size * 80 + 128)
-        sb.appendLine("time_s,roll_deg,pitch_deg,gyro_y_rads,q_lf_rad,q_lr_rad,q_rf_rad,q_rr_rad,tau_lf_nm,tau_lr_nm,dq_wl_rads,dq_wr_rads,tau_wl_nm,tau_wr_nm")
+        val sb = StringBuilder(samples.size * 100 + 160)
+        sb.appendLine("time_s,roll_deg,pitch_deg,yaw_deg,gyro_y_rads,q_lf_rad,q_lr_rad,q_rf_rad,q_rr_rad,tau_lf_nm,tau_lr_nm,tau_rf_nm,tau_rr_nm,dq_wl_rads,dq_wr_rads,tau_wl_nm,tau_wr_nm")
         for (s in samples) {
-            sb.append("%.3f,%.2f,%.2f,%.3f,%.3f,%.3f,%.3f,%.3f,%.2f,%.2f,%.2f,%.2f,%.3f,%.3f\n".format(
-                s.timeSec, s.rollDeg, s.pitchDeg, s.gyroYRadS,
+            sb.append("%.3f,%.2f,%.2f,%.2f,%.3f,%.3f,%.3f,%.3f,%.3f,%.2f,%.2f,%.2f,%.2f,%.2f,%.2f,%.3f,%.3f\n".format(
+                s.timeSec, s.rollDeg, s.pitchDeg, s.yawDeg, s.gyroYRadS,
                 s.qHipLf, s.qHipLr, s.qHipRf, s.qHipRr,
-                s.tauHipLf, s.tauHipLr, s.dqWheelL, s.dqWheelR, s.tauWheelL, s.tauWheelR
+                s.tauHipLf, s.tauHipLr, s.tauHipRf, s.tauHipRr,
+                s.dqWheelL, s.dqWheelR, s.tauWheelL, s.tauWheelR
             ))
         }
         return sb.toString()
     }
+
+    /**
+     * Writes the 17-channel scope CSV into `cacheDir/scope_*.csv` and returns a FileProvider content URI.
+     */
+    fun exportScopeCsvFile(): Uri? = runCatching {
+        val app = getApplication<Application>()
+        val csv = exportScopeCsv()
+        val file = File(app.cacheDir, "mc02_scope_${System.currentTimeMillis()}.csv")
+        file.writeText(csv, Charsets.UTF_8)
+        FileProvider.getUriForFile(app, "${app.packageName}.fileprovider", file)
+    }.getOrNull()
 }

@@ -1,0 +1,133 @@
+package com.mc02.balance.ui.shell
+
+import androidx.compose.foundation.background
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.fillMaxHeight
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.ime
+import androidx.compose.foundation.layout.imePadding
+import androidx.compose.foundation.layout.padding
+import androidx.compose.material3.Scaffold
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.runtime.staticCompositionLocalOf
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.unit.dp
+import com.mc02.balance.ui.components.SafetyTopBar
+import com.mc02.balance.ui.theme.Mc02Theme
+import com.mc02.balance.viewmodel.BalanceUiState
+
+enum class Mc02WidthClass {
+    COMPACT,  // < 600.dp (portrait phone)
+    MEDIUM,   // 600..839.dp (landscape phone / foldable)
+    EXPANDED  // >= 840.dp (tablet / wide display)
+}
+
+val LocalMc02WidthClass = staticCompositionLocalOf { Mc02WidthClass.COMPACT }
+
+/**
+ * Responsive MATRIX // VOID shell using [BoxWithConstraints] (zero extra window-size-class deps):
+ * - COMPACT: 2-row 96.dp [SafetyTopBar] + bottom [IndexedDock] (hidden when IME visible).
+ * - MEDIUM / EXPANDED: 1-row 48.dp [SafetyTopBar] + left [IndexedNavRail] (hidden when IME visible).
+ */
+@Composable
+fun Mc02AdaptiveScaffold(
+    state: BalanceUiState,
+    currentTab: Int,
+    onSelectTab: (Int) -> Unit,
+    onEmergencyStop: () -> Unit,
+    onDismissAck: () -> Unit,
+    content: @Composable (Mc02WidthClass) -> Unit
+) {
+    val p = Mc02Theme.palette
+
+    BoxWithConstraints(
+        modifier = Modifier
+            .fillMaxSize()
+            .background(p.bg)
+    ) {
+        val widthClass = when {
+            maxWidth >= 840.dp -> Mc02WidthClass.EXPANDED
+            maxWidth >= 600.dp -> Mc02WidthClass.MEDIUM
+            else -> Mc02WidthClass.COMPACT
+        }
+
+        CompositionLocalProvider(LocalMc02WidthClass provides widthClass) {
+            if (widthClass == Mc02WidthClass.COMPACT) {
+                Scaffold(
+                    modifier = Modifier.imePadding(),
+                    containerColor = p.bg,
+                    contentWindowInsets = WindowInsets(0, 0, 0, 0),
+                    topBar = {
+                        SafetyTopBar(
+                            state = state,
+                            onEmergencyStop = onEmergencyStop,
+                            onDismissAck = onDismissAck,
+                            compact = false
+                        )
+                    },
+                    bottomBar = {
+                        val imeVisible = WindowInsets.ime.getBottom(LocalDensity.current) > 0
+                        if (!imeVisible) {
+                            IndexedDock(
+                                tabs = NAV_TABS,
+                                currentTab = currentTab,
+                                onSelect = onSelectTab
+                            )
+                        }
+                    }
+                ) { innerPadding ->
+                    Box(
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .padding(innerPadding)
+                    ) {
+                        content(widthClass)
+                    }
+                }
+            } else {
+                Column(
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .background(p.bg)
+                        .imePadding()
+                ) {
+                    SafetyTopBar(
+                        state = state,
+                        onEmergencyStop = onEmergencyStop,
+                        onDismissAck = onDismissAck,
+                        compact = true
+                    )
+                    Row(
+                        modifier = Modifier
+                            .weight(1f)
+                            .fillMaxWidth()
+                    ) {
+                        val imeVisible = WindowInsets.ime.getBottom(LocalDensity.current) > 0
+                        if (!imeVisible) {
+                            IndexedNavRail(
+                                tabs = NAV_TABS,
+                                currentTab = currentTab,
+                                onSelect = onSelectTab,
+                                showEnLabel = widthClass == Mc02WidthClass.EXPANDED
+                            )
+                        }
+                        Box(
+                            modifier = Modifier
+                                .weight(1f)
+                                .fillMaxHeight()
+                        ) {
+                            content(widthClass)
+                        }
+                    }
+                }
+            }
+        }
+    }
+}

@@ -1,48 +1,50 @@
 package com.mc02.balance.ui.screens
 
 import android.Manifest
+import android.content.Intent
 import android.content.pm.PackageManager
+import android.net.Uri
 import android.os.Build
+import android.provider.Settings
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
-import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
-import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.verticalScroll
-import androidx.compose.material3.OutlinedTextField
-import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.draw.clip
+import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.graphics.PathEffect
-import androidx.compose.ui.graphics.StrokeCap
-import androidx.compose.ui.graphics.drawscope.Stroke
-import androidx.compose.ui.draw.drawBehind
+import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.platform.LocalContext
-import androidx.compose.ui.platform.LocalDensity
-import androidx.compose.runtime.remember
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -51,37 +53,46 @@ import androidx.core.content.ContextCompat
 import com.mc02.balance.protocol.BridgeProtocol
 import com.mc02.balance.transport.BleDiscoveredDevice
 import com.mc02.balance.transport.LinkMode
-import com.mc02.balance.ui.components.InstrumentModuleCard
-import com.mc02.balance.ui.components.StatusPill
-import com.mc02.balance.ui.components.TactileKeyButton
-import com.mc02.balance.ui.components.ViewportFrame
-import com.mc02.balance.ui.theme.BgCell
-import com.mc02.balance.ui.theme.BorderHairline
-import com.mc02.balance.ui.theme.BorderStrong
-import com.mc02.balance.ui.theme.CanvasDeep
-import com.mc02.balance.ui.theme.GridSubtle
-import com.mc02.balance.ui.theme.InkMuted
-import com.mc02.balance.ui.theme.InkPrimary
-import com.mc02.balance.ui.theme.InkSecondary
+import com.mc02.balance.ui.canvas.StickRadarViewport
+import com.mc02.balance.ui.components.DangerKey
+import com.mc02.balance.ui.components.HoldToConfirmKey
+import com.mc02.balance.ui.components.LinkKind
+import com.mc02.balance.ui.components.LinkStatusBlock
+import com.mc02.balance.ui.components.MatrixCell
+import com.mc02.balance.ui.components.ModuleIndexBand
+import com.mc02.balance.ui.components.Panel
+import com.mc02.balance.ui.components.PixelSpinner
+import com.mc02.balance.ui.components.PressInvertIndication
+import com.mc02.balance.ui.components.PrimaryKey
+import com.mc02.balance.ui.components.SecondaryKey
+import com.mc02.balance.ui.components.SegmentedKeyChip
+import com.mc02.balance.ui.components.StatusBlock
+import com.mc02.balance.ui.components.ToggleKey
+import com.mc02.balance.ui.components.exposedMatrix
+import com.mc02.balance.ui.shell.LocalMc02WidthClass
+import com.mc02.balance.ui.shell.Mc02WidthClass
 import com.mc02.balance.ui.theme.Mc02Dimens
 import com.mc02.balance.ui.theme.Mc02TextStyles
-import com.mc02.balance.ui.theme.SignalAmber
-import com.mc02.balance.ui.theme.SignalCyan
-import com.mc02.balance.ui.theme.SignalDanger
-import com.mc02.balance.ui.theme.SignalMint
-import com.mc02.balance.ui.theme.SignalOrange
-import com.mc02.balance.ui.theme.SignalViolet
+import com.mc02.balance.ui.theme.Mc02Theme
+import com.mc02.balance.ui.theme.Mc02ThemeMode
 import com.mc02.balance.viewmodel.BalanceUiState
 import com.mc02.balance.viewmodel.BalanceViewModel
+import kotlinx.coroutines.delay
 
 @Composable
 fun LinkAndDs5Screen(
     state: BalanceUiState,
     viewModel: BalanceViewModel
 ) {
+    val p = Mc02Theme.palette
+    val widthClass = LocalMc02WidthClass.current
     val context = LocalContext.current
     val bleDevices by viewModel.bleDevices.collectAsState()
     val bleScanning by viewModel.bleScanning.collectAsState()
+    val themeMode by viewModel.themeMode.collectAsState()
+
+    var blePermDenied by remember { mutableStateOf(false) }
+    var scanSecondsLeft by remember { mutableIntStateOf(0) }
 
     val requiredBlePerms = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
         arrayOf(Manifest.permission.BLUETOOTH_SCAN, Manifest.permission.BLUETOOTH_CONNECT)
@@ -92,7 +103,9 @@ fun LinkAndDs5Screen(
     val permLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.RequestMultiplePermissions()
     ) { grants ->
-        if (grants.values.all { it }) {
+        val ok = grants.values.all { it }
+        blePermDenied = !ok
+        if (ok) {
             viewModel.startBleScan()
         }
     }
@@ -102,335 +115,426 @@ fun LinkAndDs5Screen(
             ContextCompat.checkSelfPermission(context, it) == PackageManager.PERMISSION_GRANTED
         }
         if (allGranted) {
+            blePermDenied = false
             viewModel.startBleScan()
         } else {
             permLauncher.launch(requiredBlePerms)
         }
     }
 
+    // 15-second automatic BLE scan timeout countdown
+    LaunchedEffect(bleScanning) {
+        if (!bleScanning) {
+            scanSecondsLeft = 0
+            return@LaunchedEffect
+        }
+        scanSecondsLeft = 15
+        while (scanSecondsLeft > 0) {
+            delay(1000L)
+            scanSecondsLeft--
+        }
+        viewModel.stopBleScan()
+    }
+
     Column(
         modifier = Modifier
             .fillMaxSize()
-            .verticalScroll(rememberScrollState())
-            .padding(Mc02Dimens.ScreenPadding),
-        verticalArrangement = Arrangement.spacedBy(Mc02Dimens.ModuleSpacing)
+            .background(p.bg)
+            .verticalScroll(rememberScrollState()),
+        verticalArrangement = Arrangement.spacedBy(Mc02Dimens.PanelGap)
     ) {
-        // 01) Pico 2 W Wi-Fi SoftAP UDP & 50 Hz Demo Simulator
-        InstrumentModuleCard(
-            indexTag = "01",
-            title = "Pico 2 W 无线链路",
-            microTag = "UDP 14550 // SIM",
-            subtitle = "连接车载热点 MC02-RL-XXXX（密码 mc02balance）可获 50 Hz 全量姿态与示波器流；自动绑定 Wi-Fi 网卡，无需关闭 5G 流量。",
-            accent = SignalCyan,
-            showLeftStripe = state.linkConnected
-        ) {
-            // Link status terminal readout
+        ModuleIndexBand(
+            index = "01",
+            title = "链路与手柄",
+            tag = "LINK // DS5 HUD // UDP 14550"
+        )
+
+        if (widthClass == Mc02WidthClass.COMPACT) {
+            Column(verticalArrangement = Arrangement.spacedBy(Mc02Dimens.PanelGap)) {
+                WifiAndSimPanel(state = state, viewModel = viewModel)
+                BlePanel(
+                    bleDevices = bleDevices,
+                    bleScanning = bleScanning,
+                    scanSecondsLeft = scanSecondsLeft,
+                    blePermDenied = blePermDenied,
+                    onToggleScan = { if (bleScanning) viewModel.stopBleScan() else ensurePermsAndScan() },
+                    onOpenSettings = {
+                        val intent = Intent(
+                            Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
+                            Uri.fromParts("package", context.packageName, null)
+                        )
+                        context.startActivity(intent)
+                    },
+                    onConnectBle = viewModel::connectBle
+                )
+                Ds5HudPanel(state = state, viewModel = viewModel)
+                DisplayThemePanel(themeMode = themeMode, onSelectTheme = viewModel::setThemeMode)
+            }
+        } else {
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .background(CanvasDeep, RoundedCornerShape(Mc02Dimens.RadiusKey))
-                    .border(1.dp, if (state.linkConnected) SignalMint.copy(alpha = 0.4f) else BorderHairline, RoundedCornerShape(Mc02Dimens.RadiusKey))
-                    .padding(horizontal = 10.dp, vertical = 8.dp),
-                horizontalArrangement = Arrangement.SpaceBetween,
-                verticalAlignment = Alignment.CenterVertically
+                    .padding(horizontal = Mc02Dimens.ContentInset),
+                horizontalArrangement = Arrangement.spacedBy(Mc02Dimens.ContentInset),
+                verticalAlignment = Alignment.Top
             ) {
-                Text(
-                    text = state.linkMessage,
-                    color = if (state.linkConnected) SignalMint else InkSecondary,
-                    style = Mc02TextStyles.bodyUi.copy(fontSize = 12.sp),
-                    modifier = Modifier.weight(1f)
-                )
-                if (state.rxTelemetryCount > 0L) {
-                    Spacer(modifier = Modifier.width(8.dp))
-                    StatusPill(
-                        text = "RX ${state.rxTelemetryCount}",
-                        color = SignalCyan
-                    )
-                }
-            }
-
-            OutlinedTextField(
-                value = state.wifiHostInput,
-                onValueChange = viewModel::updateWifiHostInput,
-                label = {
-                    Text(
-                        text = "SoftAP 网关 IP (UDP 14550)",
-                        style = Mc02TextStyles.bodyUi.copy(fontSize = 12.sp),
-                        maxLines = 1
-                    )
-                },
-                textStyle = Mc02TextStyles.metricCompact.copy(color = InkPrimary, fontSize = 13.sp),
-                singleLine = true,
-                shape = RoundedCornerShape(Mc02Dimens.RadiusKey),
-                colors = OutlinedTextFieldDefaults.colors(
-                    focusedBorderColor = SignalCyan,
-                    unfocusedBorderColor = BorderStrong,
-                    focusedContainerColor = CanvasDeep,
-                    unfocusedContainerColor = CanvasDeep,
-                    focusedLabelColor = SignalCyan,
-                    unfocusedLabelColor = InkMuted,
-                    cursorColor = SignalCyan
-                ),
-                modifier = Modifier.fillMaxWidth()
-            )
-
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(8.dp)
-            ) {
-                TactileKeyButton(
-                    text = "连接 Wi-Fi UDP",
-                    sublabel = "SOFTAP 50HZ",
-                    onClick = viewModel::connectWifi,
-                    accent = SignalCyan,
-                    filled = true,
-                    modifier = Modifier.weight(1f)
-                )
-                TactileKeyButton(
-                    text = "离线物理仿真",
-                    sublabel = "DEMO 50HZ",
-                    onClick = viewModel::startDemoSimulator,
-                    accent = SignalAmber,
-                    filled = false,
-                    modifier = Modifier.weight(1f)
-                )
-            }
-
-            if (state.linkMode != LinkMode.DISCONNECTED) {
-                TactileKeyButton(
-                    text = "断开当前链路 (已收遥测 ${state.rxTelemetryCount} 帧)",
-                    onClick = viewModel::disconnectLink,
-                    accent = SignalDanger,
-                    filled = false,
-                    modifier = Modifier.fillMaxWidth()
-                )
-            }
-        }
-
-        // 02) BLE GATT NUS Scanner
-        InstrumentModuleCard(
-            indexTag = "02",
-            title = "BLE 低功耗蓝牙直连",
-            microTag = "GATT NUS // MTU 247",
-            subtitle = "免切换手机 Wi-Fi 热点，直接扫描连接车载广播 MC02-RL-XXXX。",
-            accent = SignalViolet,
-            showLeftStripe = state.linkMode == LinkMode.BLE_GATT
-        ) {
-            TactileKeyButton(
-                text = if (bleScanning) "停止扫描 BLE 广播" else "扫描车载 Pico 2 W BLE",
-                sublabel = if (bleScanning) "SCANNING MC02-RL-*" else "NORDIC UART SERVICE",
-                onClick = { if (bleScanning) viewModel.stopBleScan() else ensurePermsAndScan() },
-                accent = if (bleScanning) SignalAmber else SignalViolet,
-                filled = true,
-                modifier = Modifier.fillMaxWidth()
-            )
-
-            if (bleDevices.isEmpty()) {
-                Box(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .background(CanvasDeep, RoundedCornerShape(Mc02Dimens.RadiusKey))
-                        .border(1.dp, BorderHairline, RoundedCornerShape(Mc02Dimens.RadiusKey))
-                        .padding(horizontal = 10.dp, vertical = 10.dp)
+                Column(
+                    modifier = Modifier.weight(1f),
+                    verticalArrangement = Arrangement.spacedBy(Mc02Dimens.PanelGap)
                 ) {
-                    Text(
-                        text = if (bleScanning) "正在搜索附近 MC02-RL-* 广播..." else "点击上方按键扫描附近车辆 BLE 设备",
-                        color = InkMuted,
-                        style = Mc02TextStyles.bodyUi.copy(fontSize = 12.sp)
+                    WifiAndSimPanel(state = state, viewModel = viewModel)
+                    BlePanel(
+                        bleDevices = bleDevices,
+                        bleScanning = bleScanning,
+                        scanSecondsLeft = scanSecondsLeft,
+                        blePermDenied = blePermDenied,
+                        onToggleScan = { if (bleScanning) viewModel.stopBleScan() else ensurePermsAndScan() },
+                        onOpenSettings = {
+                            val intent = Intent(
+                                Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
+                                Uri.fromParts("package", context.packageName, null)
+                            )
+                            context.startActivity(intent)
+                        },
+                        onConnectBle = viewModel::connectBle
                     )
+                    DisplayThemePanel(themeMode = themeMode, onSelectTheme = viewModel::setThemeMode)
                 }
-            } else {
-                Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                    bleDevices.forEach { dev ->
-                        BleDeviceRow(dev = dev, onConnect = { viewModel.connectBle(dev.address) })
-                    }
+                Column(
+                    modifier = Modifier.weight(1f),
+                    verticalArrangement = Arrangement.spacedBy(Mc02Dimens.PanelGap)
+                ) {
+                    Ds5HudPanel(state = state, viewModel = viewModel)
                 }
             }
         }
 
-        // 03) DualSense (PS5) Live HUD & Anti-Hijack MAC Allowlist
-        val bs = state.bridgeStatus
-        InstrumentModuleCard(
-            indexTag = "03",
-            title = "DualSense 手柄 HUD 与防串控绑定",
-            microTag = "BT HID // NVS MAC",
-            subtitle = "一车一柄白名单持久化在 Pico 2 W Flash NVS 中，掉电不丢失。",
-            accent = SignalMint,
-            showLeftStripe = bs.isBtConnected
-        ) {
-            // 2x2 Hardware status rail
-            Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(6.dp)
-                ) {
-                    Ds5StatusTile(
-                        micro = "DS5 BT",
-                        value = if (bs.isBtConnected) "在线 ${bs.batteryPercent}%" else "未连接",
-                        accent = if (bs.isBtConnected) SignalMint else SignalAmber,
-                        modifier = Modifier.weight(1f)
-                    )
-                    Ds5StatusTile(
-                        micro = "DEADMAN L1",
-                        value = if (bs.isDeadmanPressed) "已按住使能" else "松开锁定",
-                        accent = if (bs.isDeadmanPressed) SignalMint else InkMuted,
-                        highlightFill = bs.isDeadmanPressed,
-                        modifier = Modifier.weight(1f)
-                    )
-                }
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(6.dp)
-                ) {
-                    Ds5StatusTile(
-                        micro = if (bs.isMacLocked) "MAC LOCKED" else "MAC OPEN",
-                        value = bs.ds5Mac,
-                        accent = if (bs.isMacLocked) SignalCyan else SignalAmber,
-                        modifier = Modifier.weight(1f)
-                    )
-                    Ds5StatusTile(
-                        micro = "MC02 UART",
-                        value = if (bs.isMc02Alive) "921.6K 正常" else "等待回传",
-                        accent = if (bs.isMc02Alive) SignalMint else SignalDanger,
-                        modifier = Modifier.weight(1f)
-                    )
-                }
-            }
-
-            // Dual recessed stick radar viewports
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(10.dp)
-            ) {
-                StickRadarViewport(
-                    title = "左摇杆 · VX",
-                    axisTag = "L-STICK",
-                    x = bs.lx,
-                    y = bs.ly,
-                    accent = SignalCyan,
-                    modifier = Modifier.weight(1f)
-                )
-                StickRadarViewport(
-                    title = "右摇杆 · WZ",
-                    axisTag = "R-STICK",
-                    x = bs.rx,
-                    y = bs.ry,
-                    accent = SignalMint,
-                    modifier = Modifier.weight(1f)
-                )
-            }
-
-            // L2 / R2 Analog Trigger Bars
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(10.dp)
-            ) {
-                AnalogTriggerMeter(
-                    label = "L2 蹲姿",
-                    code = "L2",
-                    value = bs.l2,
-                    accent = SignalCyan,
-                    modifier = Modifier.weight(1f)
-                )
-                AnalogTriggerMeter(
-                    label = "R2 站高",
-                    code = "R2",
-                    value = bs.r2,
-                    accent = SignalMint,
-                    modifier = Modifier.weight(1f)
-                )
-            }
-
-            // Live 14-Key Tactile DS5 Button Matrix
-            Ds5ButtonMatrix(buttonsMask = bs.buttons)
-
-            // Three-vehicle LED & dual rumble test keycaps
-            Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                Text(
-                    text = "VEHICLE ID // 车号灯条识别色与双马达震动测试",
-                    color = InkMuted,
-                    style = Mc02TextStyles.microLabel
-                )
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(6.dp)
-                ) {
-                    TactileKeyButton(
-                        text = "轮腿青",
-                        sublabel = "LED+震动",
-                        onClick = { viewModel.testPicoDs5RumbleAndLed(0, 180, 255, 170) },
-                        accent = SignalCyan,
-                        filled = false,
-                        ledColor = SignalCyan,
-                        contentColorOverride = InkPrimary,
-                        modifier = Modifier.weight(1f)
-                    )
-                    TactileKeyButton(
-                        text = "折叠橙",
-                        sublabel = "LED+震动",
-                        onClick = { viewModel.testPicoDs5RumbleAndLed(255, 110, 0, 170) },
-                        accent = SignalOrange,
-                        filled = false,
-                        ledColor = SignalOrange,
-                        contentColorOverride = InkPrimary,
-                        modifier = Modifier.weight(1f)
-                    )
-                    TactileKeyButton(
-                        text = "重装紫",
-                        sublabel = "LED+震动",
-                        onClick = { viewModel.testPicoDs5RumbleAndLed(180, 80, 255, 170) },
-                        accent = SignalViolet,
-                        filled = false,
-                        ledColor = SignalViolet,
-                        contentColorOverride = InkPrimary,
-                        modifier = Modifier.weight(1f)
-                    )
-                }
-            }
-
-            // MAC Allowlist Lock / Unlock & Forget BT Keys
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(8.dp)
-            ) {
-                TactileKeyButton(
-                    text = if (bs.isMacLocked) "解除 MAC 白名单" else "锁定当前 DS5 MAC",
-                    onClick = { viewModel.setPicoDs5MacLock(!bs.isMacLocked) },
-                    accent = if (bs.isMacLocked) SignalAmber else SignalMint,
-                    filled = true,
-                    modifier = Modifier.weight(1.3f)
-                )
-                TactileKeyButton(
-                    text = "清除配对重扫",
-                    onClick = viewModel::forgetPicoBtKeys,
-                    accent = SignalDanger,
-                    filled = false,
-                    modifier = Modifier.weight(0.9f)
-                )
-            }
-        }
-
-        Spacer(modifier = Modifier.height(12.dp))
+        Spacer(modifier = Modifier.height(Mc02Dimens.PanelGap))
     }
 }
 
 @Composable
-private fun BleDeviceRow(dev: BleDiscoveredDevice, onConnect: () -> Unit) {
-    val shape = RoundedCornerShape(Mc02Dimens.RadiusKey)
+private fun WifiAndSimPanel(
+    state: BalanceUiState,
+    viewModel: BalanceViewModel
+) {
+    val p = Mc02Theme.palette
+    val bs = state.bridgeStatus
+    val linkKind = when {
+        !state.linkConnected -> LinkKind.OFFLINE
+        state.linkMode == LinkMode.WIFI_UDP -> LinkKind.UDP
+        state.linkMode == LinkMode.BLE_GATT -> LinkKind.BLE
+        state.linkMode == LinkMode.DEMO_SIM -> LinkKind.SIM
+        else -> LinkKind.OFFLINE
+    }
+
+    Panel(
+        index = 1,
+        title = "Pico 2 W 无线链路",
+        tag = "UDP 14550 // SIM",
+        subtitle = "连接车载热点 MC02-RL-XXXX（密码 mc02balance）可获 50 Hz 全量姿态与示波器流；自动绑定 Wi-Fi 网卡，无需关闭 5G 流量。"
+    ) {
+        // Link readout cell
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .background(p.surfaceRaised)
+                .border(1.dp, if (state.linkConnected) p.mint else p.matrixLine)
+                .padding(horizontal = 10.dp, vertical = 8.dp),
+            verticalArrangement = Arrangement.spacedBy(6.dp)
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Text(
+                    text = "${state.wifiHostInput.ifBlank { BridgeProtocol.DEFAULT_WIFI_HOST }}:${BridgeProtocol.DEFAULT_UDP_PORT}",
+                    color = p.ink,
+                    style = Mc02TextStyles.metricValue,
+                    maxLines = 1
+                )
+                Row(
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    LinkStatusBlock(kind = linkKind, hz = state.telemetryHz, stale = state.isTelemetryStale)
+                    StatusBlock(
+                        text = "RX %06d".format(state.rxTelemetryCount.coerceAtMost(999999L)),
+                        fillColor = p.cobalt,
+                        textColor = Color.White
+                    )
+                }
+            }
+            Text(
+                text = state.linkMessage,
+                color = if (state.linkConnected) p.mintInk else p.ink2,
+                style = Mc02TextStyles.bodyUi
+            )
+        }
+
+        // 5-cell Bridge Diagnostics Matrix (previously decoded in 0x84 but unrendered)
+        val picoUpSec = (bs.picoUptimeMs / 1000L).coerceAtLeast(0L)
+        val picoUpStr = "%02d:%02d".format((picoUpSec / 60L).coerceAtMost(99L), picoUpSec % 60L)
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .background(p.surfaceRaised)
+                .exposedMatrix(cols = 5, rows = 1, lineColor = p.matrixLine, drawOuterBorder = true)
+        ) {
+            MatrixCell(
+                label = "AP",
+                value = if (bs.isWifiApUp) "UP" else "OFF",
+                valueColor = if (bs.isWifiApUp) p.mintInk else p.ink3,
+                valueStyle = Mc02TextStyles.metricCompact,
+                modifier = Modifier.weight(1f)
+            )
+            MatrixCell(
+                label = "BLE",
+                value = if (bs.isBleConnected) "ON" else "OFF",
+                valueColor = if (bs.isBleConnected) p.magenta else p.ink3,
+                valueStyle = Mc02TextStyles.metricCompact,
+                modifier = Modifier.weight(1f)
+            )
+            MatrixCell(
+                label = "PICO UP",
+                value = picoUpStr,
+                valueColor = p.ink,
+                valueStyle = Mc02TextStyles.metricCompact,
+                modifier = Modifier.weight(1f)
+            )
+            MatrixCell(
+                label = "MC02 RX",
+                value = "%05d".format(bs.mc02RxFramesLo),
+                valueColor = p.ink2,
+                valueStyle = Mc02TextStyles.metricCompact,
+                modifier = Modifier.weight(1f)
+            )
+            MatrixCell(
+                label = "UART TX",
+                value = "%05d".format(bs.uartTxFramesLo),
+                valueColor = p.ink2,
+                valueStyle = Mc02TextStyles.metricCompact,
+                modifier = Modifier.weight(1f)
+            )
+        }
+
+        // MatrixTextField (0px, 48.dp+, cobalt 2.dp focus bar)
+        MatrixTextField(
+            label = "SoftAP 网关 IP (UDP 14550)",
+            value = state.wifiHostInput,
+            onValueChange = viewModel::updateWifiHostInput
+        )
+
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
+            PrimaryKey(
+                text = "连接 Wi-Fi UDP",
+                sublabel = "SOFTAP 50HZ",
+                onClick = viewModel::connectWifi,
+                modifier = Modifier.weight(1f)
+            )
+            SecondaryKey(
+                text = "离线物理仿真",
+                sublabel = "DEMO 50HZ",
+                accent = p.amberInk,
+                ledColor = p.amber,
+                minHeight = Mc02Dimens.PrimaryKey,
+                onClick = viewModel::startDemoSimulator,
+                modifier = Modifier.weight(1f)
+            )
+        }
+
+        if (state.linkMode != LinkMode.DISCONNECTED) {
+            DangerKey(
+                text = "断开当前链路",
+                sublabel = "已收遥测 ${state.rxTelemetryCount} 帧",
+                onClick = viewModel::disconnectLink,
+                minHeight = Mc02Dimens.MinTouch,
+                modifier = Modifier.fillMaxWidth()
+            )
+        }
+    }
+}
+
+@Composable
+private fun MatrixTextField(
+    label: String,
+    value: String,
+    onValueChange: (String) -> Unit
+) {
+    val p = Mc02Theme.palette
+    var focused by remember { mutableStateOf(false) }
+
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .heightIn(min = Mc02Dimens.MinTouch)
+            .background(p.surfaceRaised)
+            .border(1.dp, if (focused) p.cobalt else p.matrixStrong)
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 10.dp, vertical = 7.dp),
+            verticalArrangement = Arrangement.spacedBy(4.dp)
+        ) {
+            Text(
+                text = label,
+                color = if (focused) p.cobaltInk else p.ink3,
+                style = Mc02TextStyles.microLabel
+            )
+            BasicTextField(
+                value = value,
+                onValueChange = onValueChange,
+                singleLine = true,
+                textStyle = Mc02TextStyles.metricValue.copy(color = p.ink),
+                cursorBrush = SolidColor(p.cobaltInk),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .onFocusChanged { focused = it.isFocused }
+            )
+        }
+        Box(
+            modifier = Modifier
+                .fillMaxWidth()
+                .height(2.dp)
+                .background(if (focused) p.cobalt else Color.Transparent)
+        )
+    }
+}
+
+@Composable
+private fun BlePanel(
+    bleDevices: List<BleDiscoveredDevice>,
+    bleScanning: Boolean,
+    scanSecondsLeft: Int,
+    blePermDenied: Boolean,
+    onToggleScan: () -> Unit,
+    onOpenSettings: () -> Unit,
+    onConnectBle: (String) -> Unit
+) {
+    val p = Mc02Theme.palette
+    Panel(
+        index = 2,
+        title = "BLE 低功耗蓝牙直连",
+        tag = "GATT NUS // MTU 247",
+        subtitle = "免切换手机 Wi-Fi 热点，直接扫描连接车载广播 MC02-RL-XXXX（扫描 15 秒自动停止）。"
+    ) {
+        if (blePermDenied) {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .background(p.surfaceRaised)
+                    .border(1.dp, p.amber)
+                    .padding(horizontal = 10.dp, vertical = 8.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                StatusBlock(text = "WARN", fillColor = p.amber, textColor = Color.Black)
+                Text(
+                    text = "蓝牙权限被拒绝，无法扫描设备",
+                    color = p.ink,
+                    style = Mc02TextStyles.bodyUi,
+                    modifier = Modifier.weight(1f)
+                )
+                SecondaryKey(
+                    text = "打开设置",
+                    onClick = onOpenSettings,
+                    accent = p.amberInk
+                )
+            }
+        }
+
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            PrimaryKey(
+                text = if (bleScanning) "停止扫描 BLE 广播" else "扫描车载 Pico 2 W BLE",
+                sublabel = if (bleScanning) "SCAN ${scanSecondsLeft}S // MC02-RL-*" else "NORDIC UART SERVICE",
+                ledColor = if (bleScanning) p.magenta else p.cobalt,
+                onClick = onToggleScan,
+                modifier = Modifier.weight(1f)
+            )
+            Box(
+                modifier = Modifier
+                    .size(Mc02Dimens.PrimaryKey)
+                    .background(p.surfaceRaised)
+                    .border(1.dp, if (bleScanning) p.magenta else p.matrixLine),
+                contentAlignment = Alignment.Center
+            ) {
+                PixelSpinner(
+                    active = bleScanning,
+                    size = 24.dp,
+                    color = p.magenta,
+                    trackColor = p.matrixLine
+                )
+            }
+        }
+
+        if (bleDevices.isEmpty()) {
+            Box(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .background(p.surface)
+                    .border(1.dp, p.matrixLine)
+                    .padding(horizontal = 10.dp, vertical = 12.dp)
+            ) {
+                Text(
+                    text = if (bleScanning) {
+                        "> 正在搜索附近 MC02-RL-* 广播_ (${scanSecondsLeft}s)"
+                    } else {
+                        "> 未发现设备_ 点击扫描，并让 Pico 靠近手机"
+                    },
+                    color = if (bleScanning) p.magenta else p.ink3,
+                    style = Mc02TextStyles.codeTag
+                )
+            }
+        } else {
+            val nowMs = System.currentTimeMillis()
+            Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                bleDevices.forEach { dev ->
+                    BleDeviceRow(
+                        dev = dev,
+                        stale = (nowMs - dev.lastSeenMs) > 10_000L,
+                        onConnect = { onConnectBle(dev.address) }
+                    )
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun BleDeviceRow(
+    dev: BleDiscoveredDevice,
+    stale: Boolean,
+    onConnect: () -> Unit
+) {
+    val p = Mc02Theme.palette
     val bars = when {
         dev.rssi >= -55 -> 4
         dev.rssi >= -70 -> 3
         dev.rssi >= -85 -> 2
         else -> 1
     }
+    val interactionSource = remember { MutableInteractionSource() }
+
     Row(
         modifier = Modifier
             .fillMaxWidth()
-            .clip(shape)
-            .background(BgCell, shape)
-            .border(1.dp, BorderHairline, shape)
-            .clickable(onClick = onConnect)
-            .padding(horizontal = 10.dp, vertical = 9.dp),
+            .background(p.surfaceRaised)
+            .border(1.dp, if (stale) p.matrixLine else p.matrixStrong)
+            .clickable(
+                interactionSource = interactionSource,
+                indication = PressInvertIndication(p.magenta),
+                onClick = onConnect
+            )
+            .padding(horizontal = 10.dp, vertical = 8.dp),
         horizontalArrangement = Arrangement.SpaceBetween,
         verticalAlignment = Alignment.CenterVertically
     ) {
@@ -439,7 +543,7 @@ private fun BleDeviceRow(dev: BleDiscoveredDevice, onConnect: () -> Unit) {
             horizontalArrangement = Arrangement.spacedBy(10.dp),
             modifier = Modifier.weight(1f)
         ) {
-            // 4-bar RSSI indicator
+            // 4-bar pixel RSSI indicator
             Row(
                 verticalAlignment = Alignment.Bottom,
                 horizontalArrangement = Arrangement.spacedBy(2.dp),
@@ -450,168 +554,374 @@ private fun BleDeviceRow(dev: BleDiscoveredDevice, onConnect: () -> Unit) {
                         modifier = Modifier
                             .width(3.dp)
                             .height((4 * b).dp)
-                            .background(if (b <= bars) SignalViolet else BorderHairline)
+                            .background(
+                                when {
+                                    b > bars -> p.matrixLine
+                                    stale -> p.ink3
+                                    else -> p.magenta
+                                }
+                            )
                     )
                 }
             }
             Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
                 Text(
                     text = dev.name,
-                    color = InkPrimary,
+                    color = if (stale) p.ink3 else p.ink,
                     style = Mc02TextStyles.labelUi,
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis
                 )
                 Text(
-                    text = "${dev.address} · ${dev.rssi} dBm" + if (dev.hasNusUuid) " · NUS" else "",
-                    color = InkSecondary,
-                    style = Mc02TextStyles.captionMono,
+                    text = "${dev.address} · ${dev.rssi} dBm" +
+                        (if (dev.hasNusUuid) " · NUS" else "") +
+                        (if (stale) " · STALE" else ""),
+                    color = if (stale) p.ink3 else p.ink2,
+                    style = Mc02TextStyles.codeTag,
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis
                 )
             }
         }
         Spacer(modifier = Modifier.width(8.dp))
-        StatusPill(text = "直连", color = SignalViolet)
+        SecondaryKey(
+            text = "直连",
+            accent = p.magenta,
+            onClick = onConnect,
+            minHeight = Mc02Dimens.MinTouch
+        )
     }
 }
 
 @Composable
-private fun Ds5StatusTile(
-    micro: String,
-    value: String,
-    accent: Color,
-    highlightFill: Boolean = false,
-    modifier: Modifier = Modifier
+private fun Ds5HudPanel(
+    state: BalanceUiState,
+    viewModel: BalanceViewModel
 ) {
-    val shape = RoundedCornerShape(Mc02Dimens.RadiusKey)
-    Row(
-        modifier = modifier
-            .clip(shape)
-            .background(if (highlightFill) accent.copy(alpha = 0.18f) else BgCell, shape)
-            .drawBehind { drawRect(accent, size = Size(3.dp.toPx(), size.height)) }
-            .border(1.dp, if (highlightFill) accent else BorderHairline, shape)
-            .padding(start = 3.dp)
+    val p = Mc02Theme.palette
+    val bs = state.bridgeStatus
+    val t = state.telemetry
+    val l2Digital = (bs.buttons and BridgeProtocol.BTN_L2_DIG) != 0
+    val r2Digital = (bs.buttons and BridgeProtocol.BTN_R2_DIG) != 0
+
+    Panel(
+        index = 3,
+        title = "DualSense 手柄 HUD 与防串控绑定",
+        tag = "BT HID // NVS MAC",
+        subtitle = "一车一柄白名单持久化在 Pico 2 W Flash NVS 中，掉电不丢失。"
     ) {
+        // 2x2 DS5 Hardware Status Grid (exposed matrix)
         Column(
             modifier = Modifier
-                .weight(1f)
-                .padding(horizontal = 8.dp, vertical = 6.dp),
-            verticalArrangement = Arrangement.spacedBy(2.dp)
+                .fillMaxWidth()
+                .background(p.surfaceRaised)
+                .exposedMatrix(cols = 2, rows = 2, lineColor = p.matrixLine, drawOuterBorder = true)
         ) {
-            Text(
-                text = micro,
-                color = InkMuted,
-                style = Mc02TextStyles.microLabel,
-                maxLines = 1
+            Row(modifier = Modifier.fillMaxWidth()) {
+                Column(
+                    modifier = Modifier
+                        .weight(1f)
+                        .padding(horizontal = 8.dp, vertical = 7.dp),
+                    verticalArrangement = Arrangement.spacedBy(4.dp)
+                ) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Text("CON // DS5 BT", color = p.ink3, style = Mc02TextStyles.microLabel)
+                        PixelBatteryBlocks(
+                            percent = if (bs.isBtConnected) bs.batteryPercent else 0,
+                            active = bs.isBtConnected
+                        )
+                    }
+                    Row(
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        StatusBlock(
+                            text = if (bs.isBtConnected) "BAT ${bs.batteryPercent}%" else "OFFLINE",
+                            fillColor = if (bs.isBtConnected) p.mint else p.amber,
+                            textColor = Color.Black
+                        )
+                        Text(
+                            text = if (bs.isBtConnected) "BT 在线" else "未配对",
+                            color = p.ink2,
+                            style = Mc02TextStyles.metricCompact
+                        )
+                    }
+                }
+                Column(
+                    modifier = Modifier
+                        .weight(1f)
+                        .padding(horizontal = 8.dp, vertical = 7.dp),
+                    verticalArrangement = Arrangement.spacedBy(4.dp)
+                ) {
+                    Text("DEADMAN // L1", color = p.ink3, style = Mc02TextStyles.microLabel)
+                    Row(
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        StatusBlock(
+                            text = if (bs.isDeadmanPressed) "ACTIVE" else "LOCK",
+                            fillColor = if (bs.isDeadmanPressed) p.mint else p.surface,
+                            textColor = if (bs.isDeadmanPressed) Color.Black else p.ink3,
+                            borderColor = if (bs.isDeadmanPressed) null else p.matrixStrong
+                        )
+                        Text(
+                            text = if (bs.isDeadmanPressed) "按住使能" else "松开锁定",
+                            color = p.ink2,
+                            style = Mc02TextStyles.metricCompact
+                        )
+                    }
+                }
+            }
+
+            Row(modifier = Modifier.fillMaxWidth()) {
+                Column(
+                    modifier = Modifier
+                        .weight(1f)
+                        .padding(horizontal = 8.dp, vertical = 7.dp),
+                    verticalArrangement = Arrangement.spacedBy(4.dp)
+                ) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Text("MAC ALLOWLIST", color = p.ink3, style = Mc02TextStyles.microLabel)
+                        StatusBlock(
+                            text = if (bs.isMacLocked) "LOCKED" else "OPEN",
+                            fillColor = if (bs.isMacLocked) p.cobalt else p.amber,
+                            textColor = if (bs.isMacLocked) Color.White else Color.Black
+                        )
+                    }
+                    Text(
+                        text = bs.ds5Mac,
+                        color = p.ink,
+                        style = Mc02TextStyles.metricCompact,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                }
+                Column(
+                    modifier = Modifier
+                        .weight(1f)
+                        .padding(horizontal = 8.dp, vertical = 7.dp),
+                    verticalArrangement = Arrangement.spacedBy(4.dp)
+                ) {
+                    Text("MC02 UART · L2D/R2D", color = p.ink3, style = Mc02TextStyles.microLabel)
+                    Row(
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        StatusBlock(
+                            text = if (bs.isMc02Alive) "921.6K" else "WAIT",
+                            fillColor = if (bs.isMc02Alive) p.mint else p.danger,
+                            textColor = Color.Black
+                        )
+                        Text(
+                            text = "L2D:${if (l2Digital) 1 else 0} R2D:${if (r2Digital) 1 else 0}",
+                            color = p.ink2,
+                            style = Mc02TextStyles.microLabel
+                        )
+                    }
+                }
+            }
+        }
+
+        // Dual Stick Radar Viewports
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(10.dp)
+        ) {
+            StickRadarViewport(
+                title = "左摇杆 · VX",
+                axisTag = "L-STICK",
+                x = bs.lx,
+                y = bs.ly,
+                accent = p.cobaltInk,
+                modifier = Modifier.weight(1f)
             )
+            StickRadarViewport(
+                title = "右摇杆 · WZ",
+                axisTag = "R-STICK",
+                x = bs.rx,
+                y = bs.ry,
+                accent = p.mintInk,
+                modifier = Modifier.weight(1f)
+            )
+        }
+
+        // L2 / R2 16-segment Analog Trigger Meters
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(10.dp)
+        ) {
+            AnalogTriggerMeter(
+                label = "L2 蹲姿",
+                code = "L2",
+                value = bs.l2,
+                accent = p.cobaltInk,
+                modifier = Modifier.weight(1f)
+            )
+            AnalogTriggerMeter(
+                label = "R2 站高",
+                code = "R2",
+                value = bs.r2,
+                accent = p.mintInk,
+                modifier = Modifier.weight(1f)
+            )
+        }
+
+        // CmdOutStrip: decoded cmdVx / cmdWz / cmdDz from 0x82 telemetry
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .background(p.surfaceRaised)
+                .exposedMatrix(cols = 3, rows = 1, lineColor = p.matrixLine, drawOuterBorder = true)
+        ) {
+            MatrixCell(
+                label = "CMD VX",
+                value = "%+06.2f".format(t.cmdVxMps),
+                unit = "m/s",
+                valueColor = p.cobaltInk,
+                valueStyle = Mc02TextStyles.metricCompact,
+                modifier = Modifier.weight(1f)
+            )
+            MatrixCell(
+                label = "CMD WZ",
+                value = "%+06.2f".format(t.cmdWzRadS),
+                unit = "rad/s",
+                valueColor = p.mintInk,
+                valueStyle = Mc02TextStyles.metricCompact,
+                modifier = Modifier.weight(1f)
+            )
+            MatrixCell(
+                label = "CMD DZ",
+                value = "%+06.3f".format(t.cmdDzM),
+                unit = "m",
+                valueColor = p.ink,
+                valueStyle = Mc02TextStyles.metricCompact,
+                modifier = Modifier.weight(1f)
+            )
+        }
+
+        // 16-Key Tactile DS5 Button Matrix (2x8 including L2D and R2D)
+        Ds5ButtonMatrix(buttonsMask = bs.buttons)
+
+        // Three-vehicle LED & dual rumble test keys
+        Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
             Text(
-                text = value,
-                color = if (highlightFill) accent else InkPrimary,
-                style = Mc02TextStyles.metricCompact,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis
+                text = "VEHICLE ID // 车号灯条识别色与双马达震动测试",
+                color = p.ink3,
+                style = Mc02TextStyles.microLabel
+            )
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(6.dp)
+            ) {
+                SecondaryKey(
+                    text = "轮腿青",
+                    sublabel = "LED+震动",
+                    ledColor = Color(0xFF00B4FF),
+                    onClick = { viewModel.testPicoDs5RumbleAndLed(0, 180, 255, 170) },
+                    modifier = Modifier.weight(1f)
+                )
+                SecondaryKey(
+                    text = "折叠橙",
+                    sublabel = "LED+震动",
+                    ledColor = Color(0xFFFF6E00),
+                    onClick = { viewModel.testPicoDs5RumbleAndLed(255, 110, 0, 170) },
+                    modifier = Modifier.weight(1f)
+                )
+                SecondaryKey(
+                    text = "重装紫",
+                    sublabel = "LED+震动",
+                    ledColor = Color(0xFFB450FF),
+                    onClick = { viewModel.testPicoDs5RumbleAndLed(180, 80, 255, 170) },
+                    modifier = Modifier.weight(1f)
+                )
+            }
+        }
+
+        // MAC Allowlist Toggle + HoldToConfirmKey (1.2s) for forgetting BT keys
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(Mc02Dimens.DeadZone)
+        ) {
+            ToggleKey(
+                text = if (bs.isMacLocked) "已锁定 DS5 MAC" else "锁定当前 DS5 MAC",
+                sublabel = if (bs.isMacLocked) "TAP TO UNLOCK" else "NVS ALLOWLIST",
+                checked = bs.isMacLocked,
+                onCheckedChange = { viewModel.setPicoDs5MacLock(it) },
+                checkedFill = p.mint,
+                checkedInk = Color.Black,
+                minHeight = Mc02Dimens.PrimaryKey,
+                modifier = Modifier.weight(1.1f)
+            )
+            HoldToConfirmKey(
+                text = "清除配对重扫",
+                sublabel = "HOLD 1.2S CLEAR",
+                durationMs = 1200,
+                fillColor = p.danger,
+                fillInkColor = Color.Black,
+                onConfirm = viewModel::forgetPicoBtKeys,
+                modifier = Modifier.weight(1f)
             )
         }
     }
 }
 
 @Composable
-private fun StickRadarViewport(
-    title: String,
-    axisTag: String,
-    x: Float,
-    y: Float,
-    accent: Color,
-    modifier: Modifier = Modifier
+private fun DisplayThemePanel(
+    themeMode: Mc02ThemeMode,
+    onSelectTheme: (Mc02ThemeMode) -> Unit
 ) {
-    val d = LocalDensity.current.density
-    val radarDash = remember(d) { PathEffect.dashPathEffect(floatArrayOf(3f * d, 3f * d)) }
-    Column(
-        modifier = modifier,
-        verticalArrangement = Arrangement.spacedBy(5.dp)
+    val p = Mc02Theme.palette
+    Panel(
+        index = 4,
+        title = "显示模式",
+        tag = "THEME // VOID / PAPER",
+        subtitle = "VOID 适用于实验室与暗光环境；PAPER 高对比白底挖空适用于户外直射阳光。"
     ) {
         Row(
             modifier = Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.SpaceBetween,
-            verticalAlignment = Alignment.CenterVertically
+            horizontalArrangement = Arrangement.spacedBy(8.dp)
         ) {
-            Text(text = title, color = InkPrimary, style = Mc02TextStyles.labelUi)
-            Text(text = axisTag, color = InkMuted, style = Mc02TextStyles.microLabel)
-        }
-
-        ViewportFrame(
-            modifier = Modifier
-                .fillMaxWidth()
-                .height(124.dp)
-        ) {
-            Canvas(modifier = Modifier.fillMaxSize()) {
-                val u = 1.dp.toPx()
-                val c = Offset(size.width * 0.5f, size.height * 0.5f)
-                val r = size.minDimension * 0.38f
-
-                val clampedX = x.coerceIn(-1f, 1f)
-                val clampedY = y.coerceIn(-1f, 1f)
-                val mag = kotlin.math.sqrt(clampedX * clampedX + clampedY * clampedY)
-                val saturated = mag >= 0.98f
-                val outOfDeadzone = mag > 0.10f
-
-                // 10% deadzone: faint filled disc + dashed rim
-                drawCircle(color = InkMuted.copy(alpha = 0.10f), radius = r * 0.10f, center = c)
-                drawCircle(
-                    color = InkMuted.copy(alpha = 0.7f),
-                    radius = r * 0.10f,
-                    center = c,
-                    style = Stroke(width = u, pathEffect = radarDash)
-                )
-                // 50% concentric ring
-                drawCircle(color = BorderStrong.copy(alpha = 0.55f), radius = r * 0.5f, center = c, style = Stroke(width = u))
-                // Outer boundary circle (lights up at full deflection)
-                drawCircle(
-                    color = if (saturated) accent else BorderStrong,
-                    radius = r,
-                    center = c,
-                    style = Stroke(width = 1.4f * u)
-                )
-                // Crosshair axes with 50% / 100% graduations
-                drawLine(BorderHairline, Offset(c.x - r, c.y), Offset(c.x + r, c.y), strokeWidth = u)
-                drawLine(BorderHairline, Offset(c.x, c.y - r), Offset(c.x, c.y + r), strokeWidth = u)
-                val tk = 3f * u
-                for (k in -2..2) {
-                    if (k == 0) continue
-                    val d = k * r * 0.5f
-                    drawLine(BorderStrong, Offset(c.x + d, c.y - tk), Offset(c.x + d, c.y + tk), u)
-                    drawLine(BorderStrong, Offset(c.x - tk, c.y + d), Offset(c.x + tk, c.y + d), u)
-                }
-
-                val dot = Offset(c.x + clampedX * r, c.y - clampedY * r)
-                val puck = if (outOfDeadzone) accent else InkSecondary
-
-                // Vector ray + puck halo + crisp puck with dark core
-                if (outOfDeadzone) {
-                    drawLine(accent.copy(alpha = 0.65f), c, dot, strokeWidth = 2.2f * u, cap = StrokeCap.Round)
-                }
-                drawCircle(color = puck.copy(alpha = 0.22f), radius = 8f * u, center = dot)
-                drawCircle(color = puck, radius = 4f * u, center = dot)
-                drawCircle(color = CanvasDeep, radius = 1.4f * u, center = dot)
-            }
-
-            // Compact in-viewport coordinate readouts
-            Text(
-                text = "X%+05.2f".format(x.coerceIn(-1f, 1f)),
-                color = InkSecondary,
-                style = Mc02TextStyles.microLabel,
-                modifier = Modifier
-                    .align(Alignment.BottomStart)
-                    .padding(horizontal = 6.dp, vertical = 4.dp)
+            SegmentedKeyChip(
+                label = "01 VOID 实验室",
+                selected = themeMode == Mc02ThemeMode.VOID,
+                onClick = { onSelectTheme(Mc02ThemeMode.VOID) },
+                accent = p.cobalt,
+                modifier = Modifier.weight(1f)
             )
-            Text(
-                text = "Y%+05.2f".format(y.coerceIn(-1f, 1f)),
-                color = accent,
-                style = Mc02TextStyles.microLabel.copy(fontWeight = FontWeight.Bold),
+            SegmentedKeyChip(
+                label = "02 PAPER 户外日光",
+                selected = themeMode == Mc02ThemeMode.PAPER,
+                onClick = { onSelectTheme(Mc02ThemeMode.PAPER) },
+                accent = p.cobalt,
+                modifier = Modifier.weight(1f)
+            )
+        }
+    }
+}
+
+@Composable
+private fun PixelBatteryBlocks(percent: Int, active: Boolean) {
+    val p = Mc02Theme.palette
+    val lit = if (active) ((percent.coerceIn(0, 100) + 19) / 20).coerceIn(0, 5) else 0
+    val col = when {
+        !active -> p.ink3
+        percent <= 20 -> p.danger
+        else -> p.mint
+    }
+    Row(horizontalArrangement = Arrangement.spacedBy(2.dp)) {
+        for (i in 1..5) {
+            Box(
                 modifier = Modifier
-                    .align(Alignment.BottomEnd)
-                    .padding(horizontal = 6.dp, vertical = 4.dp)
+                    .size(width = 4.dp, height = 7.dp)
+                    .background(if (i <= lit) col else p.matrixLine)
             )
         }
     }
@@ -625,11 +935,15 @@ private fun AnalogTriggerMeter(
     accent: Color,
     modifier: Modifier = Modifier
 ) {
-    val pct = (value.coerceIn(0f, 1f) * 100f).toInt()
+    val p = Mc02Theme.palette
+    val clamped = value.coerceIn(0f, 1f)
+    val pct = (clamped * 100f).toInt()
+    val segs = 16
+
     Column(
         modifier = modifier
-            .background(BgCell, RoundedCornerShape(Mc02Dimens.RadiusKey))
-            .border(1.dp, BorderHairline, RoundedCornerShape(Mc02Dimens.RadiusKey))
+            .background(p.surfaceRaised)
+            .border(1.dp, p.matrixLine)
             .padding(horizontal = 8.dp, vertical = 7.dp),
         verticalArrangement = Arrangement.spacedBy(5.dp)
     ) {
@@ -640,15 +954,15 @@ private fun AnalogTriggerMeter(
         ) {
             Text(
                 text = label,
-                color = InkSecondary,
+                color = p.ink2,
                 style = Mc02TextStyles.bodyUi.copy(fontSize = 11.sp),
                 maxLines = 1,
                 modifier = Modifier.weight(1f)
             )
             Text(
                 text = "%s %3d%%".format(code, pct),
-                color = if (pct > 3) accent else InkMuted,
-                style = Mc02TextStyles.metricCompact.copy(fontSize = 11.sp),
+                color = if (pct > 3) accent else p.ink3,
+                style = Mc02TextStyles.metricCompact,
                 maxLines = 1,
                 softWrap = false
             )
@@ -657,46 +971,52 @@ private fun AnalogTriggerMeter(
             modifier = Modifier
                 .fillMaxWidth()
                 .height(10.dp)
-                .clip(RoundedCornerShape(2.dp))
-                .background(CanvasDeep)
-                .border(1.dp, BorderHairline, RoundedCornerShape(2.dp))
+                .background(p.surface)
+                .border(1.dp, p.matrixLine)
+                .padding(1.5.dp)
         ) {
-            val fillW = size.width * value.coerceIn(0f, 1f)
-            if (fillW > 0.5f) {
-                drawRect(color = accent, topLeft = Offset.Zero, size = Size(fillW, size.height))
-            }
-            for (t in 1..3) {
-                val tx = size.width * (t / 4f)
-                drawLine(CanvasDeep.copy(alpha = 0.85f), Offset(tx, 0f), Offset(tx, size.height), strokeWidth = 1.5.dp.toPx())
+            val gap = 1.5.dp.toPx()
+            val segW = (size.width - gap * (segs - 1)) / segs
+            val lit = (clamped * segs).toInt().coerceIn(0, segs)
+            for (i in 0 until segs) {
+                val x = i * (segW + gap)
+                drawRect(
+                    color = if (i < lit) accent else p.surfaceRaised,
+                    topLeft = Offset(x, 0f),
+                    size = Size(segW, size.height)
+                )
             }
         }
     }
 }
 
-private class Ds5Key(val label: String, val bit: Int, val color: Color)
+private class Ds5Key(val label: String, val bit: Int, val isDeadman: Boolean = false)
 
 private val DS5_ROW1 = listOf(
-    Ds5Key("L1", BridgeProtocol.BTN_L1, SignalMint),
-    Ds5Key("R1", BridgeProtocol.BTN_R1, SignalCyan),
-    Ds5Key("×", BridgeProtocol.BTN_CROSS, SignalCyan),
-    Ds5Key("○", BridgeProtocol.BTN_CIRCLE, SignalCyan),
-    Ds5Key("□", BridgeProtocol.BTN_SQUARE, SignalCyan),
-    Ds5Key("△", BridgeProtocol.BTN_TRIANGLE, SignalCyan),
-    Ds5Key("L3", BridgeProtocol.BTN_L3, SignalCyan)
+    Ds5Key("L1", BridgeProtocol.BTN_L1, isDeadman = true),
+    Ds5Key("R1", BridgeProtocol.BTN_R1),
+    Ds5Key("L2D", BridgeProtocol.BTN_L2_DIG),
+    Ds5Key("R2D", BridgeProtocol.BTN_R2_DIG),
+    Ds5Key("×", BridgeProtocol.BTN_CROSS),
+    Ds5Key("○", BridgeProtocol.BTN_CIRCLE),
+    Ds5Key("□", BridgeProtocol.BTN_SQUARE),
+    Ds5Key("△", BridgeProtocol.BTN_TRIANGLE)
 )
 private val DS5_ROW2 = listOf(
-    Ds5Key("↑", BridgeProtocol.BTN_UP, SignalCyan),
-    Ds5Key("↓", BridgeProtocol.BTN_DOWN, SignalCyan),
-    Ds5Key("←", BridgeProtocol.BTN_LEFT, SignalCyan),
-    Ds5Key("→", BridgeProtocol.BTN_RIGHT, SignalCyan),
-    Ds5Key("CR", BridgeProtocol.BTN_CREATE, SignalCyan),
-    Ds5Key("OP", BridgeProtocol.BTN_OPTIONS, SignalCyan),
-    Ds5Key("R3", BridgeProtocol.BTN_R3, SignalCyan)
+    Ds5Key("↑", BridgeProtocol.BTN_UP),
+    Ds5Key("↓", BridgeProtocol.BTN_DOWN),
+    Ds5Key("←", BridgeProtocol.BTN_LEFT),
+    Ds5Key("→", BridgeProtocol.BTN_RIGHT),
+    Ds5Key("L3", BridgeProtocol.BTN_L3),
+    Ds5Key("R3", BridgeProtocol.BTN_R3),
+    Ds5Key("CR", BridgeProtocol.BTN_CREATE),
+    Ds5Key("OP", BridgeProtocol.BTN_OPTIONS)
 )
 private val DS5_ROWS = listOf(DS5_ROW1, DS5_ROW2)
 
 @Composable
 private fun Ds5ButtonMatrix(buttonsMask: Int) {
+    val p = Mc02Theme.palette
     Column(verticalArrangement = Arrangement.spacedBy(5.dp)) {
         Row(
             modifier = Modifier.fillMaxWidth(),
@@ -704,38 +1024,52 @@ private fun Ds5ButtonMatrix(buttonsMask: Int) {
             verticalAlignment = Alignment.CenterVertically
         ) {
             Text(
-                text = "DIGITAL INPUT // 按键实时矩阵",
-                color = InkMuted,
+                text = "DIGITAL INPUT // 16 键实时矩阵",
+                color = p.ink3,
                 style = Mc02TextStyles.microLabel
             )
             Text(
                 text = if (buttonsMask == 0) "IDLE" else "0x%04X".format(buttonsMask),
-                color = if (buttonsMask == 0) InkMuted else SignalCyan,
+                color = if (buttonsMask == 0) p.ink3 else p.cobaltInk,
                 style = Mc02TextStyles.microLabel.copy(fontWeight = FontWeight.Bold)
             )
         }
         DS5_ROWS.forEach { rowItems ->
             Row(
                 modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(4.dp)
+                horizontalArrangement = Arrangement.spacedBy(3.dp)
             ) {
                 rowItems.forEach { key ->
-                    val label = key.label
-                    val activeColor = key.color
                     val pressed = (buttonsMask and key.bit) != 0
-                    val shape = RoundedCornerShape(Mc02Dimens.RadiusTag)
+                    val bg = when {
+                        pressed && key.isDeadman -> p.mint
+                        pressed -> p.cobalt
+                        else -> p.surfaceRaised
+                    }
+                    val fg = when {
+                        pressed && key.isDeadman -> Color.Black
+                        pressed -> p.lime
+                        else -> p.ink3
+                    }
+                    val bd = when {
+                        pressed && key.isDeadman -> p.mint
+                        pressed -> p.cobalt
+                        else -> p.matrixLine
+                    }
                     Box(
                         modifier = Modifier
                             .weight(1f)
                             .height(30.dp)
-                            .background(if (pressed) activeColor else BgCell, shape)
-                            .border(1.dp, if (pressed) activeColor else BorderHairline, shape),
+                            .background(bg)
+                            .border(1.dp, bd),
                         contentAlignment = Alignment.Center
                     ) {
                         Text(
-                            text = label,
-                            color = if (pressed) Color(0xFF06090D) else InkMuted,
-                            style = Mc02TextStyles.indexTag.copy(fontSize = 10.sp)
+                            text = key.label,
+                            color = fg,
+                            style = Mc02TextStyles.metricCompact.copy(fontSize = 10.sp),
+                            maxLines = 1,
+                            softWrap = false
                         )
                     }
                 }

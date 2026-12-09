@@ -1,57 +1,156 @@
 package com.mc02.balance.ui.theme
 
+import androidx.compose.runtime.Immutable
+import androidx.compose.runtime.staticCompositionLocalOf
 import androidx.compose.ui.graphics.Color
 
 // =============================================================================
-// MC02 "Inky Mono Instrument" Palette
-// Neutral carbon-ink stepped surfaces (0.dp elevation, 1.dp hairline grids)
-// + WCAG AAA off-white paper ink + ISO-13850 / Tektronix high-vis signals.
+// MC02 "MATRIX // VOID" Dual-Mode Palette (VOID for lab/night, PAPER for sunlight)
+// Three separated layers:
+//   - Void / Paper surface for telemetry data (Pin 1)
+//   - Exposed 1px matrix grid lines for structure (Pin 3)
+//   - Solid cobalt/lime/mint/amber/danger blocks for navigation & safety state (Pin 2)
 // =============================================================================
 
-// Recessed viewports (3D PFD, 2D CAD legs, oscilloscope well, DS5 radar)
-val CanvasDeep = Color(0xFF05070A)
+@Immutable
+data class Mc02Palette(
+    val isDark: Boolean,
+    val bg: Color,
+    val surface: Color,
+    val surfaceRaised: Color,
+    val matrixLine: Color,
+    val matrixStrong: Color,
+    val matrixFaint: Color,
+    val ink: Color,
+    val ink2: Color,
+    val ink3: Color,
+    val knockout: Color,
+    val onKnockout: Color,
+    val cobalt: Color,
+    val cobaltInk: Color,
+    val lime: Color,
+    val mint: Color,
+    val mintInk: Color,
+    val amber: Color,
+    val amberInk: Color,
+    val danger: Color,
+    val estopPlate: Color,
+    val magenta: Color,
+    val violet: Color,
+    val trace1: Color,
+    val trace2: Color,
+    val trace3: Color,
+    val trace4: Color,
+    val cad1: Color,
+    val cad2: Color,
+    val cad3: Color,
+    val cad4: Color,
+    val cad5: Color
+)
 
-// Primary scaffold canvas (deep carbon ink)
-val BgVoid = Color(0xFF090C10)
+val VoidPalette = Mc02Palette(
+    isDark = true,
+    bg = Color(0xFF000000),
+    surface = Color(0xFF000000),
+    surfaceRaised = Color(0xFF0D0D0D),
+    matrixLine = Color(0xFF262626),
+    matrixStrong = Color(0xFF4D4D4D),
+    matrixFaint = Color(0xFF141414),
+    ink = Color(0xFFFFFFFF),
+    ink2 = Color(0xFFB6B6B6),
+    ink3 = Color(0xFF7A7A7A),
+    knockout = Color(0xFFDEDDDF),
+    onKnockout = Color(0xFF000000),
+    cobalt = Color(0xFF0102FD),
+    cobaltInk = Color(0xFF6B76FF),
+    lime = Color(0xFF45FE01),
+    mint = Color(0xFF01FC8C),
+    mintInk = Color(0xFF01FC8C),
+    amber = Color(0xFFFFB000),
+    amberInk = Color(0xFFFFB000),
+    danger = Color(0xFFFF2B2B),
+    estopPlate = Color(0xFFFFD400),
+    magenta = Color(0xFFFD41B3),
+    violet = Color(0xFF9104C5),
+    trace1 = Color(0xFFFFD400),
+    trace2 = Color(0xFF01FC8C),
+    trace3 = Color(0xFFFD41B3),
+    trace4 = Color(0xFF6B76FF),
+    cad1 = Color(0xFFFFFFFF),
+    cad2 = Color(0xFF01FC8C),
+    cad3 = Color(0xFFB57BFF),
+    cad4 = Color(0xFFFFB000),
+    cad5 = Color(0xFF6B76FF)
+)
 
-// Primary module frame, top safety header, bottom dock
-val BgPanel = Color(0xFF11151C)
+val PaperPalette = Mc02Palette(
+    isDark = false,
+    bg = Color(0xFFDEDDDF),
+    surface = Color(0xFFFFFFFF),
+    surfaceRaised = Color(0xFFF2F2F2),
+    matrixLine = Color(0xFFB6B6B6),
+    matrixStrong = Color(0xFF000000),
+    matrixFaint = Color(0xFFEBEBEB),
+    ink = Color(0xFF000000),
+    ink2 = Color(0xFF3A3A3A),
+    ink3 = Color(0xFF5E5E5E),
+    knockout = Color(0xFF000000),
+    onKnockout = Color(0xFFFFFFFF),
+    cobalt = Color(0xFF0102FD),
+    cobaltInk = Color(0xFF0102FD),
+    lime = Color(0xFF45FE01),
+    mint = Color(0xFF01FC8C),
+    mintInk = Color(0xFF00894A),
+    amber = Color(0xFFFFB000),
+    amberInk = Color(0xFF9A6400),
+    danger = Color(0xFFE00000),
+    estopPlate = Color(0xFFFFD400),
+    magenta = Color(0xFFC4007A),
+    violet = Color(0xFF9104C5),
+    trace1 = Color(0xFFB08F00),
+    trace2 = Color(0xFF00894A),
+    trace3 = Color(0xFFC4007A),
+    trace4 = Color(0xFF0102FD),
+    cad1 = Color(0xFF000000),
+    cad2 = Color(0xFF00894A),
+    cad3 = Color(0xFF9104C5),
+    cad4 = Color(0xFF9A6400),
+    cad5 = Color(0xFF0102FD)
+)
 
-// Elevated control cell, input well, metric matrix cell, inactive keycap
-val BgCell = Color(0xFF181E28)
+val LocalMc02Palette = staticCompositionLocalOf { VoidPalette }
 
-// Selected / active cell surface
-val BgCellActive = Color(0xFF202836)
+// =============================================================================
+// Legacy Void-mapped tokens kept for Stage 1 compatibility with unmigrated screens.
+// Stage 2 screens should read Mc02Theme.palette.* directly.
+// =============================================================================
+val CanvasDeep = VoidPalette.surface
+val BgVoid = VoidPalette.bg
+val BgPanel = VoidPalette.surface
+val BgCell = VoidPalette.surfaceRaised
+val BgCellActive = Color(0xFF1A1A1A)
+val BorderHairline = VoidPalette.matrixLine
+val BorderStrong = VoidPalette.matrixStrong
+val GridSubtle = VoidPalette.matrixFaint
+val InkPrimary = VoidPalette.ink
+val InkSecondary = VoidPalette.ink2
+val InkMuted = VoidPalette.ink3
+val SignalCyan = VoidPalette.cobaltInk
+val SignalMint = VoidPalette.mint
+val SignalAmber = VoidPalette.amber
+val SignalDanger = VoidPalette.danger
+val SignalViolet = VoidPalette.violet
+val SignalOrange = VoidPalette.amber
+val SignalYellow = VoidPalette.trace1
+val SignalMagenta = VoidPalette.magenta
 
-// Structural Swiss grid rules & borders
-val BorderHairline = Color(0xFF263040)
-val BorderStrong = Color(0xFF3C4A60)
-val GridSubtle = Color(0xFF161D28)
+val DangerSurface = Color(0xFF2B0505)
+val DangerDeep = VoidPalette.danger
+val AmberSurface = Color(0xFF291D00)
+val MintSurface = Color(0xFF032917)
+val CyanSurface = Color(0xFF070B3A)
+val VioletSurface = Color(0xFF1D0229)
 
-// Editorial inks
-val InkPrimary = Color(0xFFF2F5F8)
-val InkSecondary = Color(0xFF96A3B5)
-val InkMuted = Color(0xFF5F6C7F)
-
-// Semantic instrument signals
-val SignalCyan = Color(0xFF00E5FF)      // Active telemetry, selected index, Wi-Fi UDP, Scope CH2
-val SignalMint = Color(0xFF00E676)      // ARMED / Active, PASS, Impedance MIT, Scope CH4
-val SignalAmber = Color(0xFFFFB300)     // DEMO_SIM, Interlock, Pure Torque, Freeze, ACK warn
-val SignalDanger = Color(0xFFFF2442)    // ISO-13850 E-STOP, Fault, Disarm, Thermal >= 70°C
-val SignalViolet = Color(0xFFB388FF)    // BLE GATT, full_actor, Cortex-M7 DWT AI
-val SignalOrange = Color(0xFFFF6D00)    // Vehicle-2 orange LED, CAD upper tie rod
-val SignalYellow = Color(0xFFFFD60A)    // Scope CH1 (deuteranopia-safe Tektronix yellow)
-val SignalMagenta = Color(0xFFFF4D8D)   // Scope CH3 (Tektronix magenta)
-
-// Tinted dimmed surfaces for badges, hazard banners & recessed bezels
-val DangerSurface = Color(0xFF2E0A11)
-val DangerDeep = Color(0xFFD91632)
-val AmberSurface = Color(0xFF2B2006)
-val MintSurface = Color(0xFF072816)
-val CyanSurface = Color(0xFF06252E)
-val VioletSurface = Color(0xFF1E1433)
-
-// Compatibility aliases for existing imports
 val BgDeep = BgVoid
 val BgCard = BgPanel
 val BgCardElevated = BgCell

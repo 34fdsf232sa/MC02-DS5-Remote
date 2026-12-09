@@ -1,0 +1,220 @@
+package com.mc02.balance.ui.shell
+
+import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.interaction.MutableInteractionSource
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.fillMaxHeight
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.navigationBarsPadding
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.width
+import androidx.compose.material3.HorizontalDivider
+import androidx.compose.material3.Text
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.remember
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.role
+import androidx.compose.ui.semantics.selected
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import com.mc02.balance.ui.components.CalibrationTicks
+import com.mc02.balance.ui.components.PixelNumeral
+import com.mc02.balance.ui.components.PressInvertIndication
+import com.mc02.balance.ui.components.exposedMatrix
+import com.mc02.balance.ui.theme.Mc02Dimens
+import com.mc02.balance.ui.theme.Mc02TextStyles
+import com.mc02.balance.ui.theme.Mc02Theme
+
+data class NavTab(
+    val index: String,
+    val label: String,
+    val enLabel: String
+)
+
+val NAV_TABS: List<NavTab> = listOf(
+    NavTab("01", "链路", "LINK"),
+    NavTab("02", "校准", "CAL"),
+    NavTab("03", "姿态", "POSE"),
+    NavTab("04", "示波", "SCOPE"),
+    NavTab("05", "RL", "RL")
+)
+
+/**
+ * Portrait 5-column bottom navigation dock with 4.dp [CalibrationTicks] ruler on top,
+ * 5x7 dot-matrix [PixelNumeral] indices (3.dp cell = 21.dp height), and CJK labels.
+ * Active cell fills solid cobalt with lime pixel numerals and white label.
+ */
+@Composable
+fun IndexedDock(
+    tabs: List<NavTab>,
+    currentTab: Int,
+    onSelect: (Int) -> Unit,
+    modifier: Modifier = Modifier
+) {
+    val p = Mc02Theme.palette
+    val hairline = Mc02Dimens.hairlineDp()
+
+    Column(
+        modifier = modifier
+            .fillMaxWidth()
+            .background(p.surface)
+            .navigationBarsPadding()
+    ) {
+        HorizontalDivider(thickness = hairline, color = p.matrixLine)
+        CalibrationTicks(
+            segments = tabs.size,
+            activeIndex = currentTab,
+            activeColor = p.cobalt
+        )
+        HorizontalDivider(thickness = hairline, color = p.matrixLine)
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .height(64.dp)
+                .exposedMatrix(cols = tabs.size, rows = 1, lineColor = p.matrixLine),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            tabs.forEachIndexed { idx, tab ->
+                val isSelected = currentTab == idx
+                val interactionSource = remember { MutableInteractionSource() }
+                Column(
+                    modifier = Modifier
+                        .weight(1f)
+                        .fillMaxHeight()
+                        .background(if (isSelected) p.cobalt else Color.Transparent)
+                        .semantics {
+                            role = Role.Tab
+                            selected = isSelected
+                            contentDescription = "${tab.index} ${tab.label}"
+                        }
+                        .clickable(
+                            interactionSource = interactionSource,
+                            indication = PressInvertIndication(p.ink),
+                            onClick = { onSelect(idx) }
+                        )
+                        .padding(vertical = 6.dp),
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                    verticalArrangement = Arrangement.Center
+                ) {
+                    PixelNumeral(
+                        text = tab.index,
+                        cell = 3.dp,
+                        color = if (isSelected) p.lime else p.ink3
+                    )
+                    Text(
+                        text = tab.label,
+                        color = if (isSelected) Color.White else p.ink2,
+                        style = Mc02TextStyles.labelUi.copy(fontSize = 11.sp),
+                        maxLines = 1,
+                        modifier = Modifier.padding(top = 5.dp)
+                    )
+                }
+            }
+        }
+    }
+}
+
+/**
+ * Landscape / Tablet vertical navigation rail replacing [IndexedDock] in Medium & Expanded widths.
+ */
+@Composable
+fun IndexedNavRail(
+    tabs: List<NavTab>,
+    currentTab: Int,
+    onSelect: (Int) -> Unit,
+    showEnLabel: Boolean = false,
+    modifier: Modifier = Modifier
+) {
+    val p = Mc02Theme.palette
+    val hairline = Mc02Dimens.hairlineDp()
+    val railWidth = if (showEnLabel) 96.dp else 72.dp
+
+    Row(
+        modifier = modifier
+            .width(railWidth)
+            .fillMaxHeight()
+            .background(p.surface)
+            .navigationBarsPadding()
+    ) {
+        Column(
+            modifier = Modifier
+                .weight(1f)
+                .fillMaxHeight()
+                .exposedMatrix(cols = 1, rows = tabs.size, lineColor = p.matrixLine)
+        ) {
+            tabs.forEachIndexed { idx, tab ->
+                val isSelected = currentTab == idx
+                val interactionSource = remember { MutableInteractionSource() }
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .weight(1f)
+                        .background(if (isSelected) p.cobalt else Color.Transparent)
+                        .semantics {
+                            role = Role.Tab
+                            selected = isSelected
+                            contentDescription = "${tab.index} ${tab.label}"
+                        }
+                        .clickable(
+                            interactionSource = interactionSource,
+                            indication = PressInvertIndication(p.ink),
+                            onClick = { onSelect(idx) }
+                        ),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Box(
+                        modifier = Modifier
+                            .width(Mc02Dimens.ActiveBar)
+                            .fillMaxHeight()
+                            .background(if (isSelected) p.lime else Color.Transparent)
+                    )
+                    Column(
+                        modifier = Modifier
+                            .weight(1f)
+                            .padding(horizontal = 4.dp, vertical = 4.dp),
+                        horizontalAlignment = Alignment.CenterHorizontally,
+                        verticalArrangement = Arrangement.Center
+                    ) {
+                        PixelNumeral(
+                            text = tab.index,
+                            cell = 2.5.dp,
+                            color = if (isSelected) p.lime else p.ink3
+                        )
+                        Text(
+                            text = tab.label,
+                            color = if (isSelected) Color.White else p.ink2,
+                            style = Mc02TextStyles.labelUi.copy(fontSize = 11.sp),
+                            maxLines = 1,
+                            modifier = Modifier.padding(top = 4.dp)
+                        )
+                        if (showEnLabel) {
+                            Text(
+                                text = tab.enLabel,
+                                color = if (isSelected) Color.White.copy(alpha = 0.78f) else p.ink3,
+                                style = Mc02TextStyles.microLabel.copy(fontSize = 8.5.sp),
+                                maxLines = 1,
+                                modifier = Modifier.padding(top = 1.dp)
+                            )
+                        }
+                    }
+                }
+            }
+        }
+        Box(
+            modifier = Modifier
+                .width(hairline)
+                .fillMaxHeight()
+                .background(p.matrixLine)
+        )
+    }
+}

@@ -23,7 +23,7 @@ on:
       release_tag:
         description: "Release tag when publish_release is enabled"
         required: false
-        default: "v2.0.0"
+        default: "v2.1.0"
         type: string
 
 permissions:
@@ -193,12 +193,12 @@ jobs:
               echo ""
               echo "配套 **DM-MC02 + Pico 2 W 三模无线遥测桥接**（Wi-Fi UDP / BLE GATT / 50 Hz 离线仿真）的 Android 首次装车校准、3D 四元数姿态/闭链多连杆实时同步、示波器与 RL 调参应用（GitHub Actions 云编译自动签名发布）。"
               echo ""
-              echo "### v2.0.0 亮点：Inky Mono Instrument 全新界面"
-              echo "- **瑞士工业仪表视觉语言**：碳墨分层表面 + 1dp 发丝网格 + 2–6dp 锐利圆角，离线内置 JetBrains Mono（SIL OFL 1.1）等宽表格数字，中英文分离排版，50 Hz 遥测数字零抖动。"
-              echo "- **常驻 ISO-13850 急停**：顶部 92×54dp 急停键 1 次点击即三连发停机指令 + 触觉确认；顶栏紧凑显示链路 / 状态 / 回路频率 / 推理耗时 / 力矩增益 / 电机温度，ACK 提示条可关闭并带时间戳。"
-              echo "- **ARMED 双重互锁**：校准写入、策略模型 / MIT 模式切换、定时试车与推理基准在解锁态下由 App 本机拦截，MCU 固件互锁仍为最终裁决。"
-              echo "- **5 屏仪表化重构**：01 链路手柄（双摇杆雷达 + 14 键矩阵）· 02 五步校准（单行步骤条 + ±35 mrad 容差条 + 双向轮速表）· 03 3D 姿态（PFD 视口 + 俯仰梯 / 横滚刻度 ADI + 双侧 CAD 闭链腿）· 04 示波器（1-2-5 自动量程 Tek 刻度 + 冻结 / CSV）· 05 RL 控制台（定制发丝推子 + MCU 同步标记 + 20 段 DWT 预算表）。"
-              echo "- 全面适配 targetSdk 35 Edge-to-Edge，输入法弹出时自动隐藏底部导航坞。"
+              echo "### v2.1.0 — MATRIX // VOID 工业仪表 UI 重构"
+              echo "- **VOID / PAPER 双主题切换**：新增实验室暗黑 \`VOID\`（#000000 真空黑底）与户外强光 \`PAPER\`（#DEDDDF/#FFFFFF 高对比白底挖空）双模，状态色块统一采用黑字反白，户外可读性 >= 12:1。"
+              echo "- **8 栏外露矩阵与点阵索引带**：全新 0px 锐利直角工业矩阵布局、钴蓝 \`#0102FD\` + 莱姆 \`#45FE01\` 5×7 点阵像素数字导航坞与分屏索引带；顶栏新增 \`4dp\` 遥测心跳刻度条（500ms 断流自动冻结）与 MCU 运行时间 \`UP\` 计数。"
+              echo "- **ISO-13850 急停与 1.2s 持压防误触**：右上角 2 栏 × 96dp 黄底红钮圆心急停保持单拍三连发；底盘解锁、定时平衡试车、清零髋关节原始角与清除蓝牙配对均升级为 1.2s 阶梯持压确认，解除武装保持单击即停。"
+              echo "- **横屏/平板自适应与完整遥测**：支持 Compact / Medium / Expanded 自适应布局（横屏自动切换左侧导航轨与 48dp 单行顶栏）；新增 Pico 桥接诊断矩阵、16 键 DS5 矩阵、\`cmdVx/Wz/Dz\` 输出监视、示波器 17 通道游标读数及 \`FileProvider\` 真 CSV 附件导出。"
+              echo "- **APK 升级说明（\`versionCode 3\`）**：沿用持久化签名密钥，已安装 v2.0.0 可直接覆盖升级；保持连接期间自动启用屏幕常亮（\`FLAG_KEEP_SCREEN_ON\`）。"
               echo ""
               echo "### 安装包选择"
               echo "- **\`${REL_APK}\`（推荐实车手机安装）**：R8 代码与资源收缩，APK Signature Scheme v1/v2/v3 已签名，包名 \`com.mc02.balance\`，50 Hz 3D 姿态与示波器全帧率运行。"
@@ -207,7 +207,7 @@ jobs:
               echo "### 安装步骤"
               echo "1. 在 Android 8.0+（API 26+）手机上下载上方 Release APK。"
               echo "2. 首次安装请在系统设置中允许浏览器 / 文件管理器“安装未知应用”。"
-              echo "3. 若已安装 v1.x 且签名一致，可直接覆盖升级（versionCode 2）；若提示签名冲突，请先卸载旧版。"
+              echo "3. 若已安装 v1.x / v2.0.0 且签名一致，可直接覆盖升级（versionCode 3）；若提示签名冲突，请先卸载旧版。"
               echo "4. 连接 Pico 2 W SoftAP（默认 192.168.4.1:14550）或开启蓝牙后，在 **01 链路** 页选择 Wi-Fi UDP / BLE GATT；无硬件时可用 50 Hz 离线仿真体验全部功能。"
               echo "5. 也可通过 ADB 安装：\`adb install -r ${REL_APK}\`"
               echo ""
