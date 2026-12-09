@@ -1,9 +1,9 @@
 package com.mc02.balance.ui.theme
 
+import androidx.compose.foundation.shape.CutCornerShape
 import androidx.compose.material3.Shapes
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.ReadOnlyComposable
-import androidx.compose.ui.graphics.RectangleShape
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
@@ -37,10 +37,12 @@ object Mc02Dimens {
     fun hairlineDp(): Dp = with(LocalDensity.current) { (1f / density).dp }
 }
 
+private val ZeroCornerShape = CutCornerShape(0.dp)
+
 val Mc02Shapes = Shapes(
-    extraSmall = RectangleShape,
-    small = RectangleShape,
-    medium = RectangleShape,
-    large = RectangleShape,
-    extraLarge = RectangleShape
+    extraSmall = ZeroCornerShape,
+    small = ZeroCornerShape,
+    medium = ZeroCornerShape,
+    large = ZeroCornerShape,
+    extraLarge = ZeroCornerShape
 )

@@ -5,9 +5,7 @@ import androidx.compose.foundation.IndicationNodeFactory
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
-import androidx.compose.foundation.gestures.awaitEachGesture
-import androidx.compose.foundation.gestures.awaitFirstDown
-import androidx.compose.foundation.gestures.waitForUpOrCancellation
+import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.interaction.InteractionSource
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.interaction.PressInteraction
@@ -22,6 +20,7 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableIntStateOf
@@ -53,7 +52,6 @@ import androidx.compose.ui.unit.dp
 import com.mc02.balance.ui.theme.Mc02Dimens
 import com.mc02.balance.ui.theme.Mc02TextStyles
 import com.mc02.balance.ui.theme.Mc02Theme
-import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlin.math.floor
@@ -383,6 +381,35 @@ fun HoldToConfirmKey(
     var progress by remember { mutableFloatStateOf(0f) }
     var lastStep by remember { mutableIntStateOf(-1) }
 
+    LaunchedEffect(holding, enabled, safeDuration) {
+        if (!holding || !enabled) {
+            progress = 0f
+            lastStep = -1
+            return@LaunchedEffect
+        }
+        val startMs = System.currentTimeMillis()
+        progress = 0f
+        lastStep = -1
+        while (holding) {
+            val elapsed = (System.currentTimeMillis() - startMs).toFloat()
+            val frac = (elapsed / safeDuration).coerceIn(0f, 1f)
+            progress = frac
+            val step = floor(frac * 10f).toInt()
+            if (step > lastStep) {
+                lastStep = step
+                haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+            }
+            if (frac >= 1f) {
+                haptics.performHapticFeedback(HapticFeedbackType.LongPress)
+                latestOnConfirm()
+                holding = false
+                progress = 0f
+                break
+            }
+            delay(16L)
+        }
+    }
+
     Box(
         modifier = modifier
             .heightIn(min = minHeight)
@@ -397,46 +424,15 @@ fun HoldToConfirmKey(
                     }
                 }
             }
-            .pointerInput(enabled, safeDuration) {
+            .pointerInput(enabled) {
                 if (!enabled) return@pointerInput
-                awaitEachGesture {
-                    awaitFirstDown(requireUnconsumed = false)
-                    holding = true
-                    progress = 0f
-                    lastStep = -1
-                    val startMs = System.currentTimeMillis()
-                    var confirmed = false
-
-                    coroutineScope {
-                        val timerJob = launch {
-                            while (true) {
-                                val elapsed = (System.currentTimeMillis() - startMs).toFloat()
-                                val frac = (elapsed / safeDuration).coerceIn(0f, 1f)
-                                progress = frac
-                                val step = floor(frac * 10f).toInt()
-                                if (step > lastStep) {
-                                    lastStep = step
-                                    haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                                }
-                                if (frac >= 1f) {
-                                    confirmed = true
-                                    haptics.performHapticFeedback(HapticFeedbackType.LongPress)
-                                    latestOnConfirm()
-                                    break
-                                }
-                                delay(16L)
-                            }
-                        }
-                        waitForUpOrCancellation()
-                        timerJob.cancel()
+                detectTapGestures(
+                    onPress = {
+                        holding = true
+                        tryAwaitRelease()
+                        holding = false
                     }
-                    holding = false
-                    if (!confirmed) {
-                        progress = 0f
-                    } else {
-                        progress = 0f
-                    }
-                }
+                )
             },
         contentAlignment = Alignment.Center
     ) {
