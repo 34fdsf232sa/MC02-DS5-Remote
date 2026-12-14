@@ -162,7 +162,10 @@ class BleGattTransport(
 
     private fun handleIncomingBytes(bytes: ByteArray) {
         val frames = synchronized(parser) {
-            parser.feed(bytes)
+            val before = parser.crcErrors
+            parser.feed(bytes).also {
+                if (parser.crcErrors > before) listener.onFrameErrors(parser.crcErrors - before)
+            }
         }
         for (f in frames) {
             listener.onDownlinkFrame(f)

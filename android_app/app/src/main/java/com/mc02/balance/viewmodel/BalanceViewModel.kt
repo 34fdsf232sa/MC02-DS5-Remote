@@ -121,6 +121,7 @@ class BalanceViewModel(application: Application) : AndroidViewModel(application)
     private val _uiState = MutableStateFlow(BalanceUiState())
     val uiState: StateFlow<BalanceUiState> = _uiState.asStateFlow()
 
+    val diagnostics = DiagnosticLog(application.noBackupFilesDir)
     private val wifiTransport = WifiUdpTransport(application, this)
     private val bleTransport = BleGattTransport(application, this)
     private val simTransport = DemoSimulatorTransport(this)
@@ -175,7 +176,10 @@ class BalanceViewModel(application: Application) : AndroidViewModel(application)
         prefs.edit().putString(KEY_THEME_MODE, mode.name).apply()
     }
 
+    override fun onFrameErrors(count: Long) = diagnostics.frameErrors(count)
+
     override fun onConnectionChanged(connected: Boolean, message: String) {
+        diagnostics.connection(_uiState.value.linkMode.name, connected)
         _uiState.update {
             it.copy(
                 linkConnected = connected,
@@ -186,7 +190,9 @@ class BalanceViewModel(application: Application) : AndroidViewModel(application)
     }
 
     override fun onDownlinkFrame(frame: ParsedDownlinkFrame) {
+        diagnostics.receive(frame)
         when (frame) {
+            is com.mc02.balance.protocol.TerminalChunk -> Unit
             is TelemetryFrame -> {
                 rxWindowCount.incrementAndGet()
                 val nowMs = System.currentTimeMillis()
@@ -403,6 +409,7 @@ class BalanceViewModel(application: Application) : AndroidViewModel(application)
     }
 
     private fun disconnectAllInternal() {
+        diagnostics.connection(_uiState.value.linkMode.name, false)
         wifiTransport.stop()
         bleTransport.disconnect()
         simTransport.stop()
@@ -410,12 +417,14 @@ class BalanceViewModel(application: Application) : AndroidViewModel(application)
 
     override fun onCleared() {
         disconnectAllInternal()
+        diagnostics.close()
         super.onCleared()
     }
 
     // ---- Command Dispatch ----
 
     private fun dispatchRawCommand(bytes: ByteArray) {
+        diagnostics.request(bytes, _uiState.value.linkMode.name)
         when (_uiState.value.linkMode) {
             LinkMode.WIFI_UDP -> wifiTransport.sendCommand(bytes)
             LinkMode.BLE_GATT -> bleTransport.sendCommand(bytes)

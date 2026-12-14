@@ -108,6 +108,7 @@ private fun Mc02CompanionApp(viewModel: BalanceViewModel) {
                 viewModel = viewModel
             )
             4 -> RlConsoleScreen(state = state, viewModel = viewModel)
+            5 -> com.mc02.balance.ui.screens.DiagnosticScreen(viewModel.diagnostics, state)
         }
     }
 }

@@ -108,7 +108,9 @@ class WifiUdpTransport(
                 while (isActive) {
                     try {
                         udp.receive(rxPacket)
+                        val before = parser.crcErrors
                         val frames = parser.feed(rxPacket.data, rxPacket.offset, rxPacket.length)
+                        if (parser.crcErrors > before) listener.onFrameErrors(parser.crcErrors - before)
                         if (frames.isNotEmpty()) {
                             if (!receivedAnyPacket.getAndSet(true)) {
                                 val sender = rxPacket.address

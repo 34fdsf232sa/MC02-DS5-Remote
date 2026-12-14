@@ -28,6 +28,8 @@ object BridgeProtocol {
     const val MSG_TELEMETRY_DOWN = 0x82
     const val MSG_ACK_DOWN = 0x83
     const val MSG_BRIDGE_STATUS_DOWN = 0x84
+    const val MSG_CLI_RX_DOWN = 0x85
+    const val SIZE_CLI_RX_DOWN = 64
 
     // Fixed frame lengths in bytes
     const val SIZE_CMD_UP = 22
@@ -122,6 +124,7 @@ object BridgeProtocol {
         MSG_TELEMETRY_DOWN -> SIZE_TELEMETRY_DOWN
         MSG_ACK_DOWN -> SIZE_ACK_DOWN
         MSG_BRIDGE_STATUS_DOWN -> SIZE_BRIDGE_STATUS_DOWN
+        MSG_CLI_RX_DOWN -> SIZE_CLI_RX_DOWN
         else -> 0
     }
 
@@ -414,6 +417,9 @@ object BridgeProtocol {
 }
 
 sealed interface ParsedDownlinkFrame
+
+data class TerminalChunk(val seq: Int, val bytes: ByteArray) : ParsedDownlinkFrame
+
 data class TelemetryFrame(
     val seq: Int = 0,
     val uptimeMs: Long = 0L,
@@ -580,7 +586,8 @@ class StreamFrameParser {
             val expected = BridgeProtocol.expectedFrameSize(msgType)
             val isDownlink = msgType == BridgeProtocol.MSG_TELEMETRY_DOWN ||
                 msgType == BridgeProtocol.MSG_ACK_DOWN ||
-                msgType == BridgeProtocol.MSG_BRIDGE_STATUS_DOWN
+                msgType == BridgeProtocol.MSG_BRIDGE_STATUS_DOWN ||
+                msgType == BridgeProtocol.MSG_CLI_RX_DOWN
             if (!isDownlink || expected <= 0 || expected > buf.size) {
                 crcErrors++
                 resyncFrom(1)
@@ -592,6 +599,12 @@ class StreamFrameParser {
                 BridgeProtocol.MSG_TELEMETRY_DOWN -> BridgeProtocol.decodeTelemetry(buf, 0)
                 BridgeProtocol.MSG_ACK_DOWN -> BridgeProtocol.decodeAck(buf, 0)
                 BridgeProtocol.MSG_BRIDGE_STATUS_DOWN -> BridgeProtocol.decodeBridgeStatus(buf, 0)
+                BridgeProtocol.MSG_CLI_RX_DOWN -> {
+                    val n = buf[4].toInt() and 255
+                    val crc = (buf[62].toInt() and 255) or ((buf[63].toInt() and 255) shl 8)
+                    if (n > 57 || crc != BridgeProtocol.crc16Ccitt(buf, 0, 62)) null
+                    else TerminalChunk(buf[3].toInt() and 255, buf.copyOfRange(5, 5 + n))
+                }
                 else -> null
             }
             if (frame == null) {

@@ -18,6 +18,7 @@ data class BleDiscoveredDevice(
 )
 
 interface TransportListener {
+    fun onFrameErrors(count: Long) {}
     fun onDownlinkFrame(frame: ParsedDownlinkFrame)
     fun onConnectionChanged(connected: Boolean, message: String)
 }
