@@ -47,7 +47,8 @@ val NAV_TABS: List<NavTab> = listOf(
     NavTab("03", "姿态", "POSE"),
     NavTab("04", "示波", "SCOPE"),
     NavTab("05", "RL", "RL"),
-    NavTab("06", "日志", "LOG")
+    NavTab("06", "日志", "LOG"),
+    NavTab("07", "记录", "REC")
 )
 
 /**

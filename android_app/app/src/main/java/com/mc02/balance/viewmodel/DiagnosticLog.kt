@@ -1,20 +1,18 @@
 package com.mc02.balance.viewmodel
 
 import com.mc02.balance.protocol.*
+import com.mc02.balance.recording.SessionRecorder
 import java.io.ByteArrayOutputStream
 import java.io.File
 import java.io.OutputStream
 import java.time.LocalDateTime
 import java.time.format.DateTimeFormatter
-import java.util.concurrent.Executors
-import java.util.concurrent.Semaphore
 
 class DiagnosticLog(dir: File) {
     data class Snapshot(val lines: List<String>, val buses: List<String>, val ack: String,
                         val recording: Boolean, val notice: String, val invalid: Long)
-    private val file = File(dir, "diagnostics.log")
-    private val io = Executors.newSingleThreadExecutor()
-    private val slots = Semaphore(512)
+    val recorder = SessionRecorder(dir)
+    private var connectedMode: String? = null
     private val lines = ArrayDeque<String>()
     private val buses = sortedMapOf<String, String>()
     private val partial = ByteArrayOutputStream()
@@ -25,87 +23,93 @@ class DiagnosticLog(dir: File) {
     private var cliSeq: Int? = null
     private var tlmSeq: Int? = null
     private var lastStatus = ""
+    private var lastFeedback: List<String>? = null
     private var lastSample = 0L
     private var lastAck = ""
     private var recording = false
-    private var notice = ""
     private var closed = false
-    private var dropped = 0
     private var invalid = 0L
     private val requests = mutableMapOf<Int, Long>()
+    @Synchronized fun blocked(message: String) = event("BUS $message")
+
+    @Synchronized fun feedback(waiting: List<String>) {
+        if (waiting == lastFeedback) return
+        lastFeedback = waiting
+        event(if (waiting.isEmpty()) "BUS 7/7 有效反馈" else "BUS WAIT：${waiting.joinToString("、")}")
+    }
+
     @Synchronized fun frameErrors(count: Long) {
         invalid += count
         event("APP 帧解析失败 +$count total=$invalid（含长度、类型、CRC）")
     }
 
-    @Synchronized fun snapshot() = Snapshot(lines.reversed(), buses.values.toList(), lastAck, recording, notice, invalid)
-    @Synchronized fun record(enable: Boolean) {
-        if (closed || enable == recording) return
+    @Synchronized fun snapshot(): Snapshot {
+        val status = recorder.state.value
+        return Snapshot(lines.reversed(), buses.values.toList(), lastAck,
+            status.active != null, status.error.ifEmpty { status.notice }, invalid)
+    }
+
+    @Synchronized fun retryRecording() {
+        if (connectedMode != null && recorder.state.value.error.isNotEmpty()) record(true)
+    }
+
+    private fun record(enable: Boolean) {
+        if (closed) return
+        val retry = enable && recorder.state.value.error.isNotEmpty()
+        if (enable == recording && !retry) return
         if (enable) {
             recording = true
-            notice = ""
-            dropped = 0
+            recorder.start(connectedMode ?: "MANUAL")
             event("REC 开始")
         } else {
             event("REC 停止")
             recording = false
+            recorder.stop()
         }
     }
 
-    // Disk I/O never runs on a BLE callback. Export is serialized with pending writes.
-    @Synchronized fun export(open: () -> OutputStream?) {
-        if (closed || recording) return
-        io.execute {
-            val result = runCatching {
-                check(file.isFile) { "尚无录制文件" }
-                requireNotNull(open()).use { out -> file.inputStream().use { it.copyTo(out) } }
-                "已导出本地日志"
-            }.getOrElse { "导出失败：${it.message}" }
-            synchronized(this) { notice = result }
+    fun export(open: () -> OutputStream?) = recorder.export(null, false, open)
+
+    private fun event(text: String, frame: ParsedDownlinkFrame? = null,
+                      request: Pair<Int, Int>? = null, display: Boolean = true) {
+        if (display) {
+            if (lines.size >= 300) lines.removeFirst()
+            lines.addLast("${LocalDateTime.now().format(stamp)} $text")
         }
+        if (recording) recorder.append(text, frame, request)
     }
 
-    private fun event(text: String) {
-        val line = "${LocalDateTime.now().format(stamp)} $text"
-        if (lines.size >= 300) lines.removeFirst()
-        lines.addLast(line)
-        if (!recording || closed) return
-        if (!slots.tryAcquire()) {
-            notice = "写入拥堵，未保存 ${++dropped} 行"
-            return
-        }
-        io.execute {
-            try {
-                if (file.length() >= 8L * 1024 * 1024) throw IllegalStateException("日志已达 8 MiB，请导出后清空")
-                file.appendText("$line\n")
-            } catch (e: Exception) {
-                synchronized(this) { recording = false; notice = "录制停止：${e.message}" }
-            } finally { slots.release() }
-        }
+    @Synchronized fun close() {
+        record(false)
+        closed = true
+        recorder.close()
     }
-
-    @Synchronized fun clearFile() {
-        if (closed || recording) return
-        io.execute {
-            val ok = !file.exists() || file.delete()
-            synchronized(this) { notice = if (ok) "本地录制已清空" else "清空失败" }
-        }
-    }
-    @Synchronized fun close() { record(false); closed = true; io.shutdown() }
 
     @Synchronized fun connection(mode: String, connected: Boolean) {
+        if (closed) return
+        if (!connected && connectedMode != null && connectedMode != mode) return
+        if (connected && connectedMode != mode) {
+            if (connectedMode != null) record(false)
+            connectedMode = mode
+            if (mode == "BLE_GATT" || mode == "WIFI_UDP") record(true)
+        }
         event("LINK $mode ${if (connected) "已连接" else "断开 / 等待"}")
         if (!connected) {
+            if (connectedMode != null) record(false)
+            connectedMode = null
             partial.reset(); skipLine = false; cliSeq = null; tlmSeq = null
             requests.clear(); invalid = 0L
-            buses.clear(); lastStatus = ""; lastAck = ""
+            buses.clear(); lastStatus = ""; lastAck = ""; lastFeedback = null
         }
     }
+
     @Synchronized fun request(raw: ByteArray, mode: String) {
         if (raw.size < 5) return
         val key = ((raw[3].toInt() and 255) shl 8) or (raw[4].toInt() and 255)
         if (mode != "DISCONNECTED") requests[key] = System.nanoTime()
-        event("请求 $mode seq=${raw[3].toInt() and 255} cmd=${raw[4].toInt() and 255}")
+        val seq = key shr 8
+        val cmd = key and 255
+        event("请求 $mode seq=$seq cmd=$cmd", request = seq to cmd)
     }
     @Synchronized fun receive(frame: ParsedDownlinkFrame) {
         when (frame) {
@@ -115,20 +119,24 @@ class DiagnosticLog(dir: File) {
                 val elapsed = start?.let { (System.nanoTime() - it) / 1_000_000L }
                 val delayText = if (elapsed != null && elapsed in 0L..30000L) "往返 ${elapsed}ms" else "无近期匹配请求"
                 lastAck = "$delayText ${LocalDateTime.now().toLocalTime().withNano(0)} seq=${frame.seq} cmd=${frame.cmdId} ${BridgeProtocol.cmdName(frame.cmdId)} status=${frame.status} ${BridgeProtocol.ackStatusMessage(frame.status)}"
-                event("APP ACK $lastAck result=${frame.resultI16.joinToString()} detail=0x${frame.detailU32.toString(16)}")
+                event("APP ACK $lastAck result=${frame.resultI16.joinToString()} detail=0x${frame.detailU32.toString(16)}", frame)
             }
             is TelemetryFrame -> {
+                feedback(BusMonitor.waitingFor(true, frame))
                 val status = "mask=0x${frame.motorOnlineMask.toString(16)} flags=${frame.statusFlags} fault=${frame.rlFault}"
                 val gap = tlmSeq?.let { (it + 1) % 256 != frame.seq } == true
                 val now = System.nanoTime()
-                if (gap || status != lastStatus || now - lastSample >= 1_000_000_000L) {
-                    event("TLM ${if (gap) "序号跳变 $tlmSeq→" else ""}${frame.seq} uptime=${frame.uptimeMs}ms $status")
-                    lastSample = now
-                }
-                tlmSeq = frame.seq; lastStatus = status
+                val display = gap || status != lastStatus || now - lastSample >= 1_000_000_000L
+                if (display) lastSample = now
+                event("TLM ${if (gap) "序号跳变 $tlmSeq→" else ""}${frame.seq} uptime=${frame.uptimeMs}ms $status",
+                    frame, display = display)
+                tlmSeq = frame.seq
+                lastStatus = status
             }
-            is BridgeStatusFrame -> if (recording && frame.seq % 5 == 0)
-                event("PICO uptime=${frame.picoUptimeMs}ms flags=${frame.bridgeFlags} RX=${frame.mc02RxFramesLo} TX=${frame.uartTxFramesLo}")
+            is BridgeStatusFrame -> event(
+                "PICO uptime=${frame.picoUptimeMs}ms flags=${frame.bridgeFlags} RX=${frame.mc02RxFramesLo} TX=${frame.uartTxFramesLo}",
+                frame, display = frame.seq % 5 == 0
+            )
         }
     }
     private fun terminal(chunk: TerminalChunk) {

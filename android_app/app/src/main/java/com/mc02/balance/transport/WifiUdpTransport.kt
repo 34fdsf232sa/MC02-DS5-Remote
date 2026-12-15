@@ -103,11 +103,13 @@ class WifiUdpTransport(
                 val parser = StreamFrameParser()
                 val rxBuf = ByteArray(512)
                 val rxPacket = DatagramPacket(rxBuf, rxBuf.size)
-                var lastRxTimeMs = System.currentTimeMillis()
+                var lastRxTimeMs = android.os.SystemClock.elapsedRealtime()
 
                 while (isActive) {
                     try {
+                        rxPacket.length = rxBuf.size
                         udp.receive(rxPacket)
+                        if (!isActive) break
                         val before = parser.crcErrors
                         val frames = parser.feed(rxPacket.data, rxPacket.offset, rxPacket.length)
                         if (parser.crcErrors > before) listener.onFrameErrors(parser.crcErrors - before)
@@ -127,17 +129,22 @@ class WifiUdpTransport(
                                     )
                                 }
                             }
-                            lastRxTimeMs = System.currentTimeMillis()
+                            lastRxTimeMs = android.os.SystemClock.elapsedRealtime()
                             for (f in frames) {
                                 listener.onDownlinkFrame(f)
                             }
                         }
                     } catch (_: SocketTimeoutException) {
-                        val idleMs = System.currentTimeMillis() - lastRxTimeMs
-                        if (idleMs > 2500L) {
-                            // Re-bind to Wi-Fi network in case phone just finished associating with SoftAP
-                            bindSocketToWifi(udp)
+                        // Check the last valid frame below, even if corrupt packets keep arriving.
+                    }
+                    val now = android.os.SystemClock.elapsedRealtime()
+                    if (isActive && now - lastRxTimeMs > 2500L) {
+                        parser.reset()
+                        if (receivedAnyPacket.getAndSet(false)) {
+                            listener.onConnectionChanged(false, "Wi-Fi UDP 心跳超时，等待 Pico 2 W 重连")
                         }
+                        bindSocketToWifi(udp)
+                        lastRxTimeMs = now
                     }
                 }
                 heartbeatJob.cancelAndJoin()
@@ -164,10 +171,10 @@ class WifiUdpTransport(
 
     fun stop() {
         unregisterWifiNetworkTracker()
+        sessionJob?.cancel()
         val oldSocket = socket
         socket = null
         runCatching { oldSocket?.close() }
-        sessionJob?.cancel()
         sessionJob = null
     }
 

@@ -1,0 +1,191 @@
+package com.mc02.balance
+
+import com.mc02.balance.protocol.AckFrame
+import com.mc02.balance.protocol.BridgeProtocol
+import com.mc02.balance.protocol.BridgeStatusFrame
+import com.mc02.balance.protocol.TelemetryFrame
+import com.mc02.balance.viewmodel.DiagnosticLog
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withTimeout
+import org.junit.Assert.*
+import org.junit.Rule
+import org.junit.Test
+import org.junit.rules.TemporaryFolder
+import java.io.ByteArrayOutputStream
+import java.io.File
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
+
+class SessionRecorderTest {
+    @get:Rule val tmp = TemporaryFolder()
+
+    private fun export(log: DiagnosticLog, csv: Boolean, id: String? = null): File {
+        val target = tmp.newFile()
+        val done = CountDownLatch(1)
+        var failure: String? = null
+        log.recorder.export(id, csv, { target.outputStream() }) {
+            failure = it
+            done.countDown()
+        }
+        assertTrue(done.await(20, TimeUnit.SECONDS))
+        assertNull(failure)
+        return target
+    }
+
+    @Test fun identicalPacketsSurviveBeyondDisplayHistory() {
+        val log = DiagnosticLog(tmp.root)
+        try {
+            log.connection("BLE_GATT", true)
+            val frame = TelemetryFrame(seq = 7, uptimeMs = 123L)
+            repeat(600) { log.receive(frame) }
+            log.connection("BLE_GATT", false)
+            val lines = export(log, true).readLines()
+            val columns = lines.first().split(',')
+            val seq = columns.indexOf("seq")
+            val uptime = columns.indexOf("mc02_uptime_ms")
+            assertEquals(601, lines.size)
+            lines.drop(1).forEach {
+                val fields = it.split(',')
+                assertEquals("7", fields[seq])
+                assertEquals("123", fields[uptime])
+            }
+            assertEquals(600, export(log, false).useLines { rows -> rows.count { " TLM " in it } })
+        } finally {
+            log.close()
+        }
+    }
+
+    @Test fun failedExportCanRetryWithoutInterruptingSession() {
+        val log = DiagnosticLog(tmp.root)
+        try {
+            log.connection("WIFI_UDP", true)
+            log.receive(TelemetryFrame(seq = 1))
+            val done = CountDownLatch(1)
+            var failure: String? = null
+            log.recorder.export(null, true, { null }) {
+                failure = it
+                done.countDown()
+            }
+            assertTrue(done.await(5, TimeUnit.SECONDS))
+            assertNotNull(failure)
+            assertFalse(log.recorder.state.value.exporting)
+            val id = requireNotNull(log.recorder.state.value.active)
+            log.receive(TelemetryFrame(seq = 2))
+            val lines = export(log, true, id).readLines()
+            val seq = lines.first().split(',').indexOf("seq")
+            assertEquals(listOf("1", "2"), lines.drop(1).map { it.split(',')[seq] })
+            assertEquals(id, log.recorder.state.value.active)
+        } finally {
+            log.close()
+        }
+    }
+
+    @Test fun autoStartKeepsEveryPacketAcrossOldLimitsAndSequenceWrap() {
+        val log = DiagnosticLog(tmp.root)
+        try {
+            log.connection("BLE_GATT", true)
+            log.request(BridgeProtocol.encodeAppCommand(119, 13), "BLE_GATT")
+            log.receive(AckFrame(119, 13, 0, intArrayOf(2000, 0, 0, 0), 0))
+            repeat(12000) { n ->
+                if (n == 300) log.connection("BLE_GATT", true)
+                if (n % 10 == 1) log.receive(BridgeStatusFrame(
+                    seq = (n / 10) and 255, picoUptimeMs = n * 20L, lx = 0.125f, buttons = 9
+                ))
+                log.receive(TelemetryFrame(
+                    seq = n and 255, uptimeMs = n * 20L, statusFlags = 159,
+                    gyroRadS = floatArrayOf(1.5f, 2.5f, 3.5f), accMps2 = floatArrayOf(4f, 5f, 6f),
+                    motorOnlineMask = 63, maxMotorTempC = 41, inferLastUs = 1181
+                ))
+            }
+            log.connection("BLE_GATT", false)
+            val csv = export(log, true)
+            assertEquals(1, log.recorder.state.value.sessions.size)
+            csv.bufferedReader().use { input ->
+                val columns = input.readLine().split(',')
+                assertEquals(columns.size, columns.distinct().size)
+                repeat(12000) { n ->
+                    val fields = input.readLine().split(',')
+                    assertEquals(columns.size, fields.size)
+                    assertEquals((n * 20).toString(), fields[columns.indexOf("mc02_uptime_ms")])
+                    if (n <= 1) {
+                        val row = columns.zip(fields).toMap()
+                        assertEquals(if (n == 0) "" else "0.125", row["ds5_lx"])
+                        assertEquals("119", row["last_ack_seq"])
+                        assertEquals("13", row["last_request_cmd"])
+                        assertEquals("3.5", row["gyro_z_rads"])
+                        assertEquals("5.0", row["acc_y_mps2"])
+                        assertEquals("1", row["hw_enabled"])
+                        assertEquals("41", row["max_motor_temp_c"])
+                    }
+                }
+                assertNull(input.readLine())
+            }
+            val raw = export(log, false)
+            assertTrue(raw.length() > 8L * 1024 * 1024)
+            assertEquals(12000, raw.useLines { lines -> lines.count { " TLM " in it && "acc_z_mps2=6.0" in it } })
+            assertEquals(1200, raw.useLines { lines -> lines.count { " PICO " in it && "ds5_buttons=9" in it } })
+            assertFalse(raw.useLines { lines -> lines.any { "序号跳变" in it } })
+        } finally {
+            log.close()
+        }
+    }
+
+    @Test fun exportingLiveSnapshotDoesNotBlockRecordingOrMixSessions() = runBlocking {
+        val log = DiagnosticLog(tmp.root)
+        val output = ByteArrayOutputStream()
+        val release = CountDownLatch(1)
+        val started = CountDownLatch(1)
+        val done = CountDownLatch(1)
+        try {
+            log.connection("WIFI_UDP", true)
+            log.receive(TelemetryFrame(seq = 1))
+            log.recorder.export(null, true, {
+                started.countDown()
+                check(release.await(10, TimeUnit.SECONDS))
+                output
+            }) { done.countDown() }
+            assertTrue(started.await(5, TimeUnit.SECONDS))
+            val id = requireNotNull(log.recorder.state.value.active)
+            log.receive(TelemetryFrame(seq = 2))
+            log.connection("WIFI_UDP", false)
+            log.connection("WIFI_UDP", true)
+            log.receive(TelemetryFrame(seq = 3))
+            withTimeout(5000) { log.recorder.state.first { it.sessions.size == 2 && it.samples == 1L } }
+            release.countDown()
+            assertTrue(done.await(5, TimeUnit.SECONDS))
+            assertEquals(2, output.toString("UTF-8").lineSequence().count { it.isNotBlank() })
+            assertEquals(3, export(log, true, id).readLines().size)
+            assertEquals(2, export(log, true).readLines().size)
+            log.connection("BLE_GATT", false) // unrelated scan failure
+            log.connection("WIFI_UDP", true)
+            log.receive(TelemetryFrame(seq = 4))
+            assertEquals(3, export(log, true).readLines().size)
+            assertEquals(2, log.recorder.state.value.sessions.size)
+        } finally {
+            release.countDown()
+            log.close()
+        }
+    }
+
+    @Test fun reopenedRecorderRetainsHistoryAndCanExportOldLog() {
+        File(tmp.root, "diagnostics.log").writeText("previous recording")
+        val log = DiagnosticLog(tmp.root)
+        log.connection("DEMO_SIM", true)
+        log.receive(TelemetryFrame())
+        log.connection("DEMO_SIM", false)
+        log.connection("BLE_GATT", true)
+        log.receive(TelemetryFrame(seq = 101))
+        log.connection("BLE_GATT", false)
+        val saved = export(log, true)
+        log.close()
+        val reopened = DiagnosticLog(tmp.root)
+        try {
+            assertEquals(saved.readText(), export(reopened, true).readText())
+            assertEquals(2, reopened.recorder.state.value.sessions.size)
+            assertEquals("previous recording", export(reopened, false, "diagnostics").readText())
+        } finally {
+            reopened.close()
+        }
+    }
+}

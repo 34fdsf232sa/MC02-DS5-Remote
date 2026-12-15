@@ -1,71 +1,105 @@
 package com.mc02.balance.ui.screens
 
-import androidx.activity.compose.rememberLauncherForActivityResult
-import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
-import androidx.compose.material3.*
+import androidx.compose.foundation.lazy.rememberLazyListState
+import androidx.compose.foundation.text.selection.SelectionContainer
+import androidx.compose.material3.HorizontalDivider
+import androidx.compose.material3.Text
 import androidx.compose.runtime.*
+import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.mc02.balance.ui.components.*
 import com.mc02.balance.ui.theme.*
 import com.mc02.balance.viewmodel.BalanceUiState
 import com.mc02.balance.viewmodel.DiagnosticLog
 import kotlinx.coroutines.delay
 
+private fun warning(line: String) = listOf("失败", "跳变", "不连续", "BO=1", "EP=1", "EW=1", "LEC=3 ", "ACK 错误", "断开", "BUS WAIT", " WAIT：")
+    .any { it in line }
+
 @Composable
-fun DiagnosticScreen(log: DiagnosticLog, state: BalanceUiState) {
-    val palette = LocalMc02Palette.current
-    var live by remember(log) { mutableStateOf(log.snapshot()) }
-    var frozen by remember { mutableStateOf<List<String>?>(null) }
-    var confirm by remember { mutableStateOf(false) }
-    val resolver = LocalContext.current.applicationContext.contentResolver
-    val export = rememberLauncherForActivityResult(ActivityResultContracts.CreateDocument("text/plain")) { uri ->
-        if (uri != null) log.export { resolver.openOutputStream(uri, "wt") }
+fun DiagnosticScreen(log: DiagnosticLog, state: BalanceUiState, onRecordings: () -> Unit) {
+    val p = Mc02Theme.palette
+    val rec by log.recorder.state.collectAsState()
+    var snapshot by remember(log) { mutableStateOf(log.snapshot()) }
+    var paused by remember { mutableStateOf(false) }
+    var filter by rememberSaveable { mutableIntStateOf(0) }
+    val scroll = rememberLazyListState()
+    LaunchedEffect(log, paused) {
+        while (!paused) { snapshot = log.snapshot(); delay(250) }
     }
-    LaunchedEffect(log) {
-        while (true) { live = log.snapshot(); delay(250) }
+    LaunchedEffect(filter, paused) { if (!paused) scroll.scrollToItem(0) }
+    val rows = remember(snapshot.lines, filter) {
+        snapshot.lines.filter { line -> when (filter) {
+            1 -> " CLI " in line
+            2 -> " APP ACK " in line || " 请求 " in line
+            3 -> warning(line)
+            else -> true
+        } }
     }
-    if (confirm) AlertDialog(onDismissRequest = { confirm = false },
-        title = { Text("删除全部本地录制？") }, text = { Text("已导出的文件不受影响。") },
-        confirmButton = { TextButton(onClick = { log.clearFile(); confirm = false }) { Text("删除") } },
-        dismissButton = { TextButton(onClick = { confirm = false }) { Text("取消") } })
-    Column(Modifier.fillMaxSize().padding(horizontal = 12.dp)) {
-        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
-            TextButton(onClick = { log.record(!live.recording); live = log.snapshot() }) {
-                Text(if (live.recording) "停止录制" else "开始录制", color = if (live.recording) palette.amberInk else palette.cobaltInk)
+    Column(Modifier.fillMaxSize().background(p.bg)) {
+        ModuleIndexBand(index = "06", title = "诊断终端", tag = "EVENT LOG // RX")
+        Row(Modifier.fillMaxWidth().background(p.surface).padding(horizontal = 12.dp, vertical = 8.dp),
+            verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            StatusBlock(when {
+                rec.error.isNotEmpty() -> "写入中断"
+                rec.active != null -> "录制中"
+                else -> "未录制"
+            }, fillColor = when {
+                rec.error.isNotEmpty() -> p.amber
+                rec.active != null -> p.mint
+                else -> p.surfaceRaised
+            }, textColor = if (rec.active == null && rec.error.isEmpty()) p.ink else androidx.compose.ui.graphics.Color.Black, showDot = true)
+            Column(Modifier.weight(1f)) {
+                Text("${state.linkMode.label}  ·  ${state.telemetryHz} Hz", style = Mc02TextStyles.labelUi, color = p.ink)
+                Text("CSV ${rec.samples}  /  PICO ${rec.picoFrames}", style = Mc02TextStyles.codeTag, color = p.ink2)
             }
-            TextButton(onClick = { frozen = if (frozen == null) live.lines else null }) { Text(if (frozen == null) "暂停显示" else "恢复显示") }
-            TextButton(enabled = !live.recording, onClick = { export.launch("MC02-${System.currentTimeMillis()}.log") }) { Text("导出") }
-            TextButton(enabled = !live.recording, onClick = { confirm = true }) { Text("清空") }
         }
-        LazyColumn(verticalArrangement = Arrangement.spacedBy(5.dp)) {
-            item {
-                Text("${state.linkMode.label} · 遥测 ${state.telemetryHz} Hz · ${if (live.recording) "录制中" else "未录制"}", color = palette.cobaltInk)
-                Text("录制追加到本机文件，8 MiB 自动停止。暂停显示不影响录制。", color = palette.ink2, fontSize = 12.sp)
-                if (live.notice.isNotEmpty()) Text(live.notice, color = palette.amberInk)
-                Text("无线帧解析失败 ${live.invalid} 次（非 CAN 错误）", fontSize = 12.sp)
-                Text("最近的 App ACK", color = palette.ink2)
-                Text(live.ack.ifEmpty { "未收到" }, fontSize = 13.sp)
-                Text("CAN 控制器 · 最近的终端快照", color = palette.ink2)
-                if (live.buses.isEmpty()) Text("未上报 · 等待 0x85 终端数据", color = palette.amberInk)
-                live.buses.forEach { Text(it, color = if ("ACK 错误" in it || "BO=1" in it) palette.amberInk else palette.ink, fontSize = 13.sp) }
-                Text("LEC=3 表示最近错误为 CAN ACK 错误，不是 App 应答。BO 总线关闭 · EP 错误被动 · EW 警告", fontSize = 12.sp, color = palette.ink2)
-                HorizontalDivider(Modifier.padding(vertical = 6.dp))
-                Text("只读终端 · 最新在前 · ${if (frozen == null) "实时" else "已暂停"}", color = palette.cobaltInk)
+        if (rec.error.isNotEmpty()) Text(rec.error, color = p.danger, modifier = Modifier.padding(horizontal = 12.dp))
+        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(1.dp)) {
+            SecondaryKey(if (paused) "恢复实时" else "暂停显示", onClick = { paused = !paused },
+                modifier = Modifier.weight(1f), sublabel = if (paused) "仅冻结视图" else "HOLD VIEW")
+            PrimaryKey("记录与导出", onClick = onRecordings, modifier = Modifier.weight(1f), sublabel = "CSV + LOG")
+        }
+        Row(Modifier.fillMaxWidth()) {
+            listOf("全部", "终端", "收发", "异常").forEachIndexed { i, title ->
+                SegmentedKeyChip(title, filter == i, { filter = i }, modifier = Modifier.weight(1f))
             }
-            items(frozen ?: live.lines) { line ->
-                Text(line, fontFamily = FontFamily.Monospace, fontSize = 12.sp, lineHeight = 16.sp,
-                    color = when {
-                        "LEC=3 " in line || "跳变" in line || "不连续" in line -> palette.amberInk
-                        "APP ACK" in line -> palette.violet
-                        "CLI " in line -> palette.ink
-                        else -> palette.ink2
-                    })
+        }
+        LazyColumn(Modifier.weight(1f).fillMaxWidth(), state = scroll, contentPadding = PaddingValues(bottom = 16.dp)) {
+            item {
+                Column(Modifier.fillMaxWidth().background(p.surface).padding(12.dp), verticalArrangement = Arrangement.spacedBy(5.dp)) {
+                    Text("${if (paused) "已冻结" else "最近快照"}   /   无线帧解析失败 ${snapshot.invalid} 次", style = Mc02TextStyles.labelUi, color = if (snapshot.invalid > 0) p.amberInk else p.ink2)
+                    Text("APP ACK   ${snapshot.ack.ifEmpty { "等待应答" }}", color = p.violet, fontSize = 12.sp)
+                    if (snapshot.buses.isEmpty()) Text("CAN   等待控制器快照", color = p.ink3, fontSize = 12.sp)
+                    snapshot.buses.forEach { Text(it, fontSize = 12.sp, fontFamily = FontFamily.Monospace, color = if (warning(it)) p.amberInk else p.ink) }
+                }
+                HorizontalDivider(color = p.matrixLine)
+                Text("最近事件 · 新到旧   /   ${rows.size} 条摘要", style = Mc02TextStyles.labelUi, color = p.ink2, modifier = Modifier.padding(12.dp))
+            }
+            if (rows.isEmpty()) item { Text("暂无匹配事件", color = p.ink3, modifier = Modifier.padding(horizontal = 12.dp)) }
+            items(rows) { line ->
+                // DiagnosticLog prefixes each event with yyyy-MM-dd HH:mm:ss.SSS.
+                Row(Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 6.dp), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                    Text(line.take(23).substringAfter(' '), color = p.ink3, fontFamily = FontFamily.Monospace, fontSize = 11.sp)
+                    SelectionContainer(Modifier.weight(1f)) {
+                        Text(line.drop(24), fontFamily = FontFamily.Monospace, fontSize = 12.sp, lineHeight = 17.sp,
+                            color = when {
+                                warning(line) -> p.amberInk
+                                " APP ACK " in line -> p.violet
+                                " LINK " in line || " REC " in line -> p.cobaltInk
+                                else -> p.ink
+                            })
+                    }
+                }
+                HorizontalDivider(color = p.matrixLine, thickness = Mc02Dimens.hairlineDp())
             }
         }
     }

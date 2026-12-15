@@ -83,12 +83,13 @@ class BleGattTransport(
 
         override fun onScanFailed(errorCode: Int) {
             _isScanning.value = false
-            listener.onConnectionChanged(false, "BLE 扫描失败 (code=$errorCode)，请确认已开启蓝牙与权限")
+            listener.onScanError("BLE 扫描失败 (code=$errorCode)，请确认已开启蓝牙与权限")
         }
     }
 
     private val gattCallback = object : BluetoothGattCallback() {
         override fun onConnectionStateChange(g: BluetoothGatt, status: Int, newState: Int) {
+            if (g !== gatt) return
             if (newState == BluetoothProfile.STATE_CONNECTED && status == BluetoothGatt.GATT_SUCCESS) {
                 parser.reset()
                 runCatching { g.requestConnectionPriority(BluetoothGatt.CONNECTION_PRIORITY_HIGH) }
@@ -106,10 +107,12 @@ class BleGattTransport(
         }
 
         override fun onMtuChanged(g: BluetoothGatt, mtu: Int, status: Int) {
+            if (g !== gatt) return
             runCatching { g.discoverServices() }
         }
 
         override fun onServicesDiscovered(g: BluetoothGatt, status: Int) {
+            if (g !== gatt) return
             if (status != BluetoothGatt.GATT_SUCCESS) {
                 listener.onConnectionChanged(false, "BLE 服务发现失败 (status=$status)")
                 return
@@ -140,6 +143,7 @@ class BleGattTransport(
             characteristic: BluetoothGattCharacteristic,
             value: ByteArray
         ) {
+            if (g !== gatt) return
             if (characteristic.uuid == NUS_TX_CHAR_UUID) {
                 handleIncomingBytes(value)
             }
@@ -151,6 +155,7 @@ class BleGattTransport(
             g: BluetoothGatt,
             characteristic: BluetoothGattCharacteristic
         ) {
+            if (g !== gatt) return
             if (Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU &&
                 characteristic.uuid == NUS_TX_CHAR_UUID
             ) {
@@ -175,7 +180,7 @@ class BleGattTransport(
     fun startScan() {
         val btAdapter = adapter
         if (btAdapter == null || !btAdapter.isEnabled) {
-            listener.onConnectionChanged(false, "手机蓝牙未开启")
+            listener.onScanError("手机蓝牙未开启")
             return
         }
         stopScan()
@@ -189,7 +194,7 @@ class BleGattTransport(
             _isScanning.value = true
         }.onFailure { e ->
             _isScanning.value = false
-            listener.onConnectionChanged(false, "BLE 扫描无法启动: ${e.message}")
+            listener.onScanError("BLE 扫描无法启动: ${e.message}")
         }
     }
 

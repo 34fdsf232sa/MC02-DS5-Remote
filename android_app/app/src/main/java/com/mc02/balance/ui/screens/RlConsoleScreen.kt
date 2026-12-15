@@ -642,7 +642,9 @@ private fun DwtAndArmPanel(
         } else {
             HoldToConfirmKey(
                 text = "解锁遥控待命 (按住 DS5 L1 激活闭环)",
-                sublabel = "SAFE LOCKED · HOLD 1.2S TO ARM",
+                sublabel = if (state.feedbackWait.isEmpty()) "HOLD 1.2S TO ARM"
+                    else "WAIT · ${state.feedbackWait.joinToString("、")}",
+                enabled = state.feedbackWait.isEmpty(),
                 durationMs = 1200,
                 fillColor = p.amber,
                 fillInkColor = Color.Black,

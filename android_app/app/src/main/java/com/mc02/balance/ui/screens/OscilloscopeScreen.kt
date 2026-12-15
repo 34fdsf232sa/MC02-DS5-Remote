@@ -21,6 +21,8 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.collectAsState
+import android.widget.Toast
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
@@ -73,6 +75,24 @@ fun OscilloscopeScreen(
 ) {
     val p = Mc02Theme.palette
     val context = LocalContext.current
+    val records by viewModel.diagnostics.recorder.state.collectAsState()
+    val sessionId = records.active ?: records.sessions.firstOrNull { it.hasCsv }?.id
+    val onExport = {
+        if (sessionId != null) viewModel.shareRecordingCsv(sessionId) { uri, error ->
+            if (uri == null) {
+                Toast.makeText(context, error ?: "导出失败", Toast.LENGTH_LONG).show()
+            } else {
+                val sendIntent = Intent(Intent.ACTION_SEND).apply {
+                    type = "text/csv"
+                    putExtra(Intent.EXTRA_SUBJECT, "$sessionId.csv")
+                    putExtra(Intent.EXTRA_STREAM, uri)
+                    clipData = ClipData.newRawUri("$sessionId.csv", uri)
+                    addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                }
+                context.startActivity(Intent.createChooser(sendIntent, "分享完整会话 CSV"))
+            }
+        }
+    }
     val widthClass = LocalMc02WidthClass.current
     val hairlinePx = with(LocalDensity.current) { Mc02Dimens.hairlineDp().toPx() }
 
@@ -93,13 +113,13 @@ fun OscilloscopeScreen(
         ModuleIndexBand(
             index = "04",
             title = "多通道示波器",
-            tag = "25HZ // 10.0S // 240 SAMPLES"
+            tag = "实时预览 · 25 Hz"
         )
 
         Panel(
             index = 1,
             title = "实时多通道数字示波器",
-            tag = "25HZ // 10.0S",
+            tag = "显示窗口 · 9.6 s",
             badgeColor = if (scopePaused) p.magenta else p.cobalt
         ) {
             // Sample counter + 24-segment pixel fill bar + RUN/HOLD StatusBlock
@@ -109,7 +129,7 @@ fun OscilloscopeScreen(
                 verticalAlignment = Alignment.CenterVertically
             ) {
                 Text(
-                    text = "SAMPLES %03d/%d".format(scopeSamples.size, BalanceViewModel.MAX_SCOPE_SAMPLES),
+                    text = "预览 %03d/%d".format(scopeSamples.size, BalanceViewModel.MAX_SCOPE_SAMPLES),
                     color = p.ink,
                     style = Mc02TextStyles.metricCompact,
                     maxLines = 1,
@@ -213,13 +233,13 @@ fun OscilloscopeScreen(
                         )
                         ScopeTransportKeys(
                             scopePaused = scopePaused,
-                            sampleCount = scopeSamples.size,
+                            records = records,
                             onTogglePause = viewModel::toggleScopePaused,
                             onReset = {
                                 cursorFraction = null
                                 viewModel.resetScope()
                             },
-                            onExportCsv = { shareScopeCsv(context, viewModel) }
+                            onExportCsv = onExport
                         )
                     }
                 }
@@ -228,45 +248,19 @@ fun OscilloscopeScreen(
             if (widthClass == Mc02WidthClass.COMPACT) {
                 ScopeTransportKeys(
                     scopePaused = scopePaused,
-                    sampleCount = scopeSamples.size,
+                    records = records,
                     onTogglePause = viewModel::toggleScopePaused,
                     onReset = {
                         cursorFraction = null
                         viewModel.resetScope()
                     },
-                    onExportCsv = { shareScopeCsv(context, viewModel) }
+                    onExportCsv = onExport
                 )
             }
         }
 
         Spacer(modifier = Modifier.height(12.dp))
     }
-}
-
-private fun shareScopeCsv(context: android.content.Context, viewModel: BalanceViewModel) {
-    val uri = viewModel.exportScopeCsvFile()
-    val subject = "MC02_RL_Scope_${System.currentTimeMillis()}.csv"
-    val sendIntent = if (uri != null) {
-        Intent(Intent.ACTION_SEND).apply {
-            type = "text/csv"
-            putExtra(Intent.EXTRA_SUBJECT, subject)
-            putExtra(Intent.EXTRA_STREAM, uri)
-            clipData = ClipData.newRawUri(subject, uri)
-            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
-        }
-    } else {
-        Intent(Intent.ACTION_SEND).apply {
-            type = "text/csv"
-            putExtra(Intent.EXTRA_SUBJECT, subject)
-            putExtra(Intent.EXTRA_TEXT, viewModel.exportScopeCsv())
-        }
-    }
-    val chooser = Intent.createChooser(sendIntent, "导出示波器 CSV 数据").apply {
-        if (uri != null) {
-            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
-        }
-    }
-    context.startActivity(chooser)
 }
 
 @Composable
@@ -454,7 +448,7 @@ private fun ScopeChannelCell(
 @Composable
 private fun ScopeTransportKeys(
     scopePaused: Boolean,
-    sampleCount: Int,
+    records: com.mc02.balance.recording.RecorderState,
     onTogglePause: () -> Unit,
     onReset: () -> Unit,
     onExportCsv: () -> Unit
@@ -482,9 +476,11 @@ private fun ScopeTransportKeys(
             )
         }
 
+        if (records.error.isNotBlank()) Text(records.error, color = p.danger)
         PrimaryKey(
-            text = "导出 CSV",
-            sublabel = "17CH (%03d) // FILEPROVIDER".format(sampleCount),
+            text = if (records.exporting) "导出中…" else "导出完整 CSV",
+            sublabel = if (records.active != null) "本次会话 · ${records.samples} 帧" else "最近一次录制",
+            enabled = !records.exporting && (records.active != null || records.sessions.any { it.hasCsv }),
             onClick = onExportCsv,
             modifier = Modifier.fillMaxWidth()
         )

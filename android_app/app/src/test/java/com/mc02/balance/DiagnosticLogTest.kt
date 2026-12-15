@@ -61,9 +61,9 @@ class DiagnosticLogTest {
     }
     @Test fun exportAfterStopKeepsTransitions() {
         val log = DiagnosticLog(tmp.root)
-        log.record(true)
+        log.connection("BLE_GATT", true)
         listOf(0, 5, 0).forEachIndexed { i, m -> log.receive(TelemetryFrame(seq=i, motorOnlineMask=m)) }
-        log.record(false)
+        log.connection("BLE_GATT", false)
         val done = CountDownLatch(1)
         val out = object : ByteArrayOutputStream() { override fun close() { done.countDown() } }
         log.export { out }

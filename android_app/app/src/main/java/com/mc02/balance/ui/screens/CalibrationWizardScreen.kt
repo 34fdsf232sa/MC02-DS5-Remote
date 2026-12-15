@@ -98,14 +98,15 @@ fun CalibrationWizardScreen(
     }
 
     // Live hardware verification indicators for step rail
-    val step1Ready = t.isImuOnline && (t.accNormMps2 in 8.5f..11.2f) && t.areHipsOnline && t.areWheelsOnline
+    val fresh = state.hasFreshTelemetry
+    val step1Ready = state.feedbackWait.isEmpty()
     val step2Ready = t.isImuOnline && t.upInBody[2] > 0.94f
     val step3Ready = t.areHipsOnline && (0..3).all {
         abs(((t.qHipRad[it] - BridgeProtocol.NOMINAL_HIPS_RAD[it]) * 1000f).toInt()) <= 35
     }
     val step4Ready = t.areWheelsOnline && (t.leftWheelEscId != t.rightWheelEscId)
-    val step5Ready = t.isImuOnline && t.areHipsOnline && t.areWheelsOnline && t.upInBody[2] > 0.75f
-    val stepVerified = listOf(step1Ready, step2Ready, step3Ready, step4Ready, step5Ready)
+    val step5Ready = step1Ready && t.upInBody[2] > 0.75f
+    val stepVerified = listOf(step1Ready, fresh && step2Ready, fresh && step3Ready, fresh && step4Ready, step5Ready)
 
     val stepItems = listOf(
         "01" to "总线",
@@ -212,64 +213,60 @@ fun CalibrationWizardScreen(
             0 -> {
                 Panel(
                     index = 1,
-                    title = "CAN 总线与传感器零增益体检",
-                    tag = "0x02 PING_SENSORS",
-                    subtitle = "向 FDCAN1/2/3 下发 kp=0, kd=0, tau=0 零力矩轮询帧，仅核对 BMI088、4 路小米髋关节与 2 路 M3508 编码器及在线状态。"
+                    title = "总线与传感器实时反馈",
+                    tag = "PASSIVE RX // 0x82",
+                    subtitle = "只读取 MC02 已上报的反馈，不发检查帧。未收到有效反馈时显示 WAIT。"
                 ) {
-                    PrimaryKey(
-                        text = "发送零增益编码器轮询 (0x02 PING)",
-                        sublabel = "ZERO-TORQUE BUS PROBE",
-                        onClick = viewModel::pingSensors,
-                        modifier = Modifier.fillMaxWidth()
-                    )
-
-                    val accOk = t.isImuOnline && t.accNormMps2 in 8.5f..11.2f
-                    ChecklistRow(
-                        name = "板载 BMI088 (SPI2 500Hz)",
-                        detail = "online=${t.isImuOnline} | |a|=%.2f m/s² [8.5..11.2]".format(t.accNormMps2),
-                        ok = accOk
-                    )
-
-                    for (i in 0..3) {
-                        val online = t.isHipMotorOnline(i)
+                    if (!fresh) {
+                        Text("暂无有效遥测，不能判断传感器状态", color = p.amberInk)
+                    } else {
+                        val accOk = t.isImuOnline
                         ChecklistRow(
-                            name = "髋关节 ${BridgeProtocol.HIP_NAMES[i]}",
-                            detail = if (online) {
-                                "p=%+.3f rad | q=%+.3f rad".format(t.pHipRawRad[i], t.qHipRad[i])
+                            name = "板载 BMI088 (SPI2 500Hz)",
+                            detail = "|a|=%.2f m/s²".format(t.accNormMps2),
+                            ok = accOk
+                        )
+
+                        for (i in 0..3) {
+                            val online = t.isHipMotorOnline(i)
+                            ChecklistRow(
+                                name = "髋关节 ${BridgeProtocol.HIP_NAMES[i]}",
+                                detail = if (online) {
+                                    "p=%+.3f rad | q=%+.3f rad".format(t.pHipRawRad[i], t.qHipRad[i])
+                                } else {
+                                    "未收到有效反馈 · 核对供电/CAN 或上报模式"
+                                },
+                                ok = online
+                            )
+                        }
+
+                        ChecklistRow(
+                            name = "左驱动轮 M3508 (ESC${t.leftWheelEscId}, ${if (t.leftWheelSign > 0) "+1" else "-1"})",
+                            detail = if (t.isWheelMotorOnline(0)) {
+                                "0x20${t.leftWheelEscId} 在线 · dq=%+.2f rad/s".format(t.dqWheelRadS[0])
                             } else {
-                                "无 0x006 反馈（点击轮询或检查 24V / CAN 线）"
+                                "未收到 0x20${t.leftWheelEscId} 反馈"
                             },
-                            ok = online
+                            ok = t.isWheelMotorOnline(0)
+                        )
+                        ChecklistRow(
+                            name = "右驱动轮 M3508 (ESC${t.rightWheelEscId}, ${if (t.rightWheelSign > 0) "+1" else "-1"})",
+                            detail = if (t.isWheelMotorOnline(1)) {
+                                "0x20${t.rightWheelEscId} 在线 · dq=%+.2f rad/s".format(t.dqWheelRadS[1])
+                            } else {
+                                "未收到 0x20${t.rightWheelEscId} 反馈"
+                            },
+                            ok = t.isWheelMotorOnline(1)
+                        )
+
+                        StatusBlock(
+                            text = if (step1Ready) "7/7 有效反馈" else "WAIT · ${state.feedbackWait.joinToString("、")}",
+                            fillColor = if (step1Ready) p.mint else p.amber,
+                            textColor = Color.Black,
+                            showDot = true,
+                            modifier = Modifier.fillMaxWidth()
                         )
                     }
-
-                    ChecklistRow(
-                        name = "左驱动轮 M3508 (ESC${t.leftWheelEscId}, ${if (t.leftWheelSign > 0) "+1" else "-1"})",
-                        detail = if (t.isWheelMotorOnline(0)) {
-                            "0x20${t.leftWheelEscId} 在线 · dq=%+.2f rad/s".format(t.dqWheelRadS[0])
-                        } else {
-                            "未收到 0x20${t.leftWheelEscId} 反馈"
-                        },
-                        ok = t.isWheelMotorOnline(0)
-                    )
-                    ChecklistRow(
-                        name = "右驱动轮 M3508 (ESC${t.rightWheelEscId}, ${if (t.rightWheelSign > 0) "+1" else "-1"})",
-                        detail = if (t.isWheelMotorOnline(1)) {
-                            "0x20${t.rightWheelEscId} 在线 · dq=%+.2f rad/s".format(t.dqWheelRadS[1])
-                        } else {
-                            "未收到 0x20${t.rightWheelEscId} 反馈"
-                        },
-                        ok = t.isWheelMotorOnline(1)
-                    )
-
-                    StatusBlock(
-                        text = if (step1Ready) "7/7 硬件在线通过" else "存在离线传感器",
-                        fillColor = if (step1Ready) p.mint else p.amber,
-                        textColor = Color.Black,
-                        showDot = true,
-                        modifier = Modifier.fillMaxWidth()
-                    )
-
                     NextStepKey(
                         text = "下一步：IMU 轴向",
                         onClick = { activeStep = 1 }
@@ -537,12 +534,6 @@ fun CalibrationWizardScreen(
                             .alpha(writeAreaAlpha),
                         horizontalArrangement = Arrangement.spacedBy(8.dp)
                     ) {
-                        SecondaryKey(
-                            text = "刷新编码器",
-                            onClick = viewModel::pingSensors,
-                            minHeight = Mc02Dimens.PrimaryKey,
-                            modifier = Modifier.weight(0.9f)
-                        )
                         PrimaryKey(
                             text = "捕获名义站姿零点",
                             sublabel = "0x05 ZERO_HIPS",
@@ -716,6 +707,8 @@ fun CalibrationWizardScreen(
                         ok = step5Ready
                     )
 
+                    if (!step1Ready) Text("等待有效反馈：${state.feedbackWait.joinToString("、")}", color = p.amberInk)
+
                     // 1) Torque scale presets
                     Row(
                         modifier = Modifier.fillMaxWidth(),
@@ -767,6 +760,7 @@ fun CalibrationWizardScreen(
                             durationMs = 1200,
                             fillColor = p.cobalt,
                             fillInkColor = Color.White,
+                            enabled = step1Ready,
                             onConfirm = { viewModel.startTetheredTimedRun(durationMs = 2000) },
                             modifier = Modifier.weight(1f)
                         )
@@ -776,6 +770,7 @@ fun CalibrationWizardScreen(
                             durationMs = 1200,
                             fillColor = p.violet,
                             fillInkColor = Color.White,
+                            enabled = step1Ready,
                             onConfirm = { viewModel.startTetheredTimedRun(durationMs = 4000) },
                             modifier = Modifier.weight(1f)
                         )
@@ -803,6 +798,7 @@ fun CalibrationWizardScreen(
                             durationMs = 1200,
                             fillColor = p.amber,
                             fillInkColor = Color.Black,
+                            enabled = step1Ready,
                             onConfirm = { viewModel.setArmTeleop(true) },
                             modifier = Modifier.fillMaxWidth()
                         )

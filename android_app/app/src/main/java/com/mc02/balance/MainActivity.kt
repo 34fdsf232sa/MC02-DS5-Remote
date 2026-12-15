@@ -19,6 +19,8 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.platform.LocalContext
 import com.mc02.balance.ui.screens.CalibrationWizardScreen
 import com.mc02.balance.ui.screens.LinkAndDs5Screen
+import com.mc02.balance.ui.screens.DiagnosticScreen
+import com.mc02.balance.ui.screens.RecordingsScreen
 import com.mc02.balance.ui.screens.OscilloscopeScreen
 import com.mc02.balance.ui.screens.Pose3dAndLegsScreen
 import com.mc02.balance.ui.screens.RlConsoleScreen
@@ -108,7 +110,8 @@ private fun Mc02CompanionApp(viewModel: BalanceViewModel) {
                 viewModel = viewModel
             )
             4 -> RlConsoleScreen(state = state, viewModel = viewModel)
-            5 -> com.mc02.balance.ui.screens.DiagnosticScreen(viewModel.diagnostics, state)
+            5 -> DiagnosticScreen(viewModel.diagnostics, state) { currentTab = 6 }
+            6 -> RecordingsScreen(viewModel.diagnostics, state.linkConnected)
         }
     }
 }
