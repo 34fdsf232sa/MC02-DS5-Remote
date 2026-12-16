@@ -12,9 +12,7 @@ import androidx.compose.runtime.*
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.unit.dp
-import androidx.compose.ui.unit.sp
 import com.mc02.balance.ui.components.*
 import com.mc02.balance.ui.theme.*
 import com.mc02.balance.viewmodel.BalanceUiState
@@ -62,7 +60,10 @@ fun DiagnosticScreen(log: DiagnosticLog, state: BalanceUiState, onRecordings: ()
                 Text("CSV ${rec.samples}  /  PICO ${rec.picoFrames}", style = Mc02TextStyles.codeTag, color = p.ink2)
             }
         }
-        if (rec.error.isNotEmpty()) Text(rec.error, color = p.danger, modifier = Modifier.padding(horizontal = 12.dp))
+        if (rec.error.isNotEmpty()) {
+            Text(rec.error, style = Mc02TextStyles.bodyUi, color = p.danger,
+                modifier = Modifier.padding(horizontal = Mc02Dimens.ContentInset))
+        }
         Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(1.dp)) {
             SecondaryKey(if (paused) "恢复实时" else "暂停显示", onClick = { paused = !paused },
                 modifier = Modifier.weight(1f), sublabel = if (paused) "仅冻结视图" else "HOLD VIEW")
@@ -75,28 +76,35 @@ fun DiagnosticScreen(log: DiagnosticLog, state: BalanceUiState, onRecordings: ()
         }
         LazyColumn(Modifier.weight(1f).fillMaxWidth(), state = scroll, contentPadding = PaddingValues(bottom = 16.dp)) {
             item {
-                Column(Modifier.fillMaxWidth().background(p.surface).padding(12.dp), verticalArrangement = Arrangement.spacedBy(5.dp)) {
-                    Text("${if (paused) "已冻结" else "最近快照"}   /   无线帧解析失败 ${snapshot.invalid} 次", style = Mc02TextStyles.labelUi, color = if (snapshot.invalid > 0) p.amberInk else p.ink2)
-                    Text("APP ACK   ${snapshot.ack.ifEmpty { "等待应答" }}", color = p.violet, fontSize = 12.sp)
-                    if (snapshot.buses.isEmpty()) Text("CAN   等待控制器快照", color = p.ink3, fontSize = 12.sp)
-                    snapshot.buses.forEach { Text(it, fontSize = 12.sp, fontFamily = FontFamily.Monospace, color = if (warning(it)) p.amberInk else p.ink) }
+                Panel(index = 1, title = if (paused) "快照已冻结" else "最近快照", tag = "CAN // ACK") {
+                    Column(Modifier.padding(Mc02Dimens.ContentInset), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                        MatrixCell("无线帧解析失败", snapshot.invalid.toString(), "次",
+                            valueColor = if (snapshot.invalid > 0) p.amberInk else p.ink)
+                        Text("APP ACK", style = Mc02TextStyles.codeTag, color = p.cobaltInk)
+                        Text(snapshot.ack.ifEmpty { "等待应答" }, style = Mc02TextStyles.bodyUi, color = p.ink)
+                        if (snapshot.buses.isEmpty()) {
+                            Text("尚未收到 CAN 快照。当前 Pico 固件下可通过 USB 查看。",
+                                style = Mc02TextStyles.bodyUi, color = p.ink2)
+                        }
+                        snapshot.buses.forEach {
+                            Text(it, style = Mc02TextStyles.codeTag, color = if (warning(it)) p.amberInk else p.ink)
+                        }
+                    }
                 }
-                HorizontalDivider(color = p.matrixLine)
-                Text("最近事件 · 新到旧   /   ${rows.size} 条摘要", style = Mc02TextStyles.labelUi, color = p.ink2, modifier = Modifier.padding(12.dp))
+                Panel(index = 2, title = "最近事件", tag = "EVENTS // ${rows.size}", subtitle = "由新到旧") {}
             }
             if (rows.isEmpty()) item { Text("暂无匹配事件", color = p.ink3, modifier = Modifier.padding(horizontal = 12.dp)) }
             items(rows) { line ->
                 // DiagnosticLog prefixes each event with yyyy-MM-dd HH:mm:ss.SSS.
-                Row(Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 6.dp), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                    Text(line.take(23).substringAfter(' '), color = p.ink3, fontFamily = FontFamily.Monospace, fontSize = 11.sp)
+                Row(Modifier.fillMaxWidth().padding(horizontal = Mc02Dimens.ContentInset, vertical = 8.dp),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text(line.take(23).substringAfter(' '), style = Mc02TextStyles.codeTag, color = p.ink3)
                     SelectionContainer(Modifier.weight(1f)) {
-                        Text(line.drop(24), fontFamily = FontFamily.Monospace, fontSize = 12.sp, lineHeight = 17.sp,
-                            color = when {
-                                warning(line) -> p.amberInk
-                                " APP ACK " in line -> p.violet
-                                " LINK " in line || " REC " in line -> p.cobaltInk
-                                else -> p.ink
-                            })
+                        Text(line.drop(24), style = Mc02TextStyles.metricCompact, color = when {
+                            warning(line) -> p.amberInk
+                            " APP ACK " in line || " LINK " in line || " REC " in line -> p.cobaltInk
+                            else -> p.ink
+                        })
                     }
                 }
                 HorizontalDivider(color = p.matrixLine, thickness = Mc02Dimens.hairlineDp())

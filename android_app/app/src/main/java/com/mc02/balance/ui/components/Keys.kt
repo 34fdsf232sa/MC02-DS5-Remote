@@ -383,6 +383,7 @@ fun HoldToConfirmKey(
 
     LaunchedEffect(holding, enabled, safeDuration) {
         if (!holding || !enabled) {
+            holding = false
             progress = 0f
             lastStep = -1
             return@LaunchedEffect
@@ -429,8 +430,11 @@ fun HoldToConfirmKey(
                 detectTapGestures(
                     onPress = {
                         holding = true
-                        tryAwaitRelease()
-                        holding = false
+                        try {
+                            tryAwaitRelease()
+                        } finally {
+                            holding = false
+                        }
                     }
                 )
             },
