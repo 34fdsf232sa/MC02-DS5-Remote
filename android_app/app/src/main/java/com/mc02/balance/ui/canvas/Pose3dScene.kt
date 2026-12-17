@@ -55,8 +55,8 @@ import kotlin.math.abs
 import kotlin.math.cos
 import kotlin.math.sin
 
-const val DEFAULT_POSE_AZ_DEG = -36f
-const val DEFAULT_POSE_EL_DEG = 22f
+const val DEFAULT_POSE_AZ_DEG = -58f
+const val DEFAULT_POSE_EL_DEG = 15f
 const val DEFAULT_POSE_ZOOM = 1f
 const val MIN_POSE_ZOOM = 0.6f
 const val MAX_POSE_ZOOM = 2.0f
@@ -150,6 +150,8 @@ fun rememberPoseDrawCache(): PoseDrawCache {
  */
 @Composable
 fun Pose3dScene(
+    cad: Boolean,
+    frameMs: Long,
     telemetry: TelemetryFrame,
     leftPose: ClosedChainLegPose,
     rightPose: ClosedChainLegPose,
@@ -234,7 +236,13 @@ fun Pose3dScene(
         },
         showGrid = true
     ) {
-        Canvas(modifier = Modifier.fillMaxSize()) {
+        if (cad) {
+            androidx.compose.ui.viewinterop.AndroidView(
+                factory = { CadViewport(it) },
+                modifier = Modifier.fillMaxSize(),
+                update = { it.submit(telemetry, leftPose, rightPose, frameMs, camAzimuthDeg, camElevationDeg, zoom) }
+            )
+        } else Canvas(modifier = Modifier.fillMaxSize()) {
             drawChassis3dScene(
                 telemetry = telemetry,
                 leftPose = leftPose,

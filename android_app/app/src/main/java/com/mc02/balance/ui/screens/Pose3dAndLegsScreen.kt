@@ -157,13 +157,23 @@ private fun PosePfdPanel(
     modifier: Modifier = Modifier
 ) {
     val t = state.telemetry
+    var showCad by remember { mutableStateOf(true) }
+    val source = when {
+        !state.linkConnected -> "未连接"
+        state.lastTelemetryEpochMs == 0L -> "等待遥测"
+        state.isTelemetryStale -> "数据中断"
+        !state.leftLegPose.valid || !state.rightLegPose.valid -> "腿角无效"
+        else -> "${state.linkMode.label} · ${state.telemetryHz} Hz"
+    }
     Panel(
         index = 1,
-        title = "三维四元数姿态与机身线框",
-        tag = "50HZ PFD",
+        title = if (showCad) "整车外观 · 轮腿姿态" else "底盘简图",
+        tag = source,
         modifier = modifier
     ) {
         Pose3dScene(
+            cad = showCad,
+            frameMs = if (state.linkConnected && !state.isTelemetryStale) state.lastTelemetryEpochMs else 0L,
             telemetry = t,
             leftPose = state.leftLegPose,
             rightPose = state.rightLegPose,
@@ -186,6 +196,12 @@ private fun PosePfdPanel(
             horizontalArrangement = Arrangement.spacedBy(6.dp),
             verticalAlignment = Alignment.CenterVertically
         ) {
+            SecondaryKey(
+                text = if (showCad) "切换简图" else "切换 CAD",
+                sublabel = if (showCad) "轮角估算" else "简图",
+                onClick = { showCad = !showCad },
+                modifier = Modifier.weight(1f)
+            )
             SecondaryKey(
                 text = "复位视角",
                 sublabel = "%.1fX".format(camZoom),

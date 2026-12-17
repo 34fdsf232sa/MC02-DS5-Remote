@@ -1,0 +1,196 @@
+package com.mc02.balance.ui.canvas
+
+import android.content.Context
+import android.content.res.AssetManager
+import android.opengl.GLES20.*
+import android.opengl.GLSurfaceView
+import android.opengl.Matrix
+import com.mc02.balance.kinematics.ClosedChainLegPose
+import com.mc02.balance.protocol.TelemetryFrame
+import org.json.JSONObject
+import java.io.DataInputStream
+import java.nio.ByteBuffer
+import javax.microedition.khronos.egl.EGLConfig
+import javax.microedition.khronos.opengles.GL10
+import kotlin.math.PI
+import kotlin.math.sqrt
+
+private data class Frame(val root: FloatArray, val angles: FloatArray, val az: Float, val el: Float, val zoom: Float)
+
+internal class CadViewport(context: Context) : GLSurfaceView(context) {
+    private val scene = Scene(context.assets)
+    private var previous = 0L
+    private val wheel = FloatArray(2)
+    private var pose = Frame(FloatArray(16).also { Matrix.setIdentityM(it, 0) }, FloatArray(14), 0f, 0f, 1f)
+
+    init {
+        setEGLContextClientVersion(2)
+        setRenderer(scene)
+        renderMode = RENDERMODE_WHEN_DIRTY
+    }
+
+    fun submit(t: TelemetryFrame, l: ClosedChainLegPose, r: ClosedChainLegPose, ms: Long,
+               az: Float, el: Float, zoom: Float) {
+        val norm = sqrt(t.qw*t.qw + t.qx*t.qx + t.qy*t.qy + t.qz*t.qz)
+        if (l.valid && r.valid && norm.isFinite() && norm > 1e-5f) {
+            val dt = ms - previous
+            if (previous > 0 && dt in 1L..150L) {
+                for (i in 0..1) {
+                    val speed = t.dqWheelRadS[i]
+                    if (speed.isFinite()) wheel[i] = ((wheel[i] + speed * (dt / 1000f)) % (2*PI)).toFloat()
+                }
+            }
+            previous = ms
+            val w = t.qw/norm; val x = t.qx/norm; val y = t.qy/norm; val z = t.qz/norm
+            val root = floatArrayOf(
+                1-2*(y*y+z*z), 2*(x*y+w*z), 2*(x*z-w*y), 0f,
+                2*(x*y-w*z), 1-2*(x*x+z*z), 2*(y*z+w*x), 0f,
+                2*(x*z+w*y), 2*(y*z-w*x), 1-2*(x*x+y*y), 0f,
+                0f, 0f, 0f, 1f
+            )
+            val angles = FloatArray(14)
+            for (side in 0..1) {
+                val leg = if (side == 0) l else r
+                val i = side * 7
+                angles[i] = leg.qRearRad
+                angles[i+1] = leg.kneeRelAngleRad
+                angles[i+2] = wheel[side]
+                angles[i+3] = leg.qFrontRad
+                angles[i+4] = leg.couplerRelAngleRad
+                angles[i+5] = leg.kneeRelAngleRad
+                angles[i+6] = -leg.kneeRelAngleRad
+            }
+            pose = Frame(root, angles, az, el, zoom)
+        } else {
+            previous = 0L
+            pose = pose.copy(az = az, el = el, zoom = zoom)
+        }
+        scene.frame = pose
+        requestRender()
+    }
+}
+
+private class Scene(private val assets: AssetManager) : GLSurfaceView.Renderer {
+    @Volatile var frame: Frame? = null
+    private lateinit var models: Array<FloatArray>
+    private val view = FloatArray(16)
+    private val mvp = FloatArray(16)
+    private lateinit var buffers: IntArray
+    private lateinit var counts: IntArray
+    private lateinit var parents: IntArray
+    private lateinit var origins: Array<FloatArray>
+    private lateinit var slots: IntArray
+    private var matrix = 0
+    private var color = 0
+    private var aspect = 1f
+    private var picoVertices = 0
+
+    override fun onSurfaceCreated(gl: GL10?, config: EGLConfig?) {
+        val manifest = JSONObject(assets.open("chassis/binding.json").bufferedReader().use { it.readText() })
+        val links = manifest.getJSONArray("links")
+        picoVertices = manifest.optInt("picoRegionVertices", 0)
+        val size = links.length()
+        models = Array(size) { FloatArray(16) }
+        buffers = IntArray(size * 2)
+        counts = IntArray(size * 2)
+        parents = IntArray(size)
+        origins = Array(size) { FloatArray(3) }
+        slots = IntArray(size) { -1 }
+        val index = (0 until links.length()).associateBy { links.getString(it) }
+        val roles = listOf("rear_hip", "shin_joint", "wheel", "front_hip", "two_hole_coupler_joint",
+            "three_hole_rocker_joint", "upper_tie_joint")
+        val joints = manifest.getJSONArray("joints")
+        for (i in 0 until joints.length()) {
+            val row = joints.getJSONArray(i)
+            val child = index.getValue(row.getString(2))
+            parents[child] = index.getValue(row.getString(1))
+            val name = row.getString(0)
+            val role = roles.indexOf(name.substringAfter('_'))
+            require(parents[child] < child && row.getJSONArray(4).getDouble(1) == 1.0)
+            // Passive rollers have no measured rotation. Keep their URDF zero angle.
+            if (!name.startsWith("gw_")) {
+                require(role >= 0)
+                slots[child] = role + if (name.startsWith("right_")) 7 else 0
+            }
+            for (k in 0..2) origins[child][k] = row.getJSONArray(3).getDouble(k).toFloat()
+        }
+        // Each link stores depth triangles followed by the original CAD feature segments.
+        glGenBuffers(buffers.size, buffers, 0)
+        DataInputStream(assets.open("chassis/cad.mesh").buffered()).use { input ->
+            for (i in buffers.indices) {
+                val bytes = ByteArray(input.readInt())
+                input.readFully(bytes)
+                val data = ByteBuffer.allocateDirect(bytes.size).put(bytes)
+                data.rewind()
+                counts[i] = bytes.size / 6
+                glBindBuffer(GL_ARRAY_BUFFER, buffers[i])
+                glBufferData(GL_ARRAY_BUFFER, bytes.size, data, GL_STATIC_DRAW)
+            }
+        }
+        val program = glCreateProgram()
+        fun attach(type: Int, source: String) {
+            val shader = glCreateShader(type)
+            glShaderSource(shader, source)
+            glCompileShader(shader)
+            glAttachShader(program, shader)
+            glDeleteShader(shader)
+        }
+        attach(GL_VERTEX_SHADER, "attribute vec3 v;uniform mat4 m;void main(){gl_Position=m*vec4(v*0.00001,1.0);}")
+        attach(GL_FRAGMENT_SHADER, "precision mediump float;uniform vec3 c;void main(){gl_FragColor=vec4(c,1.0);}")
+        glBindAttribLocation(program, 0, "v")
+        glLinkProgram(program)
+        glUseProgram(program)
+        glEnableVertexAttribArray(0)
+        matrix = glGetUniformLocation(program, "m")
+        color = glGetUniformLocation(program, "c")
+        glClearColor(.034f,.077f,.115f,1f)
+        glEnable(GL_DEPTH_TEST)
+        glDepthFunc(GL_LEQUAL)
+        glPolygonOffset(1f, 2f)
+    }
+
+    override fun onSurfaceChanged(gl: GL10?, width: Int, height: Int) {
+        glViewport(0,0,width,height)
+        aspect = width.toFloat()/height.coerceAtLeast(1)
+    }
+
+    override fun onDrawFrame(gl: GL10?) {
+        glClear(GL_COLOR_BUFFER_BIT or GL_DEPTH_BUFFER_BIT)
+        val f = frame ?: return
+        val scale = minOf(2.04f, 2.25f*aspect)*f.zoom
+        Matrix.setIdentityM(view,0)
+        Matrix.scaleM(view,0,scale/aspect,scale,-1f)
+        Matrix.rotateM(view,0,f.el-90f,1f,0f,0f)
+        Matrix.rotateM(view,0,f.az-90f,0f,0f,1f)
+        Matrix.translateM(view,0,0f,0f,.055f)
+        f.root.copyInto(models[0])
+        for (i in 1 until models.size) {
+            val v = origins[i]
+            Matrix.translateM(models[i],0,models[parents[i]],0,v[0],v[1],v[2])
+            if (slots[i] >= 0) Matrix.rotateM(models[i],0,f.angles[slots[i]]*57.29578f,0f,1f,0f)
+        }
+        for (pass in 0..1) {
+            if (pass == 0) glEnable(GL_POLYGON_OFFSET_FILL) else glDisable(GL_POLYGON_OFFSET_FILL)
+            for (i in models.indices) {
+                Matrix.multiplyMM(mvp,0,view,0,models[i],0)
+                glUniformMatrix4fv(matrix,1,false,mvp,0)
+                when {
+                    pass == 0 -> glUniform3f(color,.06f,.115f,.16f)
+                    i == 0 -> glUniform3f(color,.62f,.76f,.84f)
+                    slots[i] < 0 -> glUniform3f(color,1f,.67f,.24f)
+                    slots[i]%7 == 2 -> glUniform3f(color,.93f,.97f,1f)
+                    else -> glUniform3f(color,.27f,.91f,.8f)
+                }
+                val b = i*2 + pass
+                glBindBuffer(GL_ARRAY_BUFFER,buffers[b])
+                glVertexAttribPointer(0,3,GL_SHORT,false,0,0)
+                val highlight = if (i == 0 && pass == 1) picoVertices else 0
+                glDrawArrays(if (pass == 0) GL_TRIANGLES else GL_LINES,0,counts[b]-highlight)
+                if (highlight > 0) {
+                    glUniform3f(color,1f,.32f,.85f)
+                    glDrawArrays(GL_LINES,counts[b]-highlight,highlight)
+                }
+            }
+        }
+    }
+}

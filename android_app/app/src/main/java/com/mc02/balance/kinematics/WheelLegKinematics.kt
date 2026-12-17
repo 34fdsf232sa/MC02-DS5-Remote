@@ -41,7 +41,8 @@ data class ClosedChainLegPose(
     val virtualLengthM: Float,
     val virtualPitchRad: Float,
     val thighAngleRad: Float,
-    val kneeRelAngleRad: Float
+    val kneeRelAngleRad: Float,
+    val couplerRelAngleRad: Float = 0f
 )
 
 object WheelLegKinematics {
@@ -139,7 +140,8 @@ object WheelLegKinematics {
             virtualLengthM = l0,
             virtualPitchRad = virtPitch,
             thighAngleRad = qRearRad,
-            kneeRelAngleRad = kneeRel
+            kneeRelAngleRad = kneeRel,
+            couplerRelAngleRad = (angleBetween(sub(cad.c, cad.a), sub(pC, pA)) - beta).toFloat()
         )
     }
 

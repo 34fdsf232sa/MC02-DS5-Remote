@@ -138,6 +138,19 @@ class BridgeProtocolAndKinematicsTest {
     }
 
     @Test
+    fun cadLinkRotations_matchIndependentUrdfClosure() {
+        // Reference from balance_chassis_description/scripts/closed_joint_states.py
+        // --angles 0.425 -0.225 0.21 -0.15 0 0
+        val left = WheelLegKinematics.solveLeft(0.425f, -0.225f)
+        val right = WheelLegKinematics.solveRight(0.21f, -0.15f)
+        assertTrue(left.valid && right.valid)
+        assertEquals(-0.5389492f, left.couplerRelAngleRad, 0.0001f)
+        assertEquals(-0.2919212f, right.couplerRelAngleRad, 0.0001f)
+        assertEquals(0.5389492f, left.kneeRelAngleRad, 0.0001f)
+        assertEquals(0.2919212f, right.kneeRelAngleRad, 0.0001f)
+    }
+
+    @Test
     fun wheelLegKinematics_matchesCadNominalStandAndCrouchPoses() {
         val cadZero = WheelLegKinematics.solveLeft(0f, 0f)
         assertTrue(cadZero.valid)
