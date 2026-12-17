@@ -210,7 +210,7 @@ class BridgeProtocolAndKinematicsTest {
         extBuf.putShort(-325) // -3.25 A regen
         extBuf.putShort(280.toShort())
         // standup_mode, standup_phase, chassis_mode, blend_weight_pct, guard_flags, active_keymap_id
-        extBuf.put(StandupMode.RECOVERY_360_250N.id.toByte())
+        extBuf.put(StandupMode.LEGACY_DIRECT.id.toByte())
         extBuf.put(StandupPhase.BLEND.id.toByte())
         extBuf.put(ChassisMode.CROUCH.id.toByte())
         extBuf.put(75.toByte())
@@ -262,7 +262,7 @@ class BridgeProtocolAndKinematicsTest {
         assertEquals(24.15f, ext.batteryV, 0.001f)
         assertEquals(-3.25f, ext.busCurrentA, 0.001f)
         assertEquals(280, ext.handoffDwellMs)
-        assertEquals(StandupMode.RECOVERY_360_250N.id, ext.standupMode)
+        assertEquals(StandupMode.LEGACY_DIRECT.id, ext.standupMode)
         assertEquals(StandupPhase.BLEND.id, ext.standupPhase)
         assertEquals(ChassisMode.CROUCH.id, ext.chassisMode)
         assertEquals(75, ext.blendWeightPct)
@@ -369,8 +369,19 @@ class BridgeProtocolAndKinematicsTest {
             assertEquals(BridgeProtocol.crc16Ccitt(bytes, 0, BridgeProtocol.SIZE_APP_CMD_UP - 2), wireCrc)
         }
 
-        assertEquals(StandupMode.RL_UNIFIED_HEADLESS, StandupMode.fromId(3))
-        assertEquals(StandupMode.LQR_TO_RL_WALK, StandupMode.fromId(99))
+        assertEquals(0x23, BridgeProtocol.ACT_PICO_ENTER_BOOTSEL)
+        assertEquals(0x24, BridgeProtocol.ACT_PICO_GET_KEYMAP)
+        assertEquals("起身超时 (StandupTimeout)", BridgeProtocol.rlFaultName(7))
+        assertEquals("CAN 发送失败 (CanTxFailed)", BridgeProtocol.rlFaultName(8))
+        assertTrue(BridgeProtocol.ackStatusMessage(BridgeProtocol.ACK_ERR_SENSOR_OFFLINE, BridgeProtocol.ACK_DETAIL_IMU_OFFLINE).contains("0x100"))
+        assertTrue(BridgeProtocol.ackStatusMessage(BridgeProtocol.ACK_ERR_SENSOR_OFFLINE, BridgeProtocol.ACK_DETAIL_STOP_INCOMPLETE).contains("0x200"))
+
+        assertEquals(StandupMode.RL_UNIFIED_HEADLESS, StandupMode.fromId(0))
+        assertEquals(StandupMode.LQR_HEADLESS, StandupMode.fromId(1))
+        assertEquals(StandupMode.RL_UNIFIED_FULL, StandupMode.fromId(2))
+        assertEquals(StandupMode.LQR_TO_RL_FULL, StandupMode.fromId(3))
+        assertEquals(StandupMode.LEGACY_DIRECT, StandupMode.fromId(4))
+        assertEquals(StandupMode.RL_UNIFIED_HEADLESS, StandupMode.fromId(99))
         assertEquals(StandupPhase.RECOVERY, StandupPhase.fromId(5))
         assertEquals(StandupPhase.IDLE, StandupPhase.fromId(-1))
         assertEquals(ChassisMode.SPIN, ChassisMode.fromId(1))

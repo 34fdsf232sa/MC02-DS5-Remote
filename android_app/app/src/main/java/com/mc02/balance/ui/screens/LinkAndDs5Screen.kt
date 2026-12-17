@@ -835,7 +835,7 @@ private fun Ds5HudPanel(
         // 16-Key Tactile DS5 Button Matrix (2x8 including L2D and R2D)
         Ds5ButtonMatrix(buttonsMask = bs.buttons)
 
-        // Quick Keymap Sync Strip linking active keymap hash (0x%04X) & Pico readback [0x23]
+        // Quick Keymap Sync Strip linking active keymap hash (0x%04X) & Pico readback [0x24]
         val picoHash = state.lastPicoKeymapHash
         val picoSynced = picoHash != null && picoHash == activeHash
         Column(
@@ -894,7 +894,7 @@ private fun Ds5HudPanel(
                 }
             }
             SecondaryKey(
-                text = "回读 Pico 当前键位 [0x23]",
+                text = "回读 Pico 当前键位 [0x24]",
                 sublabel = "APP HASH 0x%04X".format(activeHash),
                 accent = p.cobaltInk,
                 ledColor = p.cobalt,

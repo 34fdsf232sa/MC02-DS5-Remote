@@ -1656,7 +1656,7 @@ private fun PicoSyncAndJsonPanel(
     Panel(
         index = 5,
         title = "Pico 2 W 下发同步与 JSON 分享",
-        tag = "0x04 UP // 0x23 DOWN // SAF JSON",
+        tag = "0x04 UP // 0x24 GET // 0x87 DOWN // SAF JSON",
         subtitle = "将 64B 键位帧下发至 Pico 2 W 实时生效并可选写入 Flash，或导出/导入 JSON 与战队分享。"
     ) {
         // Sync status readout bar
@@ -1721,7 +1721,7 @@ private fun PicoSyncAndJsonPanel(
             horizontalArrangement = Arrangement.spacedBy(6.dp)
         ) {
             SecondaryKey(
-                text = "从 Pico 回读 [0x23]",
+                text = "从 Pico 回读 [0x24]",
                 onClick = onRequestFromPico,
                 modifier = Modifier.weight(1f)
             )

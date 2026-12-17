@@ -1,6 +1,6 @@
-# MC02-DS5-Remote (v3.0.0)
+# MC02-DS5-Remote (v3.0.1)
 
-基于 **Raspberry Pi Pico W / Pico 2 W (Bluepad32 + CYW43 Wi-Fi SoftAP + BLE GATT)**、**达妙 DM-MC02 (STM32H723VGT6)** 与 **Android Calm Precision v3 控制台应用 (`versionName 3.0.0`)** 的三模无线遥控、开放键位映射、全车 3D 数字孪生与无上限流式遥测系统。
+基于 **Raspberry Pi Pico W / Pico 2 W (Bluepad32 + CYW43 Wi-Fi SoftAP + BLE GATT)**、**达妙 DM-MC02 (STM32H723VGT6)** 与 **Android Calm Precision v3 控制台应用 (`versionName 3.0.1`)** 的三模无线遥控、开放键位映射、全车 3D 数字孪生与无上限流式遥测系统。
 
 适用车型（共用同一份 Pico 2 W 桥接固件，MC02 端按车型映射）：
 1. **串联/闭链轮腿步兵 (`MC02-Infantry`)**：500 Hz 平衡内环 + 50 Hz X-CUBE-AI 双模型推理 + `0x82`/`0x86` 全传感器扩展遥测 + 板上自校准 IMU 与控制器自起身/360° 自扶正状态机
@@ -67,7 +67,7 @@ Android v3 控制台 ◄─Wi-Fi SoftAP UDP 14550─► Pico 2 W (RP2350 + CYW43
 | `msg_type` | 名称 | 长度 | 方向与频率 | 用途 |
 |---|---|---|---|---|
 | `0x01` | `DS5_MSG_CMD_UP` | `22 B` | Pico -> MC02 (100 Hz) | 经动态键位映射后的摇杆、扳机、16 键位与使能状态 |
-| `0x02` | `DS5_MSG_APP_CMD_UP` | `28 B` | Android -> Pico -> MC02 | 急停、模型/MIT 切换、力矩缩放、起身/自扶正/底盘模式、手柄/键位管理（`0x02..0x08` 已废弃保留） |
+| `0x02` | `DS5_MSG_APP_CMD_UP` | `28 B` | Android -> Pico -> MC02 | 急停、模型/MIT(`0x09`)、起身路由 `0..4`(`0x0F`)、力矩缩放、限幅、解锁/定时运行与 Pico 管理(`0x23` BOOTSEL / `0x24` 回读键位)；`0x02..0x08` 废弃，`0x10`/`0x11` 扩展预留 |
 | `0x03` | `DS5_MSG_APP_HELLO` | `8 B` | Android -> Pico (2 Hz) | Wi-Fi UDP 自动发现与遥测流订阅心跳 |
 | `0x04` | `DS5_MSG_KEYMAP_CFG_UP` | `64 B` | Android -> Pico (按需) | 下发 6 轴 + 12 按键动态键位配置并可选写入 Pico Flash |
 | `0x81` | `DS5_MSG_FEEDBACK_DOWN` | `12 B` | MC02 -> Pico (50 Hz) | 按状态驱动手柄灯条与震动 |
@@ -88,7 +88,7 @@ Android 应用基于 Kotlin + Jetpack Compose Material 3（`minSdk 26`, `targetS
 2. **`02 键位` (`GamepadMappingScreen`)**：6 轴死区/Expo/倍率/极性曲线编辑器、12 路按键实时抓包绑定、冲突检测拦截、5 套 RoboMaster 战队预设（`MC02` / `跃鹿` / `华南虎` / `交龙` / `港科大`）、JSON 分享导入与 `0x04`/`0x87` Pico Flash 双向同步。
 3. **`03 姿态` (`Pose3dAndLegsScreen`)**：38 连杆 `mc02_final_v6_cad_rollers_full` 3D 线框与深度视口（含实时云台、17mm 测速与 20 滚轮）、航空姿态仪 (ADI)、左右闭链矢状面 (`O-A-C-E-F-Q-K-W`) 与髋差动限位守卫。
 4. **`04 示波` (`OscilloscopeScreen`)**：25 Hz 采样、240 点 Tek 1-2-5 刻度网格示波器（IMU & ATT / 关节与轮力矩 / 运动学 / 策略耗时四组通道）、游标卡尺读数、冻结与快捷分享 CSV。
-5. **`05 策略` (`RlConsoleScreen`)**：起身策略模式选择 (`StandupMode`)、360° 自扶正触发/取消、底盘模式 (`Follow`/`Spin`/`Independent`/`Crouch`)、云台锁定、500 Hz DWT 推理负载条、安全力矩缩放与长按解锁试车。
+5. **`05 策略` (`RlConsoleScreen`)**：对齐 `MC02-Infantry rl-v6.3-deploy` 的 5 种起身路由 (`0..4` `StandupMode`)、`v6_headless / v6_full` (145D) 与 MIT 模式 (`0x09` bits `0..3`)、`RlFault 0..8` 诊断、500 Hz DWT 推理负载条、安全力矩缩放与扩展预留控制 (`0x10`/`0x11`)。
 6. **`06 记录` (`RecordingsScreen` + `DiagnosticLogPanel`)**：
    - **子视图 `01 无限 CSV 录制`**：无行数与时长上限的 134 列 CSV 后台直写（`RecordingForegroundService`），实时暴露耗时、总样本、MB 大小、写入速率 (`KB/s · Hz`)、剩余存储空间与低空间警示条；支持自动录制/仿真录制/精简日志开关、`+M1`..`+M4` 一键打点及带进度条的 SAF 导出。
    - **子视图 `02 只读诊断日志`**：被动接收 `0x85` CAN 快照、`0x83` ACK 往返耗时与 `HH:mm:ss.SSS` 时间戳事件流，支持 `全部`/`终端`/`收发`/`异常` 过滤及暂停滚动冻结。

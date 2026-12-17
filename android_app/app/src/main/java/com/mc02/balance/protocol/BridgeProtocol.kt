@@ -76,7 +76,8 @@ object BridgeProtocol {
     const val ACT_PICO_RUMBLE_LED_TEST = 0x20
     const val ACT_PICO_LOCK_DS5_MAC = 0x21
     const val ACT_PICO_FORGET_BT_KEYS = 0x22
-    const val ACT_PICO_GET_KEYMAP = 0x23
+    const val ACT_PICO_ENTER_BOOTSEL = 0x23
+    const val ACT_PICO_GET_KEYMAP = 0x24
 
     // 0x83 ACK status codes
     const val ACK_OK = 0x00
@@ -85,6 +86,10 @@ object BridgeProtocol {
     const val ACK_ERR_INVALID_ARG = 0x03
     const val ACK_ERR_NOT_STATIONARY = 0x04
     const val ACK_ERR_UNSUPPORTED = 0x05
+
+    // 0x83 ACK detail_u32 subcodes (0x0C / 0x0D with ACK_ERR_SENSOR_OFFLINE)
+    const val ACK_DETAIL_IMU_OFFLINE = 0x100L
+    const val ACK_DETAIL_STOP_INCOMPLETE = 0x200L
 
     // 0x82 status_flags bitmasks
     const val TLM_STATUS_ARMED = 1 shl 0
@@ -236,13 +241,19 @@ object BridgeProtocol {
         4 -> "机身倾角超限"
         5 -> "髋角行程/差角超限"
         6 -> "神经网络推理异常"
+        7 -> "起身超时 (StandupTimeout)"
+        8 -> "CAN 发送失败 (CanTxFailed)"
         else -> "未知故障($fault)"
     }
 
-    fun ackStatusMessage(status: Int): String = when (status) {
+    fun ackStatusMessage(status: Int, detailU32: Long = 0L): String = when (status) {
         ACK_OK -> "执行成功"
-        ACK_ERR_ARMED -> "底盘处于解锁态，请先点击【急停 / 锁定】后再执行校准"
-        ACK_ERR_SENSOR_OFFLINE -> "关键传感器或电机无反馈，请检查 CAN / 24V 供电"
+        ACK_ERR_ARMED -> "底盘处于解锁运行态，请先点击【急停 / 锁定】后再执行"
+        ACK_ERR_SENSOR_OFFLINE -> when (detailU32) {
+            ACK_DETAIL_IMU_OFFLINE -> "BMI088 IMU 离线 (0x100)，请检查 SPI2 / 供电"
+            ACK_DETAIL_STOP_INCOMPLETE -> "前次停机失能未完成 (0x200 StopIncomplete)，请确认急停完毕"
+            else -> "关键传感器或电机无反馈，请检查 CAN / 24V 供电"
+        }
         ACK_ERR_INVALID_ARG -> "参数越界或格式非法"
         ACK_ERR_NOT_STATIONARY -> "采样期间检测到车身晃动，请保持底盘完全静止后重试"
         ACK_ERR_UNSUPPORTED -> "目标固件不支持该指令"
@@ -271,6 +282,7 @@ object BridgeProtocol {
         ACT_PICO_RUMBLE_LED_TEST -> "手柄灯条与震动测试"
         ACT_PICO_LOCK_DS5_MAC -> "手柄蓝牙 MAC 白名单绑定"
         ACT_PICO_FORGET_BT_KEYS -> "清除 Pico 蓝牙配对密钥"
+        ACT_PICO_ENTER_BOOTSEL -> "触发 Pico 2 W 进入 BOOTSEL"
         ACT_PICO_GET_KEYMAP -> "读取 Pico 当前键位配置"
         else -> "指令 0x${cmdId.toString(16).uppercase()}"
     }
@@ -535,16 +547,28 @@ object BridgeProtocol {
     }
 }
 
-enum class StandupMode(val id: Int, val code: String, val label: String, val desc: String) {
-    LQR_TO_RL_WALK(0, "lqr_to_rl_walk", "LQR->RL 融合 v5", "1.15s LQR起立 -> 0.30s稳态门控 -> 0.20s切v5行走"),
-    RL_UNIFIED(1, "rl_unified", "RL 一体起身 v6", "v6 收腿蹲姿端到端起身与平衡行走 (145D)"),
-    LQR_HEADLESS(2, "lqr_headless", "无头底盘 LQR->RL", "裸底盘 14.07kg 专用 LQR+VMC 起身"),
-    RL_UNIFIED_HEADLESS(3, "rl_unified_headless", "无头底盘 RL v6", "裸底盘固定云台观测 [0,1,0,0] v6 策略"),
-    RECOVERY_360_0N(4, "recovery_360_0n", "360° 自扶正 0N", "无气弹簧全姿态倒地自主恢复 (v6.3)"),
-    RECOVERY_360_250N(5, "recovery_360_250n", "360° 自扶正 250N", "250N 气弹簧辅助全姿态倒地恢复 (v6.3)");
+enum class StandupMode(
+    val id: Int,
+    val code: String,
+    val label: String,
+    val desc: String,
+    val isFullVehicle: Boolean,
+    val isLqrRoute: Boolean,
+    val isLegacyDirect: Boolean = false
+) {
+    RL_UNIFIED_HEADLESS(0, "rl_unified_headless", "无头 RL 一体 v6.3", "Route 1：v6_headless 145D 收腿自主起身（[19..22]=[0,1,0,0]）", isFullVehicle = false, isLqrRoute = false),
+    LQR_HEADLESS(1, "lqr_headless", "无头 LQR->RL", "Route 2：无头底盘 LQR+VMC 起立 -> 0.20s 融合切入 RL", isFullVehicle = false, isLqrRoute = true),
+    RL_UNIFIED_FULL(2, "rl_unified_full", "整车 RL 一体 v6.3", "Route 1：v6_full 145D 整车端到端起身与五地形行走", isFullVehicle = true, isLqrRoute = false),
+    LQR_TO_RL_FULL(3, "lqr_to_rl_full", "整车 LQR->RL", "Route 2：整车 LQR+VMC 起立 -> 0.20s 融合切入 v6_full", isFullVehicle = true, isLqrRoute = true),
+    LEGACY_DIRECT(4, "legacy_direct", "直接软启动 (Legacy)", "旧版线性软启动模式（仅建议台架测试使用）", isFullVehicle = false, isLqrRoute = false, isLegacyDirect = true);
 
     companion object {
-        fun fromId(id: Int): StandupMode = entries.firstOrNull { it.id == id } ?: LQR_TO_RL_WALK
+        fun fromId(id: Int): StandupMode = entries.firstOrNull { it.id == id } ?: RL_UNIFIED_HEADLESS
+        fun fromFlags(fullVehicle: Boolean, lqrRoute: Boolean, legacyDirect: Boolean): StandupMode = when {
+            legacyDirect -> LEGACY_DIRECT
+            lqrRoute -> if (fullVehicle) LQR_TO_RL_FULL else LQR_HEADLESS
+            else -> if (fullVehicle) RL_UNIFIED_FULL else RL_UNIFIED_HEADLESS
+        }
     }
 }
 

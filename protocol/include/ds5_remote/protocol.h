@@ -73,21 +73,22 @@ enum {
   DS5_ACT_ZERO_HIPS_PRESET = 0x06,     // [DEPRECATED / RESERVED] 旧版恢复预设/原始零点
   DS5_ACT_SET_HIP_ZERO_CUSTOM = 0x07,  // [DEPRECATED / RESERVED] 旧版自定义四髋零点偏移
   DS5_ACT_SET_WHEEL_MAP = 0x08,        // [DEPRECATED / RESERVED] 旧版更新双轮电调映射
-  DS5_ACT_SET_MODEL_AND_MIT = 0x09,    // arg_u8: bit0=model(0:chassis,1:full), bit1=mit(0:imp,1:tau)
+  DS5_ACT_SET_MODEL_AND_MIT = 0x09,    // arg_u8: bit0=model(0:headless,1:full), bit1=mit(0:imp,1:tau), bit2=route(0:RL_UNIFIED,1:LQR_TO_RL), bit3=legacy_direct
   DS5_ACT_SET_TORQUE_SCALE = 0x0A,     // arg_f32[0] = 安全力矩总增益 [0.0, 1.0]
   DS5_ACT_SET_TELEOP_LIMITS = 0x0B,    // arg_f32[0..2] = [max_vx(m/s), max_wz(rad/s), max_dz(m)]
   DS5_ACT_ARM_TELEOP = 0x0C,           // arg_u8: 1=解锁交由 DS5 L1 死区控制, 0=上锁停机
   DS5_ACT_TIMED_RUN = 0x0D,            // arg_i16[0]=时长ms(500..15000), arg_f32=[vx, wz, dz]
   DS5_ACT_RUN_BENCHMARK = 0x0E,        // arg_i16[0]=迭代次数(10..500)，返回 [min_us, avg_us, max_us, 0]
-  DS5_ACT_SET_STANDUP_MODE = 0x0F,     // arg_u8=站起模式(0..5), arg_i16[0]=gimbal_hold_en(0/1), arg_f32[0]=transport_delay_s
-  DS5_ACT_TRIGGER_RECOVERY = 0x10,     // arg_u8: 1=触发 360 自扶正, 0=取消
-  DS5_ACT_SET_CHASSIS_MODE = 0x11,     // arg_u8: 0=Follow, 1=Spin, 2=Independent, 3=Crouch
+  DS5_ACT_SET_STANDUP_MODE = 0x0F,     // arg_u8 = 0..4 (control::StandupMode), arg_i16[0]=gimbal_hold_en(扩展预留)
+  DS5_ACT_TRIGGER_RECOVERY = 0x10,     // [RESERVED / FUTURE] arg_u8: 1=触发 360 自扶正, 0=取消（rl-v6.3 MCU 暂未实现）
+  DS5_ACT_SET_CHASSIS_MODE = 0x11,     // [RESERVED / FUTURE] arg_u8: 0=Follow, 1=Spin, 2=Independent, 3=Crouch（rl-v6.3 MCU 暂未实现）
 
   // Pico 2 W 本地处理的桥接管理命令 (0x20..0x2F)
   DS5_ACT_PICO_RUMBLE_LED_TEST = 0x20, // arg_i16 = [r, g, b, rumble]，测试当前配对手柄灯条与震动
   DS5_ACT_PICO_LOCK_DS5_MAC = 0x21,    // arg_u8: 1=绑定当前已连接 DS5 MAC 白名单, 0=解除白名单绑定
   DS5_ACT_PICO_FORGET_BT_KEYS = 0x22,  // 清除 Pico 保存的蓝牙配对密钥并重新扫描
-  DS5_ACT_PICO_GET_KEYMAP = 0x23       // 立即回传当前激活键位配置 (0x87 + 0x83 ACK)
+  DS5_ACT_PICO_ENTER_BOOTSEL = 0x23,   // arg_u8 == 0xB0: 远程触发 Pico 2 W 复位进入 BOOTSEL
+  DS5_ACT_PICO_GET_KEYMAP = 0x24       // 立即回传当前激活键位配置 (0x87 + 0x83 ACK)
 };
 
 // 0x83 ACK 状态码
@@ -201,14 +202,13 @@ enum {
   DS5_KEYMAP_ACT_COUNT = 12,
 };
 
-// 站起模式 / 阶段 / 底盘模式 / 守卫状态枚举 (0x0F, 0x11, 0x86)
+// 站起模式 / 阶段 / 底盘模式 / 守卫状态枚举 (0x0F 对齐 control::StandupMode 0..4)
 enum {
-  DS5_STANDUP_MODE_LQR_TO_RL_WALK = 0,
-  DS5_STANDUP_MODE_RL_UNIFIED = 1,
-  DS5_STANDUP_MODE_LQR_HEADLESS = 2,
-  DS5_STANDUP_MODE_RL_UNIFIED_HEADLESS = 3,
-  DS5_STANDUP_MODE_RECOVERY_360_0N = 4,
-  DS5_STANDUP_MODE_RECOVERY_360_250N = 5,
+  DS5_STANDUP_MODE_RL_UNIFIED_HEADLESS = 0,
+  DS5_STANDUP_MODE_LQR_HEADLESS = 1,
+  DS5_STANDUP_MODE_RL_UNIFIED_FULL = 2,
+  DS5_STANDUP_MODE_LQR_TO_RL_FULL = 3,
+  DS5_STANDUP_MODE_LEGACY_DIRECT = 4,
 };
 
 enum {

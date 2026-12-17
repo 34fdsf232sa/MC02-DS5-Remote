@@ -7,6 +7,7 @@
 #include <hardware/gpio.h>
 #include <hardware/irq.h>
 #include <hardware/uart.h>
+#include <pico/bootrom.h>
 #include <pico/cyw43_arch.h>
 #include <pico/stdlib.h>
 #include <pico/unique_id.h>
@@ -271,6 +272,17 @@ static void on_wireless_app_cmd(const ds5_app_cmd_frame_t* cmd) {
     uni_bt_start_scanning_and_autoconnect_unsafe();
     send_local_ack(cmd->seq, cmd->cmd_id, DS5_ACK_OK, NULL, 0, now_ms);
     broadcast_bridge_status(now_ms);
+    return;
+  }
+
+  if (cmd->cmd_id == DS5_ACT_PICO_ENTER_BOOTSEL) {
+    if (cmd->arg_u8 != 0xB0u) {
+      send_local_ack(cmd->seq, cmd->cmd_id, DS5_ACK_ERR_INVALID_ARG, NULL, 0, now_ms);
+      return;
+    }
+    send_local_ack(cmd->seq, cmd->cmd_id, DS5_ACK_OK, NULL, 0, now_ms);
+    sleep_ms(50);
+    reset_usb_boot(0u, 0u);
     return;
   }
 

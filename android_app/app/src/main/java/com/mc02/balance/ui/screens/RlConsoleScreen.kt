@@ -263,23 +263,13 @@ private fun StandupAndRecoveryPanel(
     val p = Mc02Theme.palette
     val modes = StandupMode.entries
     val rows = (modes.size + columns - 1) / columns
-    var recovery250N by remember {
-        mutableStateOf(state.activeStandupMode == StandupMode.RECOVERY_360_250N)
-    }
-
-    LaunchedEffect(state.activeStandupMode) {
-        if (state.activeStandupMode == StandupMode.RECOVERY_360_0N) {
-            recovery250N = false
-        } else if (state.activeStandupMode == StandupMode.RECOVERY_360_250N) {
-            recovery250N = true
-        }
-    }
+    var recovery250N by remember { mutableStateOf(false) }
 
     Panel(
         index = 1,
-        title = "起身模式与 360° 倒地自扶正",
-        tag = "0x0F // 0x10 STANDUP",
-        subtitle = "选择起身/恢复策略，可开启主动云台保持 PD；所有解锁与安全门控由 MC02 固件裁决。"
+        title = "起身模式与路由策略",
+        tag = "0x0F STANDUP // 0x10 EXT",
+        subtitle = "对齐 MC02 rl-v6.3-deploy 0..4 起身路由；所有解锁与安全门控由 MC02 固件裁决。"
     ) {
         // Pin-2 asymmetric 62% / 38% StandupMode grid
         Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -293,10 +283,12 @@ private fun StandupAndRecoveryPanel(
                         if (idx < modes.size) {
                             val mode = modes[idx]
                             val selected = state.activeStandupMode == mode
-                            val isRecovery = mode == StandupMode.RECOVERY_360_0N ||
-                                mode == StandupMode.RECOVERY_360_250N
-                            val bandFill = if (isRecovery) p.amber else p.cobalt
-                            val bandInk = if (isRecovery) Color.Black else Color.White
+                            val bandFill = when {
+                                mode.isLegacyDirect -> p.amber
+                                mode.isLqrRoute -> p.violet
+                                else -> p.cobalt
+                            }
+                            val bandInk = if (mode.isLegacyDirect) Color.Black else Color.White
                             StandupModeCard(
                                 mode = mode,
                                 selected = selected,
@@ -314,14 +306,14 @@ private fun StandupAndRecoveryPanel(
         }
 
         ToggleKey(
-            text = "主动云台保持 PD",
-            sublabel = "0x0F GIMBAL_HOLD · ${if (state.telemetryExt.isGimbalHoldActive) "MCU ACTIVE" else "IDLE"}",
+            text = "主动云台保持 PD（扩展预留）",
+            sublabel = "0x0F arg_i16[0] · ${if (state.hasTelemetryExt) (if (state.telemetryExt.isGimbalHoldActive) "MCU ACTIVE" else "IDLE") else "需 0x86 扩展帧"}",
             checked = state.gimbalHoldEnabled,
             onCheckedChange = { viewModel.setGimbalHold(it) },
             modifier = Modifier.fillMaxWidth()
         )
 
-        // 360° Recovery trigger strip (0N vs 250N + HoldToConfirm + Cancel when in RECOVERY)
+        // 360° Recovery trigger strip (reserved extension; not yet deployed on v6.3 MCU)
         Column(
             modifier = Modifier
                 .fillMaxWidth()
@@ -336,7 +328,7 @@ private fun StandupAndRecoveryPanel(
                 verticalAlignment = Alignment.CenterVertically
             ) {
                 Text(
-                    text = "360° RECOVERY // 倒地自扶正 [0x10]",
+                    text = "360° RECOVERY // 扩展预留 (v6.3 车端暂未启用 [0x10])",
                     color = p.ink3,
                     style = Mc02TextStyles.microLabel
                 )
@@ -750,7 +742,7 @@ private fun ChassisPolicyAndMitPanel(
         accentShardColor = p.violet
     ) {
         Text(
-            text = "CHASSIS MODE // 底盘运动模态 [0x11]",
+            text = "CHASSIS MODE // 扩展预留 (v6.3 车端暂未启用 [0x11])",
             color = p.ink3,
             style = Mc02TextStyles.microLabel
         )
@@ -787,10 +779,10 @@ private fun ChassisPolicyAndMitPanel(
             horizontalArrangement = Arrangement.spacedBy(8.dp)
         ) {
             SelectorPad(
-                title = "chassis_actor",
-                spec = "5×25D",
-                badgeValue = "125D",
-                desc = "纯底盘轮腿平衡",
+                title = "v6_headless",
+                spec = "5×29D",
+                badgeValue = "145D",
+                desc = "无头纯底盘 [19..22]=[0,1,0,0]",
                 selected = !t.isFullModel,
                 bandFill = p.cobalt,
                 bandInk = p.lime,
@@ -799,10 +791,10 @@ private fun ChassisPolicyAndMitPanel(
                 modifier = Modifier.weight(1f)
             )
             SelectorPad(
-                title = "full_actor",
+                title = "v6_full",
                 spec = "5×29D",
                 badgeValue = "145D",
-                desc = "整车五地形适应",
+                desc = "整车云台闭环五地形适应",
                 selected = t.isFullModel,
                 bandFill = p.violet,
                 bandInk = Color.White,

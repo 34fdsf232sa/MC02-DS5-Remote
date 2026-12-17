@@ -62,7 +62,7 @@ class DemoSimulatorTransport(
     @Volatile
     private var timedDz = 0f
     @Volatile
-    private var standupMode = StandupMode.LQR_TO_RL_WALK.id
+    private var standupMode = StandupMode.RL_UNIFIED_HEADLESS.id
     @Volatile
     private var chassisMode = ChassisMode.FOLLOW.id
     @Volatile
@@ -128,8 +128,9 @@ class DemoSimulatorTransport(
                     blendWeightPct = 0
                 } else {
                     val elapsedMs = (now - activeStartMs).coerceAtLeast(0L)
-                    if (standupMode == StandupMode.RL_UNIFIED.id ||
-                        standupMode == StandupMode.RL_UNIFIED_HEADLESS.id
+                    if (standupMode == StandupMode.RL_UNIFIED_HEADLESS.id ||
+                        standupMode == StandupMode.RL_UNIFIED_FULL.id ||
+                        standupMode == StandupMode.LEGACY_DIRECT.id
                     ) {
                         if (elapsedMs < 300L) {
                             standupPhase = StandupPhase.RAMP.id
@@ -522,11 +523,20 @@ class DemoSimulatorTransport(
                 if (armed) return AckFrame(seq, cmdId, BridgeProtocol.ACK_ERR_ARMED, IntArray(4), 0L)
                 fullModel = (argU8 and 0x01) != 0
                 pureTorqueMit = (argU8 and 0x02) != 0
+                val lqrRoute = (argU8 and 0x04) != 0
+                val legacyDirect = (argU8 and 0x08) != 0
+                val targetStandup = StandupMode.fromFlags(
+                    fullVehicle = fullModel,
+                    lqrRoute = lqrRoute,
+                    legacyDirect = legacyDirect
+                )
+                standupMode = targetStandup.id
+                fullModel = targetStandup.isFullVehicle
                 AckFrame(
                     seq,
                     cmdId,
                     BridgeProtocol.ACK_OK,
-                    intArrayOf(if (fullModel) 1 else 0, if (pureTorqueMit) 1 else 0, 0, 0),
+                    intArrayOf(if (fullModel) 1 else 0, if (pureTorqueMit) 1 else 0, standupMode, 0),
                     0L
                 )
             }
@@ -558,16 +568,18 @@ class DemoSimulatorTransport(
                 AckFrame(seq, cmdId, BridgeProtocol.ACK_OK, res, 0L)
             }
             BridgeProtocol.ACT_SET_STANDUP_MODE -> {
-                if (argU8 !in 0..5) {
+                if (argU8 !in 0..4) {
                     return AckFrame(seq, cmdId, BridgeProtocol.ACK_ERR_INVALID_ARG, IntArray(4), 0L)
                 }
                 standupMode = argU8
+                val resolved = StandupMode.fromId(argU8)
+                fullModel = resolved.isFullVehicle
                 gimbalHoldEnabled = argI16[0] != 0
                 AckFrame(
                     seq,
                     cmdId,
                     BridgeProtocol.ACK_OK,
-                    intArrayOf(standupMode, if (gimbalHoldEnabled) 1 else 0, 0, 0),
+                    intArrayOf(standupMode, if (fullModel) 1 else 0, 0, 0),
                     0L
                 )
             }
@@ -598,6 +610,13 @@ class DemoSimulatorTransport(
             BridgeProtocol.ACT_PICO_FORGET_BT_KEYS -> {
                 macLocked = false
                 AckFrame(seq, cmdId, BridgeProtocol.ACK_OK, IntArray(4), 0L)
+            }
+            BridgeProtocol.ACT_PICO_ENTER_BOOTSEL -> {
+                if (argU8 == 0xB0) {
+                    AckFrame(seq, cmdId, BridgeProtocol.ACK_OK, IntArray(4), 0L)
+                } else {
+                    AckFrame(seq, cmdId, BridgeProtocol.ACK_ERR_INVALID_ARG, IntArray(4), 0L)
+                }
             }
             BridgeProtocol.ACT_PICO_GET_KEYMAP -> {
                 AckFrame(

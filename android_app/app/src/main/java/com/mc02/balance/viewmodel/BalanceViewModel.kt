@@ -99,7 +99,7 @@ data class BalanceUiState(
     val teleopMaxVx: Float = 1.2f,
     val teleopMaxWz: Float = 2.5f,
     val teleopMaxDz: Float = 0.04f,
-    val selectedStandupMode: StandupMode = StandupMode.LQR_TO_RL_WALK,
+    val selectedStandupMode: StandupMode = StandupMode.RL_UNIFIED_HEADLESS,
     val gimbalHoldEnabled: Boolean = true,
     val selectedChassisMode: ChassisMode = ChassisMode.FOLLOW,
     val keymapSyncStatus: String = "未同步",
@@ -335,7 +335,7 @@ class BalanceViewModel(application: Application) : AndroidViewModel(application)
 
     private fun handleAckFrame(ack: AckFrame) {
         val cmdLabel = BridgeProtocol.cmdName(ack.cmdId)
-        val statusMsg = BridgeProtocol.ackStatusMessage(ack.status)
+        val statusMsg = BridgeProtocol.ackStatusMessage(ack.status, ack.detailU32)
         val banner = if (ack.isOk) {
             when (ack.cmdId) {
                 BridgeProtocol.ACT_RUN_BENCHMARK ->
@@ -353,17 +353,27 @@ class BalanceViewModel(application: Application) : AndroidViewModel(application)
                     avgUs = ack.resultI16[1],
                     maxUs = ack.resultI16[2],
                     iterations = ack.resultI16[3],
-                    modelLabel = if (prev.telemetry.isFullModel) "full_actor (145D)" else "chassis_actor (125D)"
+                    modelLabel = if (prev.telemetry.isFullModel) "v6_full (145D)" else "v6_headless (145D)"
                 )
             } else {
                 prev.benchmarkResult
+            }
+            val syncedStandup = if (ack.isOk) {
+                when (ack.cmdId) {
+                    BridgeProtocol.ACT_SET_STANDUP_MODE -> StandupMode.fromId(ack.resultI16[0])
+                    BridgeProtocol.ACT_SET_MODEL_AND_MIT -> StandupMode.fromId(ack.resultI16[2])
+                    else -> prev.selectedStandupMode
+                }
+            } else {
+                prev.selectedStandupMode
             }
             prev.copy(
                 lastAckBanner = banner,
                 lastAckSuccess = ack.isOk,
                 lastAckTimestamp = nowHms(),
                 ackBannerVisible = true,
-                benchmarkResult = newBench
+                benchmarkResult = newBench,
+                selectedStandupMode = syncedStandup
             )
         }
     }
@@ -529,7 +539,7 @@ class BalanceViewModel(application: Application) : AndroidViewModel(application)
         _uiState.update { it.copy(selectedStandupMode = mode, gimbalHoldEnabled = gimbalHold) }
         sendAppCommand(
             cmdId = BridgeProtocol.ACT_SET_STANDUP_MODE,
-            argU8 = mode.id.coerceIn(0, 5),
+            argU8 = mode.id.coerceIn(0, 4),
             argI16 = intArrayOf(if (gimbalHold) 1 else 0, 0, 0, 0)
         )
     }
@@ -614,7 +624,17 @@ class BalanceViewModel(application: Application) : AndroidViewModel(application)
     fun setSlimLogOnly(enabled: Boolean) = diagnostics.setSlimLogOnly(enabled)
 
     fun applyModelAndMitMode(fullVehicleModel: Boolean, pureTorqueMit: Boolean) {
-        val bits = (if (fullVehicleModel) 0x01 else 0x00) or (if (pureTorqueMit) 0x02 else 0x00)
+        val current = _uiState.value.activeStandupMode
+        val bits = (if (fullVehicleModel) 0x01 else 0x00) or
+            (if (pureTorqueMit) 0x02 else 0x00) or
+            (if (current.isLqrRoute) 0x04 else 0x00) or
+            (if (current.isLegacyDirect) 0x08 else 0x00)
+        val nextMode = StandupMode.fromFlags(
+            fullVehicle = fullVehicleModel,
+            lqrRoute = current.isLqrRoute,
+            legacyDirect = current.isLegacyDirect
+        )
+        _uiState.update { it.copy(selectedStandupMode = nextMode) }
         sendAppCommand(BridgeProtocol.ACT_SET_MODEL_AND_MIT, argU8 = bits)
     }
 
