@@ -1,9 +1,13 @@
 package com.mc02.balance.transport
 
-import com.mc02.balance.kinematics.ImuAxisSolver
 import com.mc02.balance.protocol.AckFrame
 import com.mc02.balance.protocol.BridgeProtocol
 import com.mc02.balance.protocol.BridgeStatusFrame
+import com.mc02.balance.protocol.ChassisMode
+import com.mc02.balance.protocol.KeymapWirePayload
+import com.mc02.balance.protocol.StandupMode
+import com.mc02.balance.protocol.StandupPhase
+import com.mc02.balance.protocol.TelemetryExtFrame
 import com.mc02.balance.protocol.TelemetryFrame
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -14,6 +18,7 @@ import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
+import kotlin.math.abs
 import kotlin.math.cos
 import kotlin.math.roundToInt
 import kotlin.math.sin
@@ -39,8 +44,6 @@ class DemoSimulatorTransport(
     @Volatile
     private var torqueScale = 0.60f
     @Volatile
-    private var imuAxisCode = 0
-    @Volatile
     private var leftEsc = 2
     @Volatile
     private var rightEsc = 4
@@ -58,12 +61,33 @@ class DemoSimulatorTransport(
     private var timedWz = 0f
     @Volatile
     private var timedDz = 0f
+    @Volatile
+    private var standupMode = StandupMode.LQR_TO_RL_WALK.id
+    @Volatile
+    private var chassisMode = ChassisMode.FOLLOW.id
+    @Volatile
+    private var gimbalHoldEnabled = true
+    @Volatile
+    private var recoveryActive = false
+    @Volatile
+    private var recoveryStartMs = 0L
+    @Volatile
+    private var activeStartMs = 0L
+
+    @Volatile
+    private var activeKeymapPayload: ByteArray = buildDefaultKeymapPayload()
+    @Volatile
+    private var activeKeymapId: Int = 0
+    @Volatile
+    private var activeKeymapHash: Int = extractKeymapHash(activeKeymapPayload)
 
     private val hipOffsets = BridgeProtocol.PRESET_HIP_OFFSETS_RAD.copyOf()
     private val hipSigns = floatArrayOf(-1f, -1f, 1f, 1f)
 
     fun start() {
         stop()
+        activeStartMs = 0L
+        recoveryActive = false
         listener.onConnectionChanged(true, "离线物理仿真已启动 (50 Hz 闭环轮腿动力学)")
         simJob = scope.launch {
             val t0 = System.currentTimeMillis()
@@ -77,26 +101,119 @@ class DemoSimulatorTransport(
                     timedRunEndMs = 0L
                     armed = false
                 }
+                if (recoveryActive && now - recoveryStartMs >= 2400L) {
+                    recoveryActive = false
+                }
+
                 val inTimedRun = timedRunEndMs > now
-                val deadman = armed && !inTimedRun && ((tSec.toInt() / 4) % 2 == 0)
-                val active = armed && (inTimedRun || deadman)
+                val deadman = armed && !inTimedRun && !recoveryActive && ((tSec.toInt() / 4) % 2 == 0)
+                val active = recoveryActive || (armed && (inTimedRun || deadman))
+
+                if (active && !recoveryActive) {
+                    if (activeStartMs == 0L) activeStartMs = now
+                } else {
+                    activeStartMs = 0L
+                }
+
+                val standupPhase: Int
+                val handoffDwellMs: Int
+                val blendWeightPct: Int
+                if (recoveryActive) {
+                    standupPhase = StandupPhase.RECOVERY.id
+                    handoffDwellMs = 0
+                    blendWeightPct = 0
+                } else if (!active) {
+                    standupPhase = StandupPhase.IDLE.id
+                    handoffDwellMs = 0
+                    blendWeightPct = 0
+                } else {
+                    val elapsedMs = (now - activeStartMs).coerceAtLeast(0L)
+                    if (standupMode == StandupMode.RL_UNIFIED.id ||
+                        standupMode == StandupMode.RL_UNIFIED_HEADLESS.id
+                    ) {
+                        if (elapsedMs < 300L) {
+                            standupPhase = StandupPhase.RAMP.id
+                            handoffDwellMs = 0
+                            blendWeightPct = 0
+                        } else {
+                            standupPhase = StandupPhase.RL_ACTIVE.id
+                            handoffDwellMs = 300
+                            blendWeightPct = 100
+                        }
+                    } else {
+                        when {
+                            elapsedMs < 1150L -> {
+                                standupPhase = StandupPhase.RAMP.id
+                                handoffDwellMs = 0
+                                blendWeightPct = 0
+                            }
+                            elapsedMs < 1450L -> {
+                                standupPhase = StandupPhase.GATE_HOLD.id
+                                handoffDwellMs = (elapsedMs - 1150L).toInt().coerceIn(0, 300)
+                                blendWeightPct = 0
+                            }
+                            elapsedMs < 1650L -> {
+                                standupPhase = StandupPhase.BLEND.id
+                                handoffDwellMs = 300
+                                blendWeightPct = (((elapsedMs - 1450L) * 100L) / 200L).toInt().coerceIn(0, 100)
+                            }
+                            else -> {
+                                standupPhase = StandupPhase.RL_ACTIVE.id
+                                handoffDwellMs = 300
+                                blendWeightPct = 100
+                            }
+                        }
+                    }
+                }
 
                 // Smooth simulated attitude & leg breathing oscillation
-                val rollRad = if (active) 0.04f * sin(tSec * 1.9f) else 0.015f * sin(tSec * 0.7f)
-                val pitchRad = if (active) 0.06f * sin(tSec * 2.6f) else 0.02f * cos(tSec * 0.8f)
-                val yawRad = 0.35f * sin(tSec * 0.45f)
+                val recoveryProgress = if (recoveryActive) ((now - recoveryStartMs) / 2400f).coerceIn(0f, 1f) else 1f
+                val rollRad = if (recoveryActive) {
+                    0.55f * (1f - recoveryProgress) * sin(recoveryProgress * 6.28f)
+                } else if (active) {
+                    0.04f * sin(tSec * 1.9f)
+                } else {
+                    0.015f * sin(tSec * 0.7f)
+                }
+                val pitchRad = if (recoveryActive) {
+                    0.85f * (1f - recoveryProgress) * cos(recoveryProgress * 3.14f)
+                } else if (active) {
+                    0.06f * sin(tSec * 2.6f)
+                } else {
+                    0.02f * cos(tSec * 0.8f)
+                }
+                val yawRateSpin = if (active && chassisMode == ChassisMode.SPIN.id) 2.4f * tSec else 0f
+                val yawRad = if (active && chassisMode == ChassisMode.SPIN.id) {
+                    ((yawRateSpin % (2f * Math.PI.toFloat())) - Math.PI.toFloat())
+                } else {
+                    0.35f * sin(tSec * 0.45f)
+                }
 
                 val q = eulerToQuat(rollRad, pitchRad, yawRad)
                 val upX = 2f * (q[1] * q[3] - q[0] * q[2])
                 val upY = 2f * (q[2] * q[3] + q[0] * q[1])
                 val upZ = 1f - 2f * (q[1] * q[1] + q[2] * q[2])
 
-                val squatWave = if (active) 0.14f * sin(tSec * 2.1f) else 0.04f * sin(tSec * 0.9f)
+                val crouchBias = if (chassisMode == ChassisMode.CROUCH.id) -0.18f else 0f
+                val squatWave = (if (active) 0.14f * sin(tSec * 2.1f) else 0.04f * sin(tSec * 0.9f)) + crouchBias
                 val qHip = floatArrayOf(
                     0.425f + squatWave,
                     -0.225f - squatWave * 0.85f,
                     0.425f + squatWave,
                     -0.225f - squatWave * 0.85f
+                )
+                val qHipTarget = floatArrayOf(
+                    0.425f + squatWave * 1.04f,
+                    -0.225f - squatWave * 0.88f,
+                    0.425f + squatWave * 1.04f,
+                    -0.225f - squatWave * 0.88f
+                )
+                val dqScale = if (active) 1f else 0.25f
+                val dqHip = floatArrayOf(
+                    0.29f * cos(tSec * 2.1f) * dqScale,
+                    -0.25f * cos(tSec * 2.1f) * dqScale,
+                    0.29f * cos(tSec * 2.1f) * dqScale,
+                    -0.25f * cos(tSec * 2.1f) * dqScale
                 )
                 val pRaw = FloatArray(4) { i -> hipOffsets[i] + hipSigns[i] * qHip[i] }
                 val tauHip = if (active) {
@@ -127,7 +244,8 @@ class DemoSimulatorTransport(
                 if (fullModel) sFlags = sFlags or BridgeProtocol.TLM_STATUS_FULL_MODEL
 
                 var cFlags = (((leftEsc - 1) and 0x03) shl BridgeProtocol.TLM_CFG_WL_ESC_SHIFT) or
-                    (((rightEsc - 1) and 0x03) shl BridgeProtocol.TLM_CFG_WR_ESC_SHIFT)
+                    (((rightEsc - 1) and 0x03) shl BridgeProtocol.TLM_CFG_WR_ESC_SHIFT) or
+                    BridgeProtocol.TLM_CFG_PICO_BT_ONLINE
                 if (pureTorqueMit) cFlags = cFlags or BridgeProtocol.TLM_CFG_PURE_TORQUE
                 if (leftSign < 0) cFlags = cFlags or BridgeProtocol.TLM_CFG_WL_SIGN_NEG
                 if (rightSign < 0) cFlags = cFlags or BridgeProtocol.TLM_CFG_WR_SIGN_NEG
@@ -159,15 +277,15 @@ class DemoSimulatorTransport(
                     dqWheelRadS = dqWheel,
                     tauWheelNm = tauWheel,
                     cmdVxMps = if (inTimedRun) timedVx else if (active) 0.35f * sin(tSec * 0.8f) else 0f,
-                    cmdWzRadS = if (inTimedRun) timedWz else 0f,
-                    cmdDzM = if (inTimedRun) timedDz else 0f,
+                    cmdWzRadS = if (inTimedRun) timedWz else if (active && chassisMode == ChassisMode.SPIN.id) 2.4f else 0f,
+                    cmdDzM = if (inTimedRun) timedDz else if (chassisMode == ChassisMode.CROUCH.id) -0.08f else 0f,
                     torqueScalePct = (torqueScale * 100f).roundToInt(),
-                    imuAxisCode = imuAxisCode,
+                    imuAxisCode = 0,
                     loopHz = 500,
                     inferLastUs = if (fullModel) 63 else 57,
                     inferMaxUs = if (fullModel) 81 else 73,
                     motorOnlineMask = 0x3F,
-                    maxMotorTempC = 34,
+                    maxMotorTempC = if (active) 37 else 35,
                     ds5Battery = 212,
                     linkMeta = 1,
                     leftWheelEscId = leftEsc,
@@ -177,12 +295,109 @@ class DemoSimulatorTransport(
                 )
                 listener.onDownlinkFrame(frame)
 
-                if (seq % 10 == 0) {
+                val nominalL0 = if (chassisMode == ChassisMode.CROUCH.id) 0.275f else 0.362f
+                val l0Left = nominalL0 + 0.016f * sin(tSec * 2.1f)
+                val l0Right = nominalL0 + 0.014f * sin(tSec * 2.1f + 0.12f)
+                val vEst = if (inTimedRun) timedVx else if (active) 0.33f * sin(tSec * 0.8f) else 0.012f * sin(tSec)
+                val staggerMm = if (active) abs(3.6f * sin(tSec * 1.4f)) else 1.2f + 0.4f * abs(sin(tSec * 0.6f))
+                val busCurrentA = if (active) {
+                    5.4f + 2.1f * abs(sin(tSec * 2.1f)) * torqueScale
+                } else {
+                    1.15f + 0.08f * sin(tSec * 0.9f)
+                }
+                val batteryV = 24.4f - busCurrentA * 0.03f
+                val hipTempBase = if (active) 36 else 34
+                val hipTempC = intArrayOf(
+                    hipTempBase,
+                    hipTempBase + 1,
+                    hipTempBase,
+                    (hipTempBase + 2).coerceAtMost(38)
+                )
+                val wheelTempC = if (active) intArrayOf(32, 33) else intArrayOf(31, 31)
+
+                val gimbalYawRad = if (gimbalHoldEnabled) 0.014f * sin(tSec * 1.1f) else -yawRad * 0.35f
+                val gimbalPitchRad = if (gimbalHoldEnabled) 0.010f * cos(tSec * 1.4f) else -pitchRad * 0.75f
+                val gimbalDyaw = 0.016f * cos(tSec * 1.1f)
+                val gimbalDpitch = -0.014f * sin(tSec * 1.4f)
+                val gimbalTau = if (gimbalHoldEnabled && active) {
+                    floatArrayOf(0.18f * sin(tSec * 1.6f), -0.14f * cos(tSec * 1.9f))
+                } else {
+                    floatArrayOf(0.02f * sin(tSec), 0.01f * cos(tSec))
+                }
+                val headRpyDeg = floatArrayOf(
+                    Math.toDegrees((rollRad * (if (gimbalHoldEnabled) 0.18f else 0.95f)).toDouble()).toFloat(),
+                    Math.toDegrees((pitchRad * (if (gimbalHoldEnabled) 0.12f else 0.95f) + gimbalPitchRad).toDouble()).toFloat(),
+                    Math.toDegrees((yawRad + gimbalYawRad).toDouble()).toFloat()
+                )
+                val rlAction = FloatArray(6) { idx ->
+                    if (active) (0.48f * sin(tSec * (1.7f + idx * 0.32f) + idx * 0.7f)).coerceIn(-1f, 1f) else 0f
+                }
+
+                val upright = abs(frame.rollDeg) < 20f && abs(frame.pitchDeg) < 20f
+                var guardFlags = 0
+                if (abs(frame.pitchDeg) < 18f) guardFlags = guardFlags or BridgeProtocol.GUARD_PITCH_OK
+                if (abs(frame.rollDeg) < 18f) guardFlags = guardFlags or BridgeProtocol.GUARD_ROLL_OK
+                if (upright) {
+                    guardFlags = guardFlags or
+                        BridgeProtocol.GUARD_GYRO_OK or
+                        BridgeProtocol.GUARD_V_EST_OK or
+                        BridgeProtocol.GUARD_HIP_NOM_OK
+                }
+                if (staggerMm < 8f) guardFlags = guardFlags or BridgeProtocol.GUARD_STAGGER_OK
+                if (gimbalHoldEnabled) guardFlags = guardFlags or BridgeProtocol.GUARD_GIMBAL_HOLD_ACTIVE
+
+                listener.onDownlinkFrame(
+                    TelemetryExtFrame(
+                        seq = seq and 0xFF,
+                        uptimeMs = now - t0,
+                        dqHipRadS = dqHip,
+                        qHipTargetRad = qHipTarget,
+                        hipTempC = hipTempC,
+                        wheelTempC = wheelTempC,
+                        hipFaultState = IntArray(4),
+                        gimbalYawRad = gimbalYawRad,
+                        gimbalPitchRad = gimbalPitchRad,
+                        gimbalDyawRadS = gimbalDyaw,
+                        gimbalDpitchRadS = gimbalDpitch,
+                        gimbalTauNm = gimbalTau,
+                        headImuRpyDeg = headRpyDeg,
+                        rlAction = rlAction,
+                        l0M = floatArrayOf(l0Left, l0Right),
+                        vEstMps = vEst,
+                        staggerMm = staggerMm,
+                        batteryV = batteryV,
+                        busCurrentA = busCurrentA,
+                        handoffDwellMs = handoffDwellMs,
+                        standupMode = standupMode,
+                        standupPhase = standupPhase,
+                        chassisMode = chassisMode,
+                        blendWeightPct = blendWeightPct,
+                        guardFlags = guardFlags,
+                        activeKeymapId = activeKeymapId,
+                        activeKeymapHash = activeKeymapHash
+                    )
+                )
+
+                // 10 Hz (every 5 ticks @ 50 Hz) animated raw DS5 input for Live HUD & Press-to-Bind
+                if (seq % 5 == 0) {
                     var bFlags = BridgeProtocol.BRIDGE_FLAG_BT_CONNECTED or
                         BridgeProtocol.BRIDGE_FLAG_MC02_ALIVE or
                         BridgeProtocol.BRIDGE_FLAG_WIFI_AP_UP
                     if (deadman) bFlags = bFlags or BridgeProtocol.BRIDGE_FLAG_DEADMAN_L1
                     if (macLocked) bFlags = bFlags or BridgeProtocol.BRIDGE_FLAG_MAC_LOCKED
+
+                    val pulseSlot = ((now - t0) / 400L).toInt()
+                    val cycleBtn = when (pulseSlot % 18) {
+                        2 -> BridgeProtocol.BTN_TRIANGLE
+                        5 -> BridgeProtocol.BTN_CIRCLE
+                        8 -> BridgeProtocol.BTN_CROSS
+                        11 -> BridgeProtocol.BTN_SQUARE
+                        14 -> BridgeProtocol.BTN_R1
+                        17 -> BridgeProtocol.BTN_UP
+                        else -> 0
+                    }
+                    val ds5Buttons = (if (deadman) BridgeProtocol.BTN_L1 else 0) or cycleBtn
+
                     listener.onDownlinkFrame(
                         BridgeStatusFrame(
                             seq = bridgeSeq++ and 0xFF,
@@ -190,13 +405,13 @@ class DemoSimulatorTransport(
                             bridgeFlags = bFlags,
                             ds5Battery = 212,
                             ds5Mac = "E8:47:3A:91:C2:15",
-                            lx = 0.05f * sin(tSec),
-                            ly = if (deadman) 0.30f * sin(tSec * 0.8f) else 0f,
-                            rx = 0.12f * cos(tSec * 0.6f),
-                            ry = 0f,
-                            l2 = 0.10f,
-                            r2 = 0.25f,
-                            buttons = if (deadman) BridgeProtocol.BTN_L1 else 0,
+                            lx = (0.24f * sin(tSec * 1.1f)).coerceIn(-1f, 1f),
+                            ly = (if (deadman) 0.55f * sin(tSec * 0.8f) else 0.18f * cos(tSec * 0.55f)).coerceIn(-1f, 1f),
+                            rx = (0.36f * cos(tSec * 0.9f)).coerceIn(-1f, 1f),
+                            ry = (0.20f * sin(tSec * 0.7f)).coerceIn(-1f, 1f),
+                            l2 = (0.48f + 0.45f * sin(tSec * 0.65f)).coerceIn(0f, 1f),
+                            r2 = (0.48f + 0.45f * cos(tSec * 0.75f)).coerceIn(0f, 1f),
+                            buttons = ds5Buttons,
                             mc02RxFramesLo = seq and 0xFFFF,
                             uartTxFramesLo = (seq * 2) and 0xFFFF
                         )
@@ -210,7 +425,51 @@ class DemoSimulatorTransport(
     }
 
     fun sendCommand(raw: ByteArray) {
-        if (raw.size < BridgeProtocol.SIZE_APP_CMD_UP) return
+        if (raw.size < 3 || raw[0] != BridgeProtocol.SOF0 || raw[1] != BridgeProtocol.SOF1) return
+        val msgType = raw[2].toInt() and 0xFF
+
+        if (msgType == BridgeProtocol.MSG_KEYMAP_CFG_UP) {
+            if (raw.size < BridgeProtocol.SIZE_KEYMAP_CFG) return
+            val seq = raw[3].toInt() and 0xFF
+            val wireCrc = ((raw[62].toInt() and 0xFF) or ((raw[63].toInt() and 0xFF) shl 8))
+            val calcCrc = BridgeProtocol.crc16Ccitt(raw, 0, BridgeProtocol.SIZE_KEYMAP_CFG - 2)
+            scope.launch {
+                delay(18L)
+                if (wireCrc != calcCrc) {
+                    listener.onDownlinkFrame(
+                        AckFrame(seq, BridgeProtocol.ACT_PICO_GET_KEYMAP, BridgeProtocol.ACK_ERR_INVALID_ARG, IntArray(4), 0L)
+                    )
+                    return@launch
+                }
+                val echo = raw.copyOf(BridgeProtocol.SIZE_KEYMAP_CFG)
+                echo[2] = BridgeProtocol.MSG_KEYMAP_CFG_DOWN.toByte()
+                for (i in 56..61) echo[i] = 0
+                val hash = BridgeProtocol.crc16Ccitt(echo, 4, 50)
+                echo[54] = (hash and 0xFF).toByte()
+                echo[55] = ((hash ushr 8) and 0xFF).toByte()
+                val frameCrc = BridgeProtocol.crc16Ccitt(echo, 0, BridgeProtocol.SIZE_KEYMAP_CFG - 2)
+                echo[62] = (frameCrc and 0xFF).toByte()
+                echo[63] = ((frameCrc ushr 8) and 0xFF).toByte()
+
+                activeKeymapPayload = echo
+                activeKeymapId = echo[4].toInt() and 0xFF
+                activeKeymapHash = hash
+
+                listener.onDownlinkFrame(KeymapWirePayload(seq = seq, payload64 = echo.copyOf()))
+                listener.onDownlinkFrame(
+                    AckFrame(
+                        seq = seq,
+                        cmdId = BridgeProtocol.ACT_PICO_GET_KEYMAP,
+                        status = BridgeProtocol.ACK_OK,
+                        resultI16 = intArrayOf(activeKeymapId, activeKeymapHash.toShort().toInt(), 1, 0),
+                        detailU32 = activeKeymapHash.toLong()
+                    )
+                )
+            }
+            return
+        }
+
+        if (msgType != BridgeProtocol.MSG_APP_CMD_UP || raw.size < BridgeProtocol.SIZE_APP_CMD_UP) return
         val buf = ByteBuffer.wrap(raw).order(ByteOrder.LITTLE_ENDIAN)
         val seq = buf.get(3).toInt() and 0xFF
         val cmdId = buf.get(4).toInt() and 0xFF
@@ -221,11 +480,21 @@ class DemoSimulatorTransport(
 
         scope.launch {
             delay(18L)
+            if (cmdId == BridgeProtocol.ACT_PICO_GET_KEYMAP) {
+                val echo = activeKeymapPayload.copyOf()
+                echo[2] = BridgeProtocol.MSG_KEYMAP_CFG_DOWN.toByte()
+                echo[3] = (seq and 0xFF).toByte()
+                val crc = BridgeProtocol.crc16Ccitt(echo, 0, BridgeProtocol.SIZE_KEYMAP_CFG_DOWN - 2)
+                echo[62] = (crc and 0xFF).toByte()
+                echo[63] = ((crc ushr 8) and 0xFF).toByte()
+                listener.onDownlinkFrame(KeymapWirePayload(seq = seq, payload64 = echo))
+            }
             val ack = handleSimulatedCommand(seq, cmdId, argU8, argI16, argF32)
             listener.onDownlinkFrame(ack)
         }
     }
 
+    @Suppress("DEPRECATION")
     private fun handleSimulatedCommand(
         seq: Int,
         cmdId: Int,
@@ -236,53 +505,18 @@ class DemoSimulatorTransport(
         return when (cmdId) {
             BridgeProtocol.ACT_EMERGENCY_STOP -> {
                 armed = false
+                recoveryActive = false
                 timedRunEndMs = 0L
                 AckFrame(seq, cmdId, BridgeProtocol.ACK_OK, IntArray(4), 0L)
             }
-            BridgeProtocol.ACT_PING_SENSORS -> {
-                val offs = IntArray(4) { (hipOffsets[it] * 1000f).roundToInt() }
-                AckFrame(seq, cmdId, BridgeProtocol.ACK_OK, offs, 0x3FL)
-            }
-            BridgeProtocol.ACT_CALIBRATE_IMU -> {
-                if (armed) return AckFrame(seq, cmdId, BridgeProtocol.ACK_ERR_ARMED, IntArray(4), 0L)
-                AckFrame(seq, cmdId, BridgeProtocol.ACK_OK, intArrayOf(0, 0, 981, 1), 0L)
-            }
-            BridgeProtocol.ACT_SET_IMU_AXIS_MAP -> {
-                if (armed) return AckFrame(seq, cmdId, BridgeProtocol.ACK_ERR_ARMED, IntArray(4), 0L)
-                if (ImuAxisSolver.unpack(argU8) == null) {
-                    return AckFrame(seq, cmdId, BridgeProtocol.ACK_ERR_INVALID_ARG, IntArray(4), 0L)
-                }
-                imuAxisCode = argU8
-                AckFrame(seq, cmdId, BridgeProtocol.ACK_OK, intArrayOf(0, 0, 981, 1), 0L)
-            }
-            BridgeProtocol.ACT_ZERO_HIPS_NOMINAL -> {
-                if (armed) return AckFrame(seq, cmdId, BridgeProtocol.ACK_ERR_ARMED, IntArray(4), 0L)
-                val offs = IntArray(4) { (hipOffsets[it] * 1000f).roundToInt() }
-                AckFrame(seq, cmdId, BridgeProtocol.ACK_OK, offs, 0L)
-            }
-            BridgeProtocol.ACT_ZERO_HIPS_PRESET -> {
-                if (armed) return AckFrame(seq, cmdId, BridgeProtocol.ACK_ERR_ARMED, IntArray(4), 0L)
-                for (i in 0..3) {
-                    hipOffsets[i] = if (argU8 == 0) BridgeProtocol.PRESET_HIP_OFFSETS_RAD[i] else 0f
-                }
-                val offs = IntArray(4) { (hipOffsets[it] * 1000f).roundToInt() }
-                AckFrame(seq, cmdId, BridgeProtocol.ACK_OK, offs, 0L)
-            }
-            BridgeProtocol.ACT_SET_HIP_ZERO_CUSTOM -> {
-                if (armed) return AckFrame(seq, cmdId, BridgeProtocol.ACK_ERR_ARMED, IntArray(4), 0L)
-                for (i in 0..3) hipOffsets[i] = argI16[i] * 0.001f
-                AckFrame(seq, cmdId, BridgeProtocol.ACK_OK, argI16.copyOf(), 0L)
-            }
+            BridgeProtocol.ACT_PING_SENSORS,
+            BridgeProtocol.ACT_CALIBRATE_IMU,
+            BridgeProtocol.ACT_SET_IMU_AXIS_MAP,
+            BridgeProtocol.ACT_ZERO_HIPS_NOMINAL,
+            BridgeProtocol.ACT_ZERO_HIPS_PRESET,
+            BridgeProtocol.ACT_SET_HIP_ZERO_CUSTOM,
             BridgeProtocol.ACT_SET_WHEEL_MAP -> {
-                if (armed) return AckFrame(seq, cmdId, BridgeProtocol.ACK_ERR_ARMED, IntArray(4), 0L)
-                if (argI16[0] !in 1..4 || argI16[1] !in 1..4 || argI16[0] == argI16[1]) {
-                    return AckFrame(seq, cmdId, BridgeProtocol.ACK_ERR_INVALID_ARG, IntArray(4), 0L)
-                }
-                leftEsc = argI16[0]
-                rightEsc = argI16[1]
-                leftSign = if (argI16[2] >= 0) 1 else -1
-                rightSign = if (argI16[3] >= 0) 1 else -1
-                AckFrame(seq, cmdId, BridgeProtocol.ACK_OK, argI16.copyOf(), 0L)
+                AckFrame(seq, cmdId, BridgeProtocol.ACK_ERR_UNSUPPORTED, IntArray(4), 0L)
             }
             BridgeProtocol.ACT_SET_MODEL_AND_MIT -> {
                 if (armed) return AckFrame(seq, cmdId, BridgeProtocol.ACK_ERR_ARMED, IntArray(4), 0L)
@@ -323,6 +557,37 @@ class DemoSimulatorTransport(
                 val res = if (fullModel) intArrayOf(56, 63, 79, argI16[0]) else intArrayOf(51, 57, 72, argI16[0])
                 AckFrame(seq, cmdId, BridgeProtocol.ACK_OK, res, 0L)
             }
+            BridgeProtocol.ACT_SET_STANDUP_MODE -> {
+                if (argU8 !in 0..5) {
+                    return AckFrame(seq, cmdId, BridgeProtocol.ACK_ERR_INVALID_ARG, IntArray(4), 0L)
+                }
+                standupMode = argU8
+                gimbalHoldEnabled = argI16[0] != 0
+                AckFrame(
+                    seq,
+                    cmdId,
+                    BridgeProtocol.ACK_OK,
+                    intArrayOf(standupMode, if (gimbalHoldEnabled) 1 else 0, 0, 0),
+                    0L
+                )
+            }
+            BridgeProtocol.ACT_TRIGGER_RECOVERY -> {
+                if (argU8 != 0) {
+                    recoveryActive = true
+                    recoveryStartMs = System.currentTimeMillis()
+                    armed = true
+                } else {
+                    recoveryActive = false
+                }
+                AckFrame(seq, cmdId, BridgeProtocol.ACK_OK, intArrayOf(if (recoveryActive) 1 else 0, 0, 0, 0), 0L)
+            }
+            BridgeProtocol.ACT_SET_CHASSIS_MODE -> {
+                if (argU8 !in 0..3) {
+                    return AckFrame(seq, cmdId, BridgeProtocol.ACK_ERR_INVALID_ARG, IntArray(4), 0L)
+                }
+                chassisMode = argU8
+                AckFrame(seq, cmdId, BridgeProtocol.ACK_OK, intArrayOf(chassisMode, 0, 0, 0), 0L)
+            }
             BridgeProtocol.ACT_PICO_RUMBLE_LED_TEST -> {
                 AckFrame(seq, cmdId, BridgeProtocol.ACK_OK, argI16.copyOf(), 0L)
             }
@@ -334,8 +599,73 @@ class DemoSimulatorTransport(
                 macLocked = false
                 AckFrame(seq, cmdId, BridgeProtocol.ACK_OK, IntArray(4), 0L)
             }
+            BridgeProtocol.ACT_PICO_GET_KEYMAP -> {
+                AckFrame(
+                    seq,
+                    cmdId,
+                    BridgeProtocol.ACK_OK,
+                    intArrayOf(activeKeymapId, activeKeymapHash.toShort().toInt(), 0, 0),
+                    activeKeymapHash.toLong()
+                )
+            }
             else -> AckFrame(seq, cmdId, BridgeProtocol.ACK_ERR_UNSUPPORTED, IntArray(4), 0L)
         }
+    }
+
+    private fun extractKeymapHash(payload: ByteArray): Int =
+        (payload[54].toInt() and 0xFF) or ((payload[55].toInt() and 0xFF) shl 8)
+
+    private fun buildDefaultKeymapPayload(): ByteArray {
+        val buf = ByteBuffer.allocate(BridgeProtocol.SIZE_KEYMAP_CFG_DOWN).order(ByteOrder.LITTLE_ENDIAN)
+        buf.put(BridgeProtocol.SOF0)
+        buf.put(BridgeProtocol.SOF1)
+        buf.put(BridgeProtocol.MSG_KEYMAP_CFG_DOWN.toByte())
+        buf.put(0.toByte()) // seq
+        buf.put(0.toByte()) // preset_id = MC02_DEFAULT
+        buf.put(0.toByte()) // profile_flags
+
+        fun putAxis(source: Int, invert: Boolean, expoPct: Int, deadzonePct: Int, scalePct: Int) {
+            val halfExpo = (expoPct.coerceIn(0, 100) / 2) and 0x7F
+            val flagsExpo = (if (invert) 1 else 0) or (halfExpo shl 1)
+            buf.put(source.toByte())
+            buf.put(flagsExpo.toByte())
+            buf.put(deadzonePct.toByte())
+            buf.put(scalePct.toByte())
+        }
+
+        // Matches DS5_KEYMAP_PRESET_MC02_DEFAULT in firmware/pico_bridge/src/keymap.c
+        putAxis(source = 2, invert = false, expoPct = 15, deadzonePct = 6, scalePct = 100) // VX <- LY
+        putAxis(source = 3, invert = false, expoPct = 20, deadzonePct = 6, scalePct = 100) // WZ <- RX
+        putAxis(source = 7, invert = false, expoPct = 0, deadzonePct = 3, scalePct = 100)  // DZ <- R2-L2
+        putAxis(source = 0, invert = false, expoPct = 0, deadzonePct = 0, scalePct = 0)    // GIMBAL_YAW
+        putAxis(source = 0, invert = false, expoPct = 0, deadzonePct = 0, scalePct = 0)    // GIMBAL_PITCH
+        putAxis(source = 0, invert = false, expoPct = 0, deadzonePct = 0, scalePct = 0)    // AUX_ROLL
+
+        val actionMasks = intArrayOf(
+            BridgeProtocol.BTN_L1,
+            BridgeProtocol.BTN_OPTIONS or BridgeProtocol.BTN_CREATE,
+            BridgeProtocol.BTN_TRIANGLE,
+            BridgeProtocol.BTN_CROSS,
+            BridgeProtocol.BTN_CIRCLE,
+            BridgeProtocol.BTN_R1,
+            BridgeProtocol.BTN_SQUARE,
+            BridgeProtocol.BTN_L3,
+            BridgeProtocol.BTN_R3,
+            BridgeProtocol.BTN_UP,
+            BridgeProtocol.BTN_DOWN,
+            BridgeProtocol.BTN_LEFT
+        )
+        for (mask in actionMasks) {
+            buf.putShort(mask.toShort())
+        }
+
+        val raw = buf.array()
+        val hash = BridgeProtocol.crc16Ccitt(raw, 4, 50)
+        buf.putShort(54, hash.toShort())
+        // reserved[6] at 56..61 remains 0
+        val crc = BridgeProtocol.crc16Ccitt(raw, 0, BridgeProtocol.SIZE_KEYMAP_CFG_DOWN - 2)
+        buf.putShort(BridgeProtocol.SIZE_KEYMAP_CFG_DOWN - 2, crc.toShort())
+        return raw
     }
 
     fun stop() {

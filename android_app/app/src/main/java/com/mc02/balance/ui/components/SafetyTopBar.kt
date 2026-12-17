@@ -36,8 +36,9 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.hapticfeedback.HapticFeedbackType
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalHapticFeedback
+import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.role
@@ -48,6 +49,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.min
 import androidx.compose.ui.unit.sp
 import com.mc02.balance.protocol.BridgeProtocol
+import com.mc02.balance.protocol.StandupPhase
 import com.mc02.balance.transport.LinkMode
 import com.mc02.balance.ui.theme.Mc02Dimens
 import com.mc02.balance.ui.theme.Mc02TextStyles
@@ -83,6 +85,7 @@ fun SafetyTopBar(
 
     val stateKind = when {
         hasFault -> StateKind.FAULT
+        state.activeStandupPhase == StandupPhase.RECOVERY -> StateKind.RECOVERY
         t.isArmed && t.rlMode == 2 -> StateKind.ACTIVE
         t.isArmed && t.rlMode == 1 -> StateKind.SOFT
         t.isArmed -> StateKind.ARMED
@@ -452,6 +455,8 @@ fun EmergencyStopKey(
     modifier: Modifier = Modifier
 ) {
     val p = Mc02Theme.palette
+    val context = LocalContext.current
+    val view = LocalView.current
     val haptics = LocalHapticFeedback.current
     val interactionSource = remember { MutableInteractionSource() }
     var flashActive by remember { mutableStateOf(false) }
@@ -475,7 +480,7 @@ fun EmergencyStopKey(
                 // Safety first: dispatch 3-burst E-STOP immediately before UI feedback
                 onClick()
                 flashActive = true
-                haptics.performHapticFeedback(HapticFeedbackType.LongPress)
+                Mc02Haptics.danger(context, view, haptics)
             }
             .semantics { contentDescription = "急停 E-STOP" },
         contentAlignment = Alignment.Center

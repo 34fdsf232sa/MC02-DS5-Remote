@@ -19,7 +19,7 @@ enum {
   DS5_REMOTE_BAUDRATE = 921600,
   DS5_REMOTE_TIMEOUT_MS = 80,
   DS5_BRIDGE_UDP_PORT = 14550,
-  DS5_MAX_FRAME_SIZE = 84,
+  DS5_MAX_FRAME_SIZE = 128,
 };
 
 // 消息类型定义
@@ -27,10 +27,14 @@ enum {
   DS5_MSG_CMD_UP = 0x01,             // Pico -> MC02 手柄控制帧 (22 B, 100 Hz)
   DS5_MSG_APP_CMD_UP = 0x02,         // Android -> Pico -> MC02 校准/参数/控制指令帧 (28 B, 按需)
   DS5_MSG_APP_HELLO = 0x03,          // Android -> Pico UDP 发现与订阅心跳帧 (8 B, 2 Hz)
+  DS5_MSG_KEYMAP_CFG_UP = 0x04,      // Android -> Pico 动态键位配置下发帧 (64 B, 按需)
   DS5_MSG_FEEDBACK_DOWN = 0x81,      // MC02 -> Pico 手柄灯条/震动回传帧 (12 B, 50 Hz)
   DS5_MSG_TELEMETRY_DOWN = 0x82,     // MC02 -> Pico -> Android 实时姿态与 RL 状态遥测帧 (84 B, 50 Hz)
   DS5_MSG_ACK_DOWN = 0x83,           // MC02/Pico -> Android 指令执行应答与校准结果帧 (24 B)
-  DS5_MSG_BRIDGE_STATUS_DOWN = 0x84  // Pico -> Android 桥接器与手柄链路心跳帧 (36 B, 5 Hz)
+  DS5_MSG_BRIDGE_STATUS_DOWN = 0x84, // Pico -> Android 桥接器与手柄链路心跳帧 (36 B, 5 Hz)
+  DS5_MSG_CLI_RX_DOWN = 0x85,        // MC02 -> Pico -> Android 只读终端日志流帧 (64 B)
+  DS5_MSG_TELEMETRY_EXT_DOWN = 0x86, // MC02 -> Pico -> Android 全传感器与 RL 扩展遥测帧 (96 B, 50 Hz)
+  DS5_MSG_KEYMAP_CFG_DOWN = 0x87     // Pico -> Android 当前激活键位配置回传帧 (64 B)
 };
 
 // 0x01 flags 位定义
@@ -59,27 +63,31 @@ enum {
   DS5_BTN_OPTIONS = (1u << 15),
 };
 
-// 0x02 App 校准与控制命令 ID
+// 0x02 App 校准与控制命令 ID (0x02..0x08 为已弃用的保留 ID，编号保持不变以维持线缆兼容性)
 enum {
   DS5_ACT_EMERGENCY_STOP = 0x01,       // 紧急停机并解锁归零（任意状态下立即生效）
-  DS5_ACT_PING_SENSORS = 0x02,         // 零增益轮询四路小米关节编码器（不施加力矩）
-  DS5_ACT_CALIBRATE_IMU = 0x03,        // 静止采样校准 BMI088 陀螺零偏并初始化重力水平面
-  DS5_ACT_SET_IMU_AXIS_MAP = 0x04,     // arg_u8 = imu_axis_code (0..47)，更新轴映射并重校准水平
-  DS5_ACT_ZERO_HIPS_NOMINAL = 0x05,    // 按当前物理站姿捕获四髋名义零点偏移
-  DS5_ACT_ZERO_HIPS_PRESET = 0x06,     // arg_u8: 0=恢复实车标定预设零点, 1=清零为原始编码器角
-  DS5_ACT_SET_HIP_ZERO_CUSTOM = 0x07,  // arg_i16[0..3] = 四髋零点偏移 (mrad)
-  DS5_ACT_SET_WHEEL_MAP = 0x08,        // arg_i16 = [左ESC(1..4), 右ESC(1..4), 左符号(±1), 右符号(±1)]
+  DS5_ACT_PING_SENSORS = 0x02,         // [DEPRECATED / RESERVED] 旧版零增益轮询四路小米关节编码器
+  DS5_ACT_CALIBRATE_IMU = 0x03,        // [DEPRECATED / RESERVED] 旧版静止采样校准 BMI088 陀螺零偏
+  DS5_ACT_SET_IMU_AXIS_MAP = 0x04,     // [DEPRECATED / RESERVED] 旧版更新 IMU 轴映射
+  DS5_ACT_ZERO_HIPS_NOMINAL = 0x05,    // [DEPRECATED / RESERVED] 旧版捕获四髋名义零点偏移
+  DS5_ACT_ZERO_HIPS_PRESET = 0x06,     // [DEPRECATED / RESERVED] 旧版恢复预设/原始零点
+  DS5_ACT_SET_HIP_ZERO_CUSTOM = 0x07,  // [DEPRECATED / RESERVED] 旧版自定义四髋零点偏移
+  DS5_ACT_SET_WHEEL_MAP = 0x08,        // [DEPRECATED / RESERVED] 旧版更新双轮电调映射
   DS5_ACT_SET_MODEL_AND_MIT = 0x09,    // arg_u8: bit0=model(0:chassis,1:full), bit1=mit(0:imp,1:tau)
   DS5_ACT_SET_TORQUE_SCALE = 0x0A,     // arg_f32[0] = 安全力矩总增益 [0.0, 1.0]
   DS5_ACT_SET_TELEOP_LIMITS = 0x0B,    // arg_f32[0..2] = [max_vx(m/s), max_wz(rad/s), max_dz(m)]
   DS5_ACT_ARM_TELEOP = 0x0C,           // arg_u8: 1=解锁交由 DS5 L1 死区控制, 0=上锁停机
   DS5_ACT_TIMED_RUN = 0x0D,            // arg_i16[0]=时长ms(500..15000), arg_f32=[vx, wz, dz]
   DS5_ACT_RUN_BENCHMARK = 0x0E,        // arg_i16[0]=迭代次数(10..500)，返回 [min_us, avg_us, max_us, 0]
+  DS5_ACT_SET_STANDUP_MODE = 0x0F,     // arg_u8=站起模式(0..5), arg_i16[0]=gimbal_hold_en(0/1), arg_f32[0]=transport_delay_s
+  DS5_ACT_TRIGGER_RECOVERY = 0x10,     // arg_u8: 1=触发 360 自扶正, 0=取消
+  DS5_ACT_SET_CHASSIS_MODE = 0x11,     // arg_u8: 0=Follow, 1=Spin, 2=Independent, 3=Crouch
 
   // Pico 2 W 本地处理的桥接管理命令 (0x20..0x2F)
   DS5_ACT_PICO_RUMBLE_LED_TEST = 0x20, // arg_i16 = [r, g, b, rumble]，测试当前配对手柄灯条与震动
   DS5_ACT_PICO_LOCK_DS5_MAC = 0x21,    // arg_u8: 1=绑定当前已连接 DS5 MAC 白名单, 0=解除白名单绑定
-  DS5_ACT_PICO_FORGET_BT_KEYS = 0x22   // 清除 Pico 保存的蓝牙配对密钥并重新扫描
+  DS5_ACT_PICO_FORGET_BT_KEYS = 0x22,  // 清除 Pico 保存的蓝牙配对密钥并重新扫描
+  DS5_ACT_PICO_GET_KEYMAP = 0x23       // 立即回传当前激活键位配置 (0x87 + 0x83 ACK)
 };
 
 // 0x83 ACK 状态码
@@ -132,6 +140,103 @@ enum {
   DS5_BRIDGE_FLAG_MAC_LOCKED = (1u << 3),
   DS5_BRIDGE_FLAG_BLE_CONNECTED = (1u << 4),
   DS5_BRIDGE_FLAG_WIFI_AP_UP = (1u << 5),
+};
+
+// 动态键位映射源轴编码 (ds5_axis_bind_t.source)
+enum {
+  DS5_SRC_NONE = 0,
+  DS5_SRC_LX = 1,
+  DS5_SRC_LY = 2,
+  DS5_SRC_RX = 3,
+  DS5_SRC_RY = 4,
+  DS5_SRC_L2 = 5,
+  DS5_SRC_R2 = 6,
+  DS5_SRC_R2_MINUS_L2 = 7,
+  DS5_SRC_DPAD_Y = 8,
+  DS5_SRC_DPAD_X = 9,
+  DS5_SRC_R1_MINUS_L1 = 10,
+};
+
+// 动态键位预设 ID (ds5_keymap_frame_t.preset_id)
+enum {
+  DS5_KEYMAP_PRESET_MC02_DEFAULT = 0,
+  DS5_KEYMAP_PRESET_YUELU_RM = 1,
+  DS5_KEYMAP_PRESET_SCUT_FPS = 2,
+  DS5_KEYMAP_PRESET_SJTU_COMP = 3,
+  DS5_KEYMAP_PRESET_HKUST_WL = 4,
+  DS5_KEYMAP_PRESET_CUSTOM = 255,
+};
+
+// 动态键位 profile_flags 位定义
+enum {
+  DS5_KEYMAP_FLAG_PERSIST_FLASH = (1u << 0),
+  DS5_KEYMAP_FLAG_DEADMAN_LATCH = (1u << 1),
+};
+
+// 动态键位控制轴槽位索引 (ds5_keymap_frame_t.axes[6])
+enum {
+  DS5_KEYMAP_AXIS_VX = 0,
+  DS5_KEYMAP_AXIS_WZ = 1,
+  DS5_KEYMAP_AXIS_DZ = 2,
+  DS5_KEYMAP_AXIS_GIMBAL_YAW = 3,
+  DS5_KEYMAP_AXIS_GIMBAL_PITCH = 4,
+  DS5_KEYMAP_AXIS_AUX_ROLL = 5,
+  DS5_KEYMAP_AXIS_COUNT = 6,
+};
+
+// 动态键位动作掩码槽位索引 (ds5_keymap_frame_t.action_masks[12])
+enum {
+  DS5_KEYMAP_ACT_DEADMAN_ENABLE = 0,
+  DS5_KEYMAP_ACT_ESTOP_CUT = 1,
+  DS5_KEYMAP_ACT_STANDUP_TRIGGER = 2,
+  DS5_KEYMAP_ACT_CROUCH_TOGGLE = 3,
+  DS5_KEYMAP_ACT_SPIN_TOGGLE = 4,
+  DS5_KEYMAP_ACT_CHASSIS_MODE_CYCLE = 5,
+  DS5_KEYMAP_ACT_JUMP_TRIGGER = 6,
+  DS5_KEYMAP_ACT_RECOVERY_360 = 7,
+  DS5_KEYMAP_ACT_BOOST_SPRINT = 8,
+  DS5_KEYMAP_ACT_GIMBAL_RECENTER = 9,
+  DS5_KEYMAP_ACT_HEIGHT_PRESET_CYCLE = 10,
+  DS5_KEYMAP_ACT_RECORD_MARKER = 11,
+  DS5_KEYMAP_ACT_COUNT = 12,
+};
+
+// 站起模式 / 阶段 / 底盘模式 / 守卫状态枚举 (0x0F, 0x11, 0x86)
+enum {
+  DS5_STANDUP_MODE_LQR_TO_RL_WALK = 0,
+  DS5_STANDUP_MODE_RL_UNIFIED = 1,
+  DS5_STANDUP_MODE_LQR_HEADLESS = 2,
+  DS5_STANDUP_MODE_RL_UNIFIED_HEADLESS = 3,
+  DS5_STANDUP_MODE_RECOVERY_360_0N = 4,
+  DS5_STANDUP_MODE_RECOVERY_360_250N = 5,
+};
+
+enum {
+  DS5_STANDUP_PHASE_IDLE = 0,
+  DS5_STANDUP_PHASE_RAMP = 1,
+  DS5_STANDUP_PHASE_GATE_HOLD = 2,
+  DS5_STANDUP_PHASE_BLEND = 3,
+  DS5_STANDUP_PHASE_RL_ACTIVE = 4,
+  DS5_STANDUP_PHASE_RECOVERY = 5,
+  DS5_STANDUP_PHASE_FAULT = 6,
+};
+
+enum {
+  DS5_CHASSIS_MODE_FOLLOW = 0,
+  DS5_CHASSIS_MODE_SPIN = 1,
+  DS5_CHASSIS_MODE_INDEPENDENT = 2,
+  DS5_CHASSIS_MODE_CROUCH = 3,
+};
+
+enum {
+  DS5_GUARD_PITCH_OK = (1u << 0),
+  DS5_GUARD_ROLL_OK = (1u << 1),
+  DS5_GUARD_GYRO_OK = (1u << 2),
+  DS5_GUARD_V_EST_OK = (1u << 3),
+  DS5_GUARD_HIP_NOM_OK = (1u << 4),
+  DS5_GUARD_STAGGER_OK = (1u << 5),
+  DS5_GUARD_HIP_DIFF_TRIPPED = (1u << 6),
+  DS5_GUARD_GIMBAL_HOLD_ACTIVE = (1u << 7),
 };
 
 #pragma pack(push, 1)
@@ -263,6 +368,76 @@ typedef struct {
   uint16_t crc16;                // CRC-16/CCITT-FALSE (覆盖前 34 字节)
 } ds5_bridge_status_frame_t;
 
+// 单路轴映射绑定描述（4 字节，小端）
+typedef struct {
+  uint8_t source;        // DS5_SRC_* (0..10)
+  uint8_t flags_expo;    // bit0=invert, bits1..7 = expo_pct/2 (0..50 -> 0..100%)
+  uint8_t deadzone_pct;  // 0..40 (%)
+  uint8_t scale_pct;     // 0..200 (%)
+} ds5_axis_bind_t;
+
+// 0x04 / 0x87: Android <-> Pico 动态键位配置帧（总长 64 字节，小端）
+typedef struct {
+  uint8_t sof0;                                 // 0xA5
+  uint8_t sof1;                                 // 0x5A
+  uint8_t msg_type;                             // DS5_MSG_KEYMAP_CFG_UP (0x04) 或 DS5_MSG_KEYMAP_CFG_DOWN (0x87)
+  uint8_t seq;                                  // 请求序号
+  uint8_t preset_id;                            // DS5_KEYMAP_PRESET_*
+  uint8_t profile_flags;                        // DS5_KEYMAP_FLAG_*
+  ds5_axis_bind_t axes[DS5_KEYMAP_AXIS_COUNT];  // 24 B: [VX, WZ, DZ, GIMBAL_YAW, GIMBAL_PITCH, AUX_ROLL]
+  uint16_t action_masks[DS5_KEYMAP_ACT_COUNT];  // 24 B: DS5_BTN_* 组合掩码
+  uint16_t keymap_hash;                         // FNV-1a / CRC-16 配置摘要
+  uint8_t reserved[6];                          // 预留清零
+  uint16_t crc16;                               // CRC-16/CCITT-FALSE (覆盖前 62 字节)
+} ds5_keymap_frame_t;
+
+// 0x85: MC02 -> Pico -> Android 只读终端字符流帧（总长 64 字节，小端）
+typedef struct {
+  uint8_t sof0;      // 0xA5
+  uint8_t sof1;      // 0x5A
+  uint8_t msg_type;  // DS5_MSG_CLI_RX_DOWN (0x85)
+  uint8_t seq;       // 递增序号
+  uint8_t len;       // 有效负载字节数 (0..57)
+  uint8_t data[57];  // UTF-8/ASCII 文本载荷
+  uint16_t crc16;    // CRC-16/CCITT-FALSE (覆盖前 62 字节)
+} ds5_cli_rx_frame_t;
+
+// 0x86: MC02 -> Pico -> Android 50 Hz 全传感器与 RL 状态扩展遥测帧（总长 96 字节，小端）
+typedef struct {
+  uint8_t sof0;                    // 0xA5
+  uint8_t sof1;                    // 0x5A
+  uint8_t msg_type;                // DS5_MSG_TELEMETRY_EXT_DOWN (0x86)
+  uint8_t seq;                     // 递增序号
+  uint32_t uptime_ms;              // MC02 运行毫秒时间戳
+  int16_t dq_hip_mrad_s[4];        // 四髋角速度 [LF, LR, RF, RR] (0.001 rad/s)
+  int16_t q_hip_target_mrad[4];    // 四髋目标角 (0.001 rad)
+  uint8_t hip_temp_c[4];           // 四髋温度 (°C)
+  uint8_t wheel_temp_c[2];         // 双轮温度 (°C)
+  uint8_t hip_fault_state[4];      // 四髋故障状态码
+  int16_t gimbal_yaw_mrad;         // 云台 Yaw 角 (0.001 rad)
+  int16_t gimbal_pitch_mrad;       // 云台 Pitch 角 (0.001 rad)
+  int16_t gimbal_dyaw_mrad_s;      // 云台 Yaw 角速度 (0.001 rad/s)
+  int16_t gimbal_dpitch_mrad_s;    // 云台 Pitch 角速度 (0.001 rad/s)
+  int16_t gimbal_tau_cNm[2];       // 云台力矩 [yaw, pitch] (0.01 N·m)
+  int16_t head_imu_rpy_cdeg[3];    // 头部 IMU 欧拉角 [roll, pitch, yaw] (0.01 deg)
+  int16_t rl_action_q14[6];        // RL 策略输出动作 (action * 16384, [-1, 1])
+  int16_t l0_mm[2];                // 左右虚拟腿长 [L, R] (mm)
+  int16_t v_est_mmps;              // LQR 估计线速度 (mm/s)
+  int16_t stagger_tenth_mm;        // 双轮前后错位 (0.1 mm)
+  uint16_t battery_mv;             // 母线电压 (mV)
+  int16_t bus_current_cA;          // 母线电流 (0.01 A)
+  uint16_t handoff_dwell_ms;       // LQR->RL 交接驻留计时 (ms)
+  uint8_t standup_mode;            // DS5_STANDUP_MODE_*
+  uint8_t standup_phase;           // DS5_STANDUP_PHASE_*
+  uint8_t chassis_mode;            // DS5_CHASSIS_MODE_*
+  uint8_t blend_weight_pct;        // 交接混合权重 (0..100 %)
+  uint8_t guard_flags;             // DS5_GUARD_* 交接守卫位掩码
+  uint8_t active_keymap_id;        // 当前生效键位预设 ID
+  uint16_t active_keymap_hash;     // 当前生效键位摘要
+  uint8_t reserved[8];             // 预留清零
+  uint16_t crc16;                  // CRC-16/CCITT-FALSE (覆盖前 94 字节)
+} ds5_telemetry_ext_frame_t;
+
 #pragma pack(pop)
 
 #ifdef __cplusplus
@@ -273,6 +448,10 @@ static_assert(sizeof(ds5_feedback_frame_t) == 12, "ds5_feedback_frame_t size mis
 static_assert(sizeof(ds5_telemetry_frame_t) == 84, "ds5_telemetry_frame_t size mismatch");
 static_assert(sizeof(ds5_ack_frame_t) == 24, "ds5_ack_frame_t size mismatch");
 static_assert(sizeof(ds5_bridge_status_frame_t) == 36, "ds5_bridge_status_frame_t size mismatch");
+static_assert(sizeof(ds5_axis_bind_t) == 4, "ds5_axis_bind_t size mismatch");
+static_assert(sizeof(ds5_keymap_frame_t) == 64, "ds5_keymap_frame_t size mismatch");
+static_assert(sizeof(ds5_cli_rx_frame_t) == 64, "ds5_cli_rx_frame_t size mismatch");
+static_assert(sizeof(ds5_telemetry_ext_frame_t) == 96, "ds5_telemetry_ext_frame_t size mismatch");
 #else
 _Static_assert(sizeof(ds5_cmd_frame_t) == 22, "ds5_cmd_frame_t size mismatch");
 _Static_assert(sizeof(ds5_app_cmd_frame_t) == 28, "ds5_app_cmd_frame_t size mismatch");
@@ -281,6 +460,10 @@ _Static_assert(sizeof(ds5_feedback_frame_t) == 12, "ds5_feedback_frame_t size mi
 _Static_assert(sizeof(ds5_telemetry_frame_t) == 84, "ds5_telemetry_frame_t size mismatch");
 _Static_assert(sizeof(ds5_ack_frame_t) == 24, "ds5_ack_frame_t size mismatch");
 _Static_assert(sizeof(ds5_bridge_status_frame_t) == 36, "ds5_bridge_status_frame_t size mismatch");
+_Static_assert(sizeof(ds5_axis_bind_t) == 4, "ds5_axis_bind_t size mismatch");
+_Static_assert(sizeof(ds5_keymap_frame_t) == 64, "ds5_keymap_frame_t size mismatch");
+_Static_assert(sizeof(ds5_cli_rx_frame_t) == 64, "ds5_cli_rx_frame_t size mismatch");
+_Static_assert(sizeof(ds5_telemetry_ext_frame_t) == 96, "ds5_telemetry_ext_frame_t size mismatch");
 #endif
 
 // CRC-16/CCITT-FALSE (poly=0x1021, init=0xFFFF)
@@ -308,6 +491,8 @@ static inline size_t ds5_expected_frame_size(uint8_t msg_type) {
       return sizeof(ds5_app_cmd_frame_t);
     case DS5_MSG_APP_HELLO:
       return sizeof(ds5_app_hello_frame_t);
+    case DS5_MSG_KEYMAP_CFG_UP:
+      return sizeof(ds5_keymap_frame_t);
     case DS5_MSG_FEEDBACK_DOWN:
       return sizeof(ds5_feedback_frame_t);
     case DS5_MSG_TELEMETRY_DOWN:
@@ -316,6 +501,12 @@ static inline size_t ds5_expected_frame_size(uint8_t msg_type) {
       return sizeof(ds5_ack_frame_t);
     case DS5_MSG_BRIDGE_STATUS_DOWN:
       return sizeof(ds5_bridge_status_frame_t);
+    case DS5_MSG_CLI_RX_DOWN:
+      return sizeof(ds5_cli_rx_frame_t);
+    case DS5_MSG_TELEMETRY_EXT_DOWN:
+      return sizeof(ds5_telemetry_ext_frame_t);
+    case DS5_MSG_KEYMAP_CFG_DOWN:
+      return sizeof(ds5_keymap_frame_t);
     default:
       return 0u;
   }

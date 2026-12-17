@@ -18,36 +18,49 @@ object BridgeProtocol {
     const val DEFAULT_WIFI_HOST = "192.168.4.1"
     const val DEFAULT_BROADCAST_HOST = "192.168.4.255"
     const val DEFAULT_UDP_PORT = 14550
-    const val MAX_FRAME_SIZE = 84
+    const val MAX_FRAME_SIZE = 128
 
     // Frame message types
     const val MSG_CMD_UP = 0x01
     const val MSG_APP_CMD_UP = 0x02
     const val MSG_APP_HELLO = 0x03
+    const val MSG_KEYMAP_CFG_UP = 0x04
     const val MSG_FEEDBACK_DOWN = 0x81
     const val MSG_TELEMETRY_DOWN = 0x82
     const val MSG_ACK_DOWN = 0x83
     const val MSG_BRIDGE_STATUS_DOWN = 0x84
     const val MSG_CLI_RX_DOWN = 0x85
-    const val SIZE_CLI_RX_DOWN = 64
+    const val MSG_TELEMETRY_EXT_DOWN = 0x86
+    const val MSG_KEYMAP_CFG_DOWN = 0x87
 
     // Fixed frame lengths in bytes
     const val SIZE_CMD_UP = 22
     const val SIZE_APP_CMD_UP = 28
     const val SIZE_APP_HELLO = 8
+    const val SIZE_KEYMAP_CFG = 64
     const val SIZE_FEEDBACK_DOWN = 12
     const val SIZE_TELEMETRY_DOWN = 84
     const val SIZE_ACK_DOWN = 24
     const val SIZE_BRIDGE_STATUS_DOWN = 36
+    const val SIZE_CLI_RX_DOWN = 64
+    const val SIZE_TELEMETRY_EXT_DOWN = 96
+    const val SIZE_KEYMAP_CFG_DOWN = 64
 
-    // 0x02 App calibration & control command IDs
+    // 0x02 App calibration & control command IDs (0x02..0x08 are DEPRECATED reserved IDs)
     const val ACT_EMERGENCY_STOP = 0x01
+    @Deprecated("Deprecated reserved command ID (0x02); calibration removed in v3")
     const val ACT_PING_SENSORS = 0x02
+    @Deprecated("Deprecated reserved command ID (0x03); calibration removed in v3")
     const val ACT_CALIBRATE_IMU = 0x03
+    @Deprecated("Deprecated reserved command ID (0x04); calibration removed in v3")
     const val ACT_SET_IMU_AXIS_MAP = 0x04
+    @Deprecated("Deprecated reserved command ID (0x05); calibration removed in v3")
     const val ACT_ZERO_HIPS_NOMINAL = 0x05
+    @Deprecated("Deprecated reserved command ID (0x06); calibration removed in v3")
     const val ACT_ZERO_HIPS_PRESET = 0x06
+    @Deprecated("Deprecated reserved command ID (0x07); calibration removed in v3")
     const val ACT_SET_HIP_ZERO_CUSTOM = 0x07
+    @Deprecated("Deprecated reserved command ID (0x08); calibration removed in v3")
     const val ACT_SET_WHEEL_MAP = 0x08
     const val ACT_SET_MODEL_AND_MIT = 0x09
     const val ACT_SET_TORQUE_SCALE = 0x0A
@@ -55,11 +68,15 @@ object BridgeProtocol {
     const val ACT_ARM_TELEOP = 0x0C
     const val ACT_TIMED_RUN = 0x0D
     const val ACT_RUN_BENCHMARK = 0x0E
+    const val ACT_SET_STANDUP_MODE = 0x0F
+    const val ACT_TRIGGER_RECOVERY = 0x10
+    const val ACT_SET_CHASSIS_MODE = 0x11
 
     // Pico 2 W local commands
     const val ACT_PICO_RUMBLE_LED_TEST = 0x20
     const val ACT_PICO_LOCK_DS5_MAC = 0x21
     const val ACT_PICO_FORGET_BT_KEYS = 0x22
+    const val ACT_PICO_GET_KEYMAP = 0x23
 
     // 0x83 ACK status codes
     const val ACK_OK = 0x00
@@ -85,6 +102,17 @@ object BridgeProtocol {
     const val TLM_CFG_WR_ESC_SHIFT = 3
     const val TLM_CFG_WL_SIGN_NEG = 1 shl 5
     const val TLM_CFG_WR_SIGN_NEG = 1 shl 6
+    const val TLM_CFG_PICO_BT_ONLINE = 1 shl 7
+
+    // 0x86 guard_flags bitmasks
+    const val GUARD_PITCH_OK = 1 shl 0
+    const val GUARD_ROLL_OK = 1 shl 1
+    const val GUARD_GYRO_OK = 1 shl 2
+    const val GUARD_V_EST_OK = 1 shl 3
+    const val GUARD_HIP_NOM_OK = 1 shl 4
+    const val GUARD_STAGGER_OK = 1 shl 5
+    const val GUARD_HIP_DIFF_TRIPPED = 1 shl 6
+    const val GUARD_GIMBAL_HOLD_ACTIVE = 1 shl 7
 
     // 0x84 bridge_flags bitmasks
     const val BRIDGE_FLAG_BT_CONNECTED = 1 shl 0
@@ -120,11 +148,14 @@ object BridgeProtocol {
         MSG_CMD_UP -> SIZE_CMD_UP
         MSG_APP_CMD_UP -> SIZE_APP_CMD_UP
         MSG_APP_HELLO -> SIZE_APP_HELLO
+        MSG_KEYMAP_CFG_UP -> SIZE_KEYMAP_CFG
         MSG_FEEDBACK_DOWN -> SIZE_FEEDBACK_DOWN
         MSG_TELEMETRY_DOWN -> SIZE_TELEMETRY_DOWN
         MSG_ACK_DOWN -> SIZE_ACK_DOWN
         MSG_BRIDGE_STATUS_DOWN -> SIZE_BRIDGE_STATUS_DOWN
         MSG_CLI_RX_DOWN -> SIZE_CLI_RX_DOWN
+        MSG_TELEMETRY_EXT_DOWN -> SIZE_TELEMETRY_EXT_DOWN
+        MSG_KEYMAP_CFG_DOWN -> SIZE_KEYMAP_CFG_DOWN
         else -> 0
     }
 
@@ -218,6 +249,7 @@ object BridgeProtocol {
         else -> "未知应答状态 ($status)"
     }
 
+    @Suppress("DEPRECATION")
     fun cmdName(cmdId: Int): String = when (cmdId) {
         ACT_EMERGENCY_STOP -> "紧急停机"
         ACT_PING_SENSORS -> "总线零增益体检"
@@ -233,9 +265,13 @@ object BridgeProtocol {
         ACT_ARM_TELEOP -> "切换遥控解锁状态"
         ACT_TIMED_RUN -> "吊架定时平衡试运行"
         ACT_RUN_BENCHMARK -> "Cortex-M7 推理基准测试"
+        ACT_SET_STANDUP_MODE -> "切换起身模式 / 云台保持"
+        ACT_TRIGGER_RECOVERY -> "触发 360° 倒地自扶正"
+        ACT_SET_CHASSIS_MODE -> "切换底盘运动模态"
         ACT_PICO_RUMBLE_LED_TEST -> "手柄灯条与震动测试"
         ACT_PICO_LOCK_DS5_MAC -> "手柄蓝牙 MAC 白名单绑定"
         ACT_PICO_FORGET_BT_KEYS -> "清除 Pico 蓝牙配对密钥"
+        ACT_PICO_GET_KEYMAP -> "读取 Pico 当前键位配置"
         else -> "指令 0x${cmdId.toString(16).uppercase()}"
     }
 
@@ -245,10 +281,10 @@ object BridgeProtocol {
         if ((raw[offset + 2].toInt() and 0xFF) != MSG_TELEMETRY_DOWN) return null
 
         val buf = ByteBuffer.wrap(raw, offset, SIZE_TELEMETRY_DOWN).order(ByteOrder.LITTLE_ENDIAN)
-        val wireCrc = buf.getShort(SIZE_TELEMETRY_DOWN - 2).toInt() and 0xFFFF
+        val wireCrc = buf.getShort(offset + SIZE_TELEMETRY_DOWN - 2).toInt() and 0xFFFF
         if (wireCrc != crc16Ccitt(raw, offset, SIZE_TELEMETRY_DOWN - 2)) return null
 
-        buf.position(3)
+        buf.position(offset + 3)
         val seq = buf.get().toInt() and 0xFF
         val uptimeMs = buf.int.toLong() and 0xFFFFFFFFL
         val rlMode = buf.get().toInt() and 0xFF
@@ -353,10 +389,10 @@ object BridgeProtocol {
         if ((raw[offset + 2].toInt() and 0xFF) != MSG_ACK_DOWN) return null
 
         val buf = ByteBuffer.wrap(raw, offset, SIZE_ACK_DOWN).order(ByteOrder.LITTLE_ENDIAN)
-        val wireCrc = buf.getShort(SIZE_ACK_DOWN - 2).toInt() and 0xFFFF
+        val wireCrc = buf.getShort(offset + SIZE_ACK_DOWN - 2).toInt() and 0xFFFF
         if (wireCrc != crc16Ccitt(raw, offset, SIZE_ACK_DOWN - 2)) return null
 
-        buf.position(3)
+        buf.position(offset + 3)
         val seq = buf.get().toInt() and 0xFF
         val cmdId = buf.get().toInt() and 0xFF
         val status = buf.get().toInt() and 0xFF
@@ -371,10 +407,10 @@ object BridgeProtocol {
         if ((raw[offset + 2].toInt() and 0xFF) != MSG_BRIDGE_STATUS_DOWN) return null
 
         val buf = ByteBuffer.wrap(raw, offset, SIZE_BRIDGE_STATUS_DOWN).order(ByteOrder.LITTLE_ENDIAN)
-        val wireCrc = buf.getShort(SIZE_BRIDGE_STATUS_DOWN - 2).toInt() and 0xFFFF
+        val wireCrc = buf.getShort(offset + SIZE_BRIDGE_STATUS_DOWN - 2).toInt() and 0xFFFF
         if (wireCrc != crc16Ccitt(raw, offset, SIZE_BRIDGE_STATUS_DOWN - 2)) return null
 
-        buf.position(3)
+        buf.position(offset + 3)
         val seq = buf.get().toInt() and 0xFF
         val picoUptimeMs = buf.int.toLong() and 0xFFFFFFFFL
         val bridgeFlags = buf.get().toInt() and 0xFF
@@ -414,11 +450,173 @@ object BridgeProtocol {
             uartTxFramesLo = uartTxLo
         )
     }
+
+    fun decodeTelemetryExt(raw: ByteArray, offset: Int = 0): TelemetryExtFrame? {
+        if (raw.size - offset < SIZE_TELEMETRY_EXT_DOWN) return null
+        if (raw[offset] != SOF0 || raw[offset + 1] != SOF1) return null
+        if ((raw[offset + 2].toInt() and 0xFF) != MSG_TELEMETRY_EXT_DOWN) return null
+
+        val buf = ByteBuffer.wrap(raw, offset, SIZE_TELEMETRY_EXT_DOWN).order(ByteOrder.LITTLE_ENDIAN)
+        val wireCrc = buf.getShort(offset + SIZE_TELEMETRY_EXT_DOWN - 2).toInt() and 0xFFFF
+        if (wireCrc != crc16Ccitt(raw, offset, SIZE_TELEMETRY_EXT_DOWN - 2)) return null
+
+        buf.position(offset + 3)
+        val seq = buf.get().toInt() and 0xFF
+        val uptimeMs = buf.int.toLong() and 0xFFFFFFFFL
+        val dqHipRadS = FloatArray(4) { buf.short * 0.001f }
+        val qHipTargetRad = FloatArray(4) { buf.short * 0.001f }
+        val hipTempC = IntArray(4) { buf.get().toInt() and 0xFF }
+        val wheelTempC = IntArray(2) { buf.get().toInt() and 0xFF }
+        val hipFaultState = IntArray(4) { buf.get().toInt() and 0xFF }
+        val gimbalYawRad = buf.short * 0.001f
+        val gimbalPitchRad = buf.short * 0.001f
+        val gimbalDyawRadS = buf.short * 0.001f
+        val gimbalDpitchRadS = buf.short * 0.001f
+        val gimbalTauNm = FloatArray(2) { buf.short * 0.01f }
+        val headImuRpyDeg = FloatArray(3) { buf.short * 0.01f }
+        val rlAction = FloatArray(6) { buf.short / 16384f }
+        val l0M = FloatArray(2) { buf.short * 0.001f }
+        val vEstMps = buf.short * 0.001f
+        val staggerMm = buf.short * 0.1f
+        val batteryV = (buf.short.toInt() and 0xFFFF) * 0.001f
+        val busCurrentA = buf.short * 0.01f
+        val handoffDwellMs = buf.short.toInt() and 0xFFFF
+        val standupMode = buf.get().toInt() and 0xFF
+        val standupPhase = buf.get().toInt() and 0xFF
+        val chassisMode = buf.get().toInt() and 0xFF
+        val blendWeightPct = buf.get().toInt() and 0xFF
+        val guardFlags = buf.get().toInt() and 0xFF
+        val activeKeymapId = buf.get().toInt() and 0xFF
+        val activeKeymapHash = buf.short.toInt() and 0xFFFF
+
+        return TelemetryExtFrame(
+            seq = seq,
+            uptimeMs = uptimeMs,
+            dqHipRadS = dqHipRadS,
+            qHipTargetRad = qHipTargetRad,
+            hipTempC = hipTempC,
+            wheelTempC = wheelTempC,
+            hipFaultState = hipFaultState,
+            gimbalYawRad = gimbalYawRad,
+            gimbalPitchRad = gimbalPitchRad,
+            gimbalDyawRadS = gimbalDyawRadS,
+            gimbalDpitchRadS = gimbalDpitchRadS,
+            gimbalTauNm = gimbalTauNm,
+            headImuRpyDeg = headImuRpyDeg,
+            rlAction = rlAction,
+            l0M = l0M,
+            vEstMps = vEstMps,
+            staggerMm = staggerMm,
+            batteryV = batteryV,
+            busCurrentA = busCurrentA,
+            handoffDwellMs = handoffDwellMs,
+            standupMode = standupMode,
+            standupPhase = standupPhase,
+            chassisMode = chassisMode,
+            blendWeightPct = blendWeightPct,
+            guardFlags = guardFlags,
+            activeKeymapId = activeKeymapId,
+            activeKeymapHash = activeKeymapHash
+        )
+    }
+
+    fun decodeKeymapConfigDown(raw: ByteArray, offset: Int = 0): KeymapWirePayload? {
+        if (raw.size - offset < SIZE_KEYMAP_CFG_DOWN) return null
+        if (raw[offset] != SOF0 || raw[offset + 1] != SOF1) return null
+        if ((raw[offset + 2].toInt() and 0xFF) != MSG_KEYMAP_CFG_DOWN) return null
+
+        val buf = ByteBuffer.wrap(raw, offset, SIZE_KEYMAP_CFG_DOWN).order(ByteOrder.LITTLE_ENDIAN)
+        val wireCrc = buf.getShort(offset + SIZE_KEYMAP_CFG_DOWN - 2).toInt() and 0xFFFF
+        if (wireCrc != crc16Ccitt(raw, offset, SIZE_KEYMAP_CFG_DOWN - 2)) return null
+
+        val seq = raw[offset + 3].toInt() and 0xFF
+        val payload64 = raw.copyOfRange(offset, offset + SIZE_KEYMAP_CFG_DOWN)
+        return KeymapWirePayload(seq = seq, payload64 = payload64)
+    }
+}
+
+enum class StandupMode(val id: Int, val code: String, val label: String, val desc: String) {
+    LQR_TO_RL_WALK(0, "lqr_to_rl_walk", "LQR->RL 融合 v5", "1.15s LQR起立 -> 0.30s稳态门控 -> 0.20s切v5行走"),
+    RL_UNIFIED(1, "rl_unified", "RL 一体起身 v6", "v6 收腿蹲姿端到端起身与平衡行走 (145D)"),
+    LQR_HEADLESS(2, "lqr_headless", "无头底盘 LQR->RL", "裸底盘 14.07kg 专用 LQR+VMC 起身"),
+    RL_UNIFIED_HEADLESS(3, "rl_unified_headless", "无头底盘 RL v6", "裸底盘固定云台观测 [0,1,0,0] v6 策略"),
+    RECOVERY_360_0N(4, "recovery_360_0n", "360° 自扶正 0N", "无气弹簧全姿态倒地自主恢复 (v6.3)"),
+    RECOVERY_360_250N(5, "recovery_360_250n", "360° 自扶正 250N", "250N 气弹簧辅助全姿态倒地恢复 (v6.3)");
+
+    companion object {
+        fun fromId(id: Int): StandupMode = entries.firstOrNull { it.id == id } ?: LQR_TO_RL_WALK
+    }
+}
+
+enum class StandupPhase(val id: Int, val label: String) {
+    IDLE(0, "IDLE"),
+    RAMP(1, "RAMP"),
+    GATE_HOLD(2, "GATE HOLD"),
+    BLEND(3, "BLEND"),
+    RL_ACTIVE(4, "RL ACTIVE"),
+    RECOVERY(5, "RECOVERY"),
+    FAULT(6, "FAULT");
+
+    companion object {
+        fun fromId(id: Int): StandupPhase = entries.firstOrNull { it.id == id } ?: IDLE
+    }
+}
+
+enum class ChassisMode(val id: Int, val label: String) {
+    FOLLOW(0, "底盘跟随"),
+    SPIN(1, "小陀螺"),
+    INDEPENDENT(2, "分离独立"),
+    CROUCH(3, "低姿过洞");
+
+    companion object {
+        fun fromId(id: Int): ChassisMode = entries.firstOrNull { it.id == id } ?: FOLLOW
+    }
 }
 
 sealed interface ParsedDownlinkFrame
 
 data class TerminalChunk(val seq: Int, val bytes: ByteArray) : ParsedDownlinkFrame
+
+data class KeymapWirePayload(val seq: Int, val payload64: ByteArray) : ParsedDownlinkFrame
+
+data class TelemetryExtFrame(
+    val seq: Int = 0,
+    val uptimeMs: Long = 0L,
+    val dqHipRadS: FloatArray = FloatArray(4),
+    val qHipTargetRad: FloatArray = FloatArray(4),
+    val hipTempC: IntArray = IntArray(4),
+    val wheelTempC: IntArray = IntArray(2),
+    val hipFaultState: IntArray = IntArray(4),
+    val gimbalYawRad: Float = 0f,
+    val gimbalPitchRad: Float = 0f,
+    val gimbalDyawRadS: Float = 0f,
+    val gimbalDpitchRadS: Float = 0f,
+    val gimbalTauNm: FloatArray = FloatArray(2),
+    val headImuRpyDeg: FloatArray = FloatArray(3),
+    val rlAction: FloatArray = FloatArray(6),
+    val l0M: FloatArray = FloatArray(2),
+    val vEstMps: Float = 0f,
+    val staggerMm: Float = 0f,
+    val batteryV: Float = 0f,
+    val busCurrentA: Float = 0f,
+    val handoffDwellMs: Int = 0,
+    val standupMode: Int = 0,
+    val standupPhase: Int = 0,
+    val chassisMode: Int = 0,
+    val blendWeightPct: Int = 0,
+    val guardFlags: Int = 0,
+    val activeKeymapId: Int = 0,
+    val activeKeymapHash: Int = 0
+) : ParsedDownlinkFrame {
+    val isPitchGateOk: Boolean get() = (guardFlags and BridgeProtocol.GUARD_PITCH_OK) != 0
+    val isRollGateOk: Boolean get() = (guardFlags and BridgeProtocol.GUARD_ROLL_OK) != 0
+    val isGyroGateOk: Boolean get() = (guardFlags and BridgeProtocol.GUARD_GYRO_OK) != 0
+    val isVelGateOk: Boolean get() = (guardFlags and BridgeProtocol.GUARD_V_EST_OK) != 0
+    val isHipNomGateOk: Boolean get() = (guardFlags and BridgeProtocol.GUARD_HIP_NOM_OK) != 0
+    val isStaggerGateOk: Boolean get() = (guardFlags and BridgeProtocol.GUARD_STAGGER_OK) != 0
+    val isHipDiffGuardTripped: Boolean get() = (guardFlags and BridgeProtocol.GUARD_HIP_DIFF_TRIPPED) != 0
+    val isGimbalHoldActive: Boolean get() = (guardFlags and BridgeProtocol.GUARD_GIMBAL_HOLD_ACTIVE) != 0
+}
 
 data class TelemetryFrame(
     val seq: Int = 0,
@@ -587,7 +785,9 @@ class StreamFrameParser {
             val isDownlink = msgType == BridgeProtocol.MSG_TELEMETRY_DOWN ||
                 msgType == BridgeProtocol.MSG_ACK_DOWN ||
                 msgType == BridgeProtocol.MSG_BRIDGE_STATUS_DOWN ||
-                msgType == BridgeProtocol.MSG_CLI_RX_DOWN
+                msgType == BridgeProtocol.MSG_CLI_RX_DOWN ||
+                msgType == BridgeProtocol.MSG_TELEMETRY_EXT_DOWN ||
+                msgType == BridgeProtocol.MSG_KEYMAP_CFG_DOWN
             if (!isDownlink || expected <= 0 || expected > buf.size) {
                 crcErrors++
                 resyncFrom(1)
@@ -605,6 +805,8 @@ class StreamFrameParser {
                     if (n > 57 || crc != BridgeProtocol.crc16Ccitt(buf, 0, 62)) null
                     else TerminalChunk(buf[3].toInt() and 255, buf.copyOfRange(5, 5 + n))
                 }
+                BridgeProtocol.MSG_TELEMETRY_EXT_DOWN -> BridgeProtocol.decodeTelemetryExt(buf, 0)
+                BridgeProtocol.MSG_KEYMAP_CFG_DOWN -> BridgeProtocol.decodeKeymapConfigDown(buf, 0)
                 else -> null
             }
             if (frame == null) {

@@ -25,6 +25,7 @@ static struct udp_pcb* g_udp_pcb = NULL;
 static udp_subscriber_t g_subs[WIFI_MAX_SUBSCRIBERS];
 static wifi_app_cmd_cb_t g_on_cmd = NULL;
 static wifi_app_hello_cb_t g_on_hello = NULL;
+static wifi_keymap_cfg_cb_t g_on_keymap = NULL;
 static bool g_ap_up = false;
 
 static dhcp_entry_t g_dhcp_entries[8] = {
@@ -85,7 +86,7 @@ static void on_udp_recv(void* arg, struct udp_pcb* pcb, struct pbuf* p, const ip
   (void)pcb;
   if (p == NULL) return;
 
-  uint8_t buf[128];
+  uint8_t buf[160];
   const uint16_t copy_len = p->tot_len < sizeof(buf) ? p->tot_len : (uint16_t)sizeof(buf);
   pbuf_copy_partial(p, buf, copy_len, 0);
   pbuf_free(p);
@@ -126,14 +127,24 @@ static void on_udp_recv(void* arg, struct udp_pcb* pcb, struct pbuf* p, const ip
     if (g_on_cmd != NULL) {
       g_on_cmd(&cmd);
     }
+  } else if (msg_type == DS5_MSG_KEYMAP_CFG_UP) {
+    if (addr != NULL) {
+      touch_subscriber(addr, port, now_ms);
+    }
+    ds5_keymap_frame_t cfg;
+    memcpy(&cfg, buf, sizeof(cfg));
+    if (g_on_keymap != NULL) {
+      g_on_keymap(&cfg);
+    }
   }
 }
 
 bool wifi_udp_bridge_init(const char* ssid, const char* password, wifi_app_cmd_cb_t on_cmd,
-                          wifi_app_hello_cb_t on_hello) {
+                          wifi_app_hello_cb_t on_hello, wifi_keymap_cfg_cb_t on_keymap) {
   memset(g_subs, 0, sizeof(g_subs));
   g_on_cmd = on_cmd;
   g_on_hello = on_hello;
+  g_on_keymap = on_keymap;
 
   cyw43_arch_enable_ap_mode(ssid, password, CYW43_AUTH_WPA2_AES_PSK);
 

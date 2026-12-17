@@ -6,15 +6,23 @@ import android.net.Uri
 import androidx.core.content.FileProvider
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
+import com.mc02.balance.keymap.ConflictSeverity
+import com.mc02.balance.keymap.GamepadProfile
+import com.mc02.balance.keymap.KeymapRepository
 import com.mc02.balance.kinematics.ClosedChainLegPose
-import com.mc02.balance.kinematics.ImuAxisSolver
-import com.mc02.balance.kinematics.TwoPoseSolveResult
 import com.mc02.balance.kinematics.WheelLegKinematics
 import com.mc02.balance.protocol.AckFrame
 import com.mc02.balance.protocol.BridgeProtocol
 import com.mc02.balance.protocol.BridgeStatusFrame
+import com.mc02.balance.protocol.ChassisMode
+import com.mc02.balance.protocol.KeymapWirePayload
 import com.mc02.balance.protocol.ParsedDownlinkFrame
+import com.mc02.balance.protocol.StandupMode
+import com.mc02.balance.protocol.StandupPhase
+import com.mc02.balance.protocol.TelemetryExtFrame
 import com.mc02.balance.protocol.TelemetryFrame
+import com.mc02.balance.protocol.TerminalChunk
+import com.mc02.balance.recording.RecordingForegroundService
 import com.mc02.balance.transport.BleDiscoveredDevice
 import com.mc02.balance.transport.BleGattTransport
 import com.mc02.balance.transport.DemoSimulatorTransport
@@ -32,7 +40,6 @@ import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import java.io.File
 import java.util.concurrent.atomic.AtomicInteger
-import kotlin.math.roundToInt
 
 data class ScopeSample(
     val timeSec: Float,
@@ -51,7 +58,11 @@ data class ScopeSample(
     val dqWheelL: Float,
     val dqWheelR: Float,
     val tauWheelL: Float,
-    val tauWheelR: Float
+    val tauWheelR: Float,
+    val gimbalYawDeg: Float = 0f,
+    val gimbalPitchDeg: Float = 0f,
+    val vEstMps: Float = 0f,
+    val inferLastUs: Float = 0f
 )
 
 data class BenchmarkResultUi(
@@ -70,30 +81,41 @@ data class BalanceUiState(
     val telemetryHz: Int = 0,
     val rxTelemetryCount: Long = 0L,
     val lastTelemetryRxMs: Long? = null,
+    val lastTelemetryEpochMs: Long = 0L,
     val isTelemetryStale: Boolean = false,
     val telemetry: TelemetryFrame = TelemetryFrame(),
+    val telemetryExt: TelemetryExtFrame = TelemetryExtFrame(),
+    val hasTelemetryExt: Boolean = false,
     val bridgeStatus: BridgeStatusFrame = BridgeStatusFrame(),
     val leftLegPose: ClosedChainLegPose = WheelLegKinematics.solveLeft(0.425f, -0.225f),
     val rightLegPose: ClosedChainLegPose = WheelLegKinematics.solveRight(0.425f, -0.225f),
-    val hipOffsetsMrad: IntArray = IntArray(4) {
-        (BridgeProtocol.PRESET_HIP_OFFSETS_RAD[it] * 1000f).roundToInt()
-    },
     val lastAckBanner: String = "",
     val lastAckSuccess: Boolean = true,
     val lastAckTimestamp: String = "",
     val ackBannerVisible: Boolean = false,
-    val pose1LevelSensorAcc: FloatArray? = null,
-    val pose2NoseDownSensorAcc: FloatArray? = null,
-    val imuSolveResult: TwoPoseSolveResult? = null,
     val scopePaused: Boolean = false,
     val scopeSamples: List<ScopeSample> = emptyList(),
     val benchmarkResult: BenchmarkResultUi? = null,
     val teleopMaxVx: Float = 1.2f,
     val teleopMaxWz: Float = 2.5f,
-    val teleopMaxDz: Float = 0.04f
+    val teleopMaxDz: Float = 0.04f,
+    val selectedStandupMode: StandupMode = StandupMode.LQR_TO_RL_WALK,
+    val gimbalHoldEnabled: Boolean = true,
+    val selectedChassisMode: ChassisMode = ChassisMode.FOLLOW,
+    val keymapSyncStatus: String = "未同步",
+    val lastPicoKeymapHash: Int? = null
 ) {
     val hasFreshTelemetry get() = linkConnected && lastTelemetryRxMs != null && !isTelemetryStale
     val feedbackWait get() = BusMonitor.waitingFor(hasFreshTelemetry, telemetry)
+    val hipDiffLeftRad: Float get() = telemetry.qHipRad[0] - telemetry.qHipRad[1]
+    val hipDiffRightRad: Float get() = telemetry.qHipRad[2] - telemetry.qHipRad[3]
+    val activeStandupMode: StandupMode
+        get() = if (hasTelemetryExt) StandupMode.fromId(telemetryExt.standupMode) else selectedStandupMode
+    val activeStandupPhase: StandupPhase
+        get() = StandupPhase.fromId(telemetryExt.standupPhase)
+    val activeChassisMode: ChassisMode
+        get() = if (hasTelemetryExt) ChassisMode.fromId(telemetryExt.chassisMode) else selectedChassisMode
+    val busPowerW: Float get() = telemetryExt.batteryV * telemetryExt.busCurrentA
 }
 
 class BalanceViewModel(application: Application) : AndroidViewModel(application), TransportListener {
@@ -101,19 +123,6 @@ class BalanceViewModel(application: Application) : AndroidViewModel(application)
         const val MAX_SCOPE_SAMPLES = 240
         private const val PREFS_NAME = "mc02_prefs"
         private const val KEY_THEME_MODE = "theme_mode"
-
-        /** Commands the MCU rejects with ACK_ERR_ARMED; blocked locally too while telemetry reports ARMED. */
-        private val ARMED_INTERLOCKED_CMDS = setOf(
-            BridgeProtocol.ACT_CALIBRATE_IMU,
-            BridgeProtocol.ACT_SET_IMU_AXIS_MAP,
-            BridgeProtocol.ACT_ZERO_HIPS_NOMINAL,
-            BridgeProtocol.ACT_ZERO_HIPS_PRESET,
-            BridgeProtocol.ACT_SET_HIP_ZERO_CUSTOM,
-            BridgeProtocol.ACT_SET_WHEEL_MAP,
-            BridgeProtocol.ACT_SET_MODEL_AND_MIT,
-            BridgeProtocol.ACT_TIMED_RUN,
-            BridgeProtocol.ACT_RUN_BENCHMARK
-        )
     }
 
     private val prefs = application.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
@@ -124,6 +133,10 @@ class BalanceViewModel(application: Application) : AndroidViewModel(application)
     val uiState: StateFlow<BalanceUiState> = _uiState.asStateFlow()
 
     val diagnostics = DiagnosticLog(application.noBackupFilesDir)
+    val keymapRepository = KeymapRepository(application)
+    val keymapProfiles: StateFlow<List<GamepadProfile>> = keymapRepository.profiles
+    val activeKeymapProfile: StateFlow<GamepadProfile> = keymapRepository.activeProfile
+
     private val wifiTransport = WifiUdpTransport(application, this)
     private val bleTransport = BleGattTransport(application, this)
     private val simTransport = DemoSimulatorTransport(this)
@@ -139,6 +152,13 @@ class BalanceViewModel(application: Application) : AndroidViewModel(application)
     private var scopeDecimator = 0
 
     init {
+        diagnostics.recorder.onSessionStateChanged = { sessionId ->
+            if (sessionId != null) {
+                RecordingForegroundService.start(application, sessionId)
+            } else {
+                RecordingForegroundService.stop(application)
+            }
+        }
         // Measure live incoming 0x82 telemetry Hz once per second & monitor 500 ms link staleness
         viewModelScope.launch(Dispatchers.Default) {
             var tick = 0
@@ -195,23 +215,14 @@ class BalanceViewModel(application: Application) : AndroidViewModel(application)
     @Synchronized override fun onDownlinkFrame(frame: ParsedDownlinkFrame) {
         diagnostics.receive(frame)
         when (frame) {
-            is com.mc02.balance.protocol.TerminalChunk -> Unit
+            is TerminalChunk -> Unit
             is TelemetryFrame -> {
                 val rxMs = android.os.SystemClock.elapsedRealtime()
                 rxWindowCount.incrementAndGet()
                 val nowMs = System.currentTimeMillis()
                 val leftPose = WheelLegKinematics.solveLeft(frame.qHipRad[0], frame.qHipRad[1])
                 val rightPose = WheelLegKinematics.solveRight(frame.qHipRad[2], frame.qHipRad[3])
-
-                // Derive current hip zero offsets from p_raw - sgn * q_hip when motors are online
-                val hipSigns = intArrayOf(-1, -1, 1, 1)
-                val derivedOffsets = _uiState.value.hipOffsetsMrad.copyOf()
-                for (i in 0..3) {
-                    if (frame.isHipMotorOnline(i)) {
-                        val offRad = frame.pHipRawRad[i] - hipSigns[i] * frame.qHipRad[i]
-                        derivedOffsets[i] = (offRad * 1000f).roundToInt()
-                    }
-                }
+                diagnostics.updateKinematics(leftPose, rightPose)
 
                 // Append to oscilloscope buffer at 25 Hz (every 2nd 50 Hz packet) -> ~10 s window
                 var updatedScope: List<ScopeSample>? = null
@@ -219,6 +230,7 @@ class BalanceViewModel(application: Application) : AndroidViewModel(application)
                     scopeDecimator++
                     if ((scopeDecimator and 1) == 0) {
                         val tSec = (nowMs - scopeStartMs) * 0.001f
+                        val ext = _uiState.value.telemetryExt
                         val sample = ScopeSample(
                             timeSec = tSec,
                             rollDeg = frame.rollDeg,
@@ -236,7 +248,11 @@ class BalanceViewModel(application: Application) : AndroidViewModel(application)
                             dqWheelL = frame.dqWheelRadS[0],
                             dqWheelR = frame.dqWheelRadS[1],
                             tauWheelL = frame.tauWheelNm[0],
-                            tauWheelR = frame.tauWheelNm[1]
+                            tauWheelR = frame.tauWheelNm[1],
+                            gimbalYawDeg = Math.toDegrees(ext.gimbalYawRad.toDouble()).toFloat(),
+                            gimbalPitchDeg = Math.toDegrees(ext.gimbalPitchRad.toDouble()).toFloat(),
+                            vEstMps = ext.vEstMps,
+                            inferLastUs = frame.inferLastUs.toFloat()
                         )
                         synchronized(scopeLock) {
                             if (scopeRing.size >= MAX_SCOPE_SAMPLES) {
@@ -253,12 +269,26 @@ class BalanceViewModel(application: Application) : AndroidViewModel(application)
                         linkConnected = true,
                         rxTelemetryCount = prev.rxTelemetryCount + 1L,
                         lastTelemetryRxMs = rxMs,
+                        lastTelemetryEpochMs = nowMs,
                         isTelemetryStale = false,
                         telemetry = frame,
                         leftLegPose = leftPose,
                         rightLegPose = rightPose,
-                        hipOffsetsMrad = derivedOffsets,
                         scopeSamples = updatedScope ?: prev.scopeSamples
+                    )
+                }
+            }
+
+            is TelemetryExtFrame -> {
+                _uiState.update { prev ->
+                    prev.copy(
+                        linkConnected = true,
+                        telemetryExt = frame,
+                        hasTelemetryExt = true,
+                        selectedStandupMode = StandupMode.fromId(frame.standupMode),
+                        selectedChassisMode = ChassisMode.fromId(frame.chassisMode),
+                        gimbalHoldEnabled = frame.isGimbalHoldActive,
+                        lastPicoKeymapHash = frame.activeKeymapHash
                     )
                 }
             }
@@ -272,6 +302,33 @@ class BalanceViewModel(application: Application) : AndroidViewModel(application)
                 }
             }
 
+            is KeymapWirePayload -> {
+                val matched = keymapRepository.matchOrImportWireFrame(frame.payload64)
+                val wireHash = (frame.payload64[54].toInt() and 0xFF) or
+                    ((frame.payload64[55].toInt() and 0xFF) shl 8)
+                val hashHex = wireHash.toString(16).uppercase().padStart(4, '0')
+                _uiState.update { prev ->
+                    if (matched != null) {
+                        prev.copy(
+                            keymapSyncStatus = "已同步: ${matched.name} (#$hashHex)",
+                            lastPicoKeymapHash = wireHash,
+                            lastAckBanner = "[键位同步] 已同步「${matched.name}」(#$hashHex)",
+                            lastAckSuccess = true,
+                            lastAckTimestamp = nowHms(),
+                            ackBannerVisible = true
+                        )
+                    } else {
+                        prev.copy(
+                            keymapSyncStatus = "键位帧校验失败",
+                            lastAckBanner = "[键位同步] 收到无效键位帧",
+                            lastAckSuccess = false,
+                            lastAckTimestamp = nowHms(),
+                            ackBannerVisible = true
+                        )
+                    }
+                }
+            }
+
             is AckFrame -> handleAckFrame(frame)
         }
     }
@@ -281,10 +338,6 @@ class BalanceViewModel(application: Application) : AndroidViewModel(application)
         val statusMsg = BridgeProtocol.ackStatusMessage(ack.status)
         val banner = if (ack.isOk) {
             when (ack.cmdId) {
-                BridgeProtocol.ACT_ZERO_HIPS_NOMINAL,
-                BridgeProtocol.ACT_ZERO_HIPS_PRESET,
-                BridgeProtocol.ACT_SET_HIP_ZERO_CUSTOM ->
-                    "[$cmdLabel] 成功: off=[${ack.resultI16.joinToString(", ")}] mrad"
                 BridgeProtocol.ACT_RUN_BENCHMARK ->
                     "[$cmdLabel] min=${ack.resultI16[0]}µs avg=${ack.resultI16[1]}µs max=${ack.resultI16[2]}µs (${ack.resultI16[3]}次)"
                 else -> "[$cmdLabel] $statusMsg"
@@ -305,23 +358,12 @@ class BalanceViewModel(application: Application) : AndroidViewModel(application)
             } else {
                 prev.benchmarkResult
             }
-            val newOffsets = if (ack.isOk && (
-                    ack.cmdId == BridgeProtocol.ACT_ZERO_HIPS_NOMINAL ||
-                        ack.cmdId == BridgeProtocol.ACT_ZERO_HIPS_PRESET ||
-                        ack.cmdId == BridgeProtocol.ACT_SET_HIP_ZERO_CUSTOM
-                    )
-            ) {
-                ack.resultI16.copyOf()
-            } else {
-                prev.hipOffsetsMrad
-            }
             prev.copy(
                 lastAckBanner = banner,
                 lastAckSuccess = ack.isOk,
                 lastAckTimestamp = nowHms(),
                 ackBannerVisible = true,
-                benchmarkResult = newBench,
-                hipOffsetsMrad = newOffsets
+                benchmarkResult = newBench
             )
         }
     }
@@ -418,6 +460,7 @@ class BalanceViewModel(application: Application) : AndroidViewModel(application)
     }
 
     override fun onCleared() {
+        RecordingForegroundService.stop(getApplication())
         disconnectAllInternal()
         diagnostics.close()
         super.onCleared()
@@ -450,35 +493,6 @@ class BalanceViewModel(application: Application) : AndroidViewModel(application)
         argI16: IntArray = IntArray(4),
         argF32: FloatArray = FloatArray(3)
     ) {
-        // Defense-in-depth ARMED interlock: mirror the MCU-side ACK_ERR_ARMED command set so
-        // calibration / policy-switch writes are never even transmitted while the chassis is armed.
-        // The firmware interlock remains authoritative; E-STOP never passes through this path.
-        val snapshot = _uiState.value
-        if (cmdId in ARMED_INTERLOCKED_CMDS && snapshot.linkConnected && snapshot.telemetry.isArmed) {
-            _uiState.update {
-                it.copy(
-                    lastAckBanner = "[${BridgeProtocol.cmdName(cmdId)}] 已在本机拦截: " +
-                        BridgeProtocol.ackStatusMessage(BridgeProtocol.ACK_ERR_ARMED),
-                    lastAckSuccess = false,
-                    lastAckTimestamp = nowHms(),
-                    ackBannerVisible = true
-                )
-            }
-            return
-        }
-        if (BusMonitor.requiresFeedback(cmdId, argU8)) {
-            val waiting = BusMonitor.waitingFor(
-                BusMonitor.fresh(snapshot.linkConnected, snapshot.lastTelemetryRxMs,
-                    android.os.SystemClock.elapsedRealtime()), snapshot.telemetry
-            )
-            if (waiting.isNotEmpty()) {
-                val text = "[${BridgeProtocol.cmdName(cmdId)}] WAIT：${waiting.joinToString("、")}"
-                diagnostics.blocked(text)
-                _uiState.update { it.copy(lastAckBanner = text, lastAckSuccess = false,
-                    lastAckTimestamp = nowHms(), ackBannerVisible = true) }
-                return
-            }
-        }
         val raw = BridgeProtocol.encodeAppCommand(
             seq = cmdSeq.getAndIncrement(),
             cmdId = cmdId,
@@ -506,33 +520,69 @@ class BalanceViewModel(application: Application) : AndroidViewModel(application)
         }
     }
 
-    fun calibrateImuStationary() = sendAppCommand(BridgeProtocol.ACT_CALIBRATE_IMU)
+    // ---- RL v3 Controls ----
 
-    fun applyImuAxisCode(code: Int) =
-        sendAppCommand(BridgeProtocol.ACT_SET_IMU_AXIS_MAP, argU8 = code.coerceIn(0, 47))
-
-    fun captureImuPose1Level() {
-        val t = _uiState.value.telemetry
-        val sensorAcc = ImuAxisSolver.unmapBodyAccToSensor(t.accMps2, t.imuAxisCode)
-        _uiState.update {
-            it.copy(
-                pose1LevelSensorAcc = sensorAcc,
-                imuSolveResult = null,
-                lastAckBanner = "已采样姿态 1（水平直立）: sensor=[%.2f, %.2f, %.2f] m/s²"
-                    .format(sensorAcc[0], sensorAcc[1], sensorAcc[2]),
-                lastAckSuccess = true,
-                lastAckTimestamp = nowHms(),
-                ackBannerVisible = true
-            )
-        }
+    fun applyStandupMode(
+        mode: StandupMode,
+        gimbalHold: Boolean = _uiState.value.gimbalHoldEnabled
+    ) {
+        _uiState.update { it.copy(selectedStandupMode = mode, gimbalHoldEnabled = gimbalHold) }
+        sendAppCommand(
+            cmdId = BridgeProtocol.ACT_SET_STANDUP_MODE,
+            argU8 = mode.id.coerceIn(0, 5),
+            argI16 = intArrayOf(if (gimbalHold) 1 else 0, 0, 0, 0)
+        )
     }
 
-    fun captureImuPose2NoseDownAndSolve() {
-        val pose1 = _uiState.value.pose1LevelSensorAcc
-        if (pose1 == null) {
+    fun setGimbalHold(enabled: Boolean) = applyStandupMode(_uiState.value.activeStandupMode, enabled)
+
+    fun triggerRecovery360(gasSpring250N: Boolean) = sendAppCommand(
+        cmdId = BridgeProtocol.ACT_TRIGGER_RECOVERY,
+        argU8 = if (gasSpring250N) 2 else 1
+    )
+
+    fun cancelRecovery360() = sendAppCommand(
+        cmdId = BridgeProtocol.ACT_TRIGGER_RECOVERY,
+        argU8 = 0
+    )
+
+    fun setChassisMode(mode: ChassisMode) {
+        _uiState.update { it.copy(selectedChassisMode = mode) }
+        sendAppCommand(
+            cmdId = BridgeProtocol.ACT_SET_CHASSIS_MODE,
+            argU8 = mode.id.coerceIn(0, 3)
+        )
+    }
+
+    // ---- Keymap Mapping & Sync ----
+
+    fun selectKeymapProfile(id: String): GamepadProfile? = keymapRepository.selectProfile(id)
+
+    fun cloneKeymapAsCustom(sourceId: String, newName: String): GamepadProfile =
+        keymapRepository.cloneAsCustom(sourceId, newName).also {
+            keymapRepository.selectProfile(it.id)
+        }
+
+    fun saveCustomKeymap(profile: GamepadProfile): GamepadProfile =
+        keymapRepository.saveCustomProfile(profile)
+
+    fun deleteCustomKeymap(id: String): Boolean = keymapRepository.deleteCustomProfile(id)
+
+    fun resetCustomKeymapFromPreset(customId: String, presetId: Int): GamepadProfile? =
+        keymapRepository.resetCustomFromPreset(customId, presetId)
+
+    fun exportKeymapJson(id: String): String? = keymapRepository.exportProfileJson(id)
+
+    fun importKeymapJson(json: String): Result<GamepadProfile> = keymapRepository.importProfileJson(json)
+
+    fun pushActiveKeymapToPico(persistToFlash: Boolean = true) {
+        val active = activeKeymapProfile.value
+        val errors = active.detectConflicts().filter { it.severity == ConflictSeverity.ERROR }
+        if (errors.isNotEmpty()) {
             _uiState.update {
                 it.copy(
-                    lastAckBanner = "请先采集【姿态 1：水平直立】后再采集低头姿态",
+                    keymapSyncStatus = "冲突拦截",
+                    lastAckBanner = "[键位下发] 存在安全冲突，已阻止下发: ${errors.first().message}",
                     lastAckSuccess = false,
                     lastAckTimestamp = nowHms(),
                     ackBannerVisible = true
@@ -540,39 +590,28 @@ class BalanceViewModel(application: Application) : AndroidViewModel(application)
             }
             return
         }
-        val t = _uiState.value.telemetry
-        val sensorAcc2 = ImuAxisSolver.unmapBodyAccToSensor(t.accMps2, t.imuAxisCode)
-        val solved = ImuAxisSolver.solveFromTwoPoses(pose1, sensorAcc2)
-        _uiState.update {
-            it.copy(
-                pose2NoseDownSensorAcc = sensorAcc2,
-                imuSolveResult = solved,
-                lastAckBanner = solved.message,
-                lastAckSuccess = solved.ok,
-                lastAckTimestamp = nowHms(),
-                ackBannerVisible = true
-            )
-        }
+        val toSend = active.copy(persistToFlash = persistToFlash)
+        val wire = toSend.toWireFrame(cmdSeq.getAndIncrement())
+        val hashHex = toSend.computeHash().toString(16).uppercase().padStart(4, '0')
+        _uiState.update { it.copy(keymapSyncStatus = "正在下发「${toSend.name}」(#$hashHex)...") }
+        dispatchRawCommand(wire)
     }
 
-    fun captureHipNominalStandingZero() = sendAppCommand(BridgeProtocol.ACT_ZERO_HIPS_NOMINAL)
+    fun requestPicoKeymap() = sendAppCommand(BridgeProtocol.ACT_PICO_GET_KEYMAP)
 
-    fun applyHipZeroPreset(clearToRaw: Boolean) =
-        sendAppCommand(BridgeProtocol.ACT_ZERO_HIPS_PRESET, argU8 = if (clearToRaw) 1 else 0)
+    // ---- Recording Convenience Controls ----
 
-    fun nudgeHipZeroOffset(hipIdx: Int, deltaMrad: Int) {
-        if (hipIdx !in 0..3) return
-        val next = _uiState.value.hipOffsetsMrad.copyOf()
-        next[hipIdx] = (next[hipIdx] + deltaMrad).coerceIn(-12500, 12500)
-        sendAppCommand(BridgeProtocol.ACT_SET_HIP_ZERO_CUSTOM, argI16 = next)
-    }
+    fun startManualRecording() = diagnostics.startManualRecording(_uiState.value.linkMode.name)
 
-    fun applyWheelMap(leftEscId: Int, rightEscId: Int, leftSign: Int, rightSign: Int) {
-        sendAppCommand(
-            cmdId = BridgeProtocol.ACT_SET_WHEEL_MAP,
-            argI16 = intArrayOf(leftEscId, rightEscId, leftSign, rightSign)
-        )
-    }
+    fun stopManualRecording() = diagnostics.stopManualRecording()
+
+    fun addRecordingMarker(label: String) = diagnostics.addMarker(label)
+
+    fun setAutoRecordEnabled(enabled: Boolean) = diagnostics.setAutoRecord(enabled)
+
+    fun setRecordSimEnabled(enabled: Boolean) = diagnostics.setRecordSim(enabled)
+
+    fun setSlimLogOnly(enabled: Boolean) = diagnostics.setSlimLogOnly(enabled)
 
     fun applyModelAndMitMode(fullVehicleModel: Boolean, pureTorqueMit: Boolean) {
         val bits = (if (fullVehicleModel) 0x01 else 0x00) or (if (pureTorqueMit) 0x02 else 0x00)

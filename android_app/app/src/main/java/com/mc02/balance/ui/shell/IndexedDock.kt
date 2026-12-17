@@ -5,14 +5,18 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
@@ -20,6 +24,9 @@ import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalHapticFeedback
+import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.role
@@ -28,6 +35,7 @@ import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.mc02.balance.ui.components.CalibrationTicks
+import com.mc02.balance.ui.components.Mc02Haptics
 import com.mc02.balance.ui.components.PixelNumeral
 import com.mc02.balance.ui.components.PressInvertIndication
 import com.mc02.balance.ui.components.exposedMatrix
@@ -43,16 +51,15 @@ data class NavTab(
 
 val NAV_TABS: List<NavTab> = listOf(
     NavTab("01", "链路", "LINK"),
-    NavTab("02", "校准", "CAL"),
+    NavTab("02", "键位", "MAP"),
     NavTab("03", "姿态", "POSE"),
     NavTab("04", "示波", "SCOPE"),
-    NavTab("05", "RL", "RL"),
-    NavTab("06", "日志", "LOG"),
-    NavTab("07", "记录", "REC")
+    NavTab("05", "策略", "POLICY"),
+    NavTab("06", "记录", "REC")
 )
 
 /**
- * Portrait 5-column bottom navigation dock with 4.dp [CalibrationTicks] ruler on top,
+ * Portrait 6-column bottom navigation dock with 4.dp [CalibrationTicks] ruler on top,
  * 5x7 dot-matrix [PixelNumeral] indices (3.dp cell = 21.dp height), and CJK labels.
  * Active cell fills solid cobalt with lime pixel numerals and white label.
  */
@@ -65,6 +72,9 @@ fun IndexedDock(
 ) {
     val p = Mc02Theme.palette
     val hairline = Mc02Dimens.hairlineDp()
+    val context = LocalContext.current
+    val view = LocalView.current
+    val haptics = LocalHapticFeedback.current
 
     Column(
         modifier = modifier
@@ -102,7 +112,10 @@ fun IndexedDock(
                         .clickable(
                             interactionSource = interactionSource,
                             indication = PressInvertIndication(p.ink),
-                            onClick = { onSelect(idx) }
+                            onClick = {
+                                Mc02Haptics.tap(context, view, haptics)
+                                onSelect(idx)
+                            }
                         )
                         .padding(vertical = 6.dp),
                     horizontalAlignment = Alignment.CenterHorizontally,
@@ -140,6 +153,9 @@ fun IndexedNavRail(
     val p = Mc02Theme.palette
     val hairline = Mc02Dimens.hairlineDp()
     val railWidth = if (showEnLabel) 96.dp else 72.dp
+    val context = LocalContext.current
+    val view = LocalView.current
+    val haptics = LocalHapticFeedback.current
 
     Row(
         modifier = modifier
@@ -148,65 +164,86 @@ fun IndexedNavRail(
             .background(p.surface)
             .navigationBarsPadding()
     ) {
-        Column(
+        BoxWithConstraints(
             modifier = Modifier
                 .weight(1f)
                 .fillMaxHeight()
-                .exposedMatrix(cols = 1, rows = tabs.size, lineColor = p.matrixLine)
         ) {
-            tabs.forEachIndexed { idx, tab ->
-                val isSelected = currentTab == idx
-                val interactionSource = remember { MutableInteractionSource() }
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .weight(1f)
-                        .background(if (isSelected) p.cobalt else Color.Transparent)
-                        .semantics {
-                            role = Role.Tab
-                            selected = isSelected
-                            contentDescription = "${tab.index} ${tab.label}"
+            val minTabHeight = 56.dp
+            val tabCount = tabs.size.coerceAtLeast(1)
+            val needsScroll = maxHeight < minTabHeight * tabCount
+            val tabHeight = (maxHeight / tabCount).coerceAtLeast(minTabHeight)
+
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .then(
+                        if (needsScroll) {
+                            Modifier.verticalScroll(rememberScrollState())
+                        } else {
+                            Modifier.fillMaxHeight()
                         }
-                        .clickable(
-                            interactionSource = interactionSource,
-                            indication = PressInvertIndication(p.ink),
-                            onClick = { onSelect(idx) }
-                        ),
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    Box(
-                        modifier = Modifier
-                            .width(Mc02Dimens.ActiveBar)
-                            .fillMaxHeight()
-                            .background(if (isSelected) p.lime else Color.Transparent)
                     )
-                    Column(
+                    .exposedMatrix(cols = 1, rows = tabs.size, lineColor = p.matrixLine)
+            ) {
+                tabs.forEachIndexed { idx, tab ->
+                    val isSelected = currentTab == idx
+                    val interactionSource = remember { MutableInteractionSource() }
+                    Row(
                         modifier = Modifier
-                            .weight(1f)
-                            .padding(horizontal = 4.dp, vertical = 4.dp),
-                        horizontalAlignment = Alignment.CenterHorizontally,
-                        verticalArrangement = Arrangement.Center
+                            .fillMaxWidth()
+                            .height(tabHeight)
+                            .heightIn(min = minTabHeight)
+                            .background(if (isSelected) p.cobalt else Color.Transparent)
+                            .semantics {
+                                role = Role.Tab
+                                selected = isSelected
+                                contentDescription = "${tab.index} ${tab.label}"
+                            }
+                            .clickable(
+                                interactionSource = interactionSource,
+                                indication = PressInvertIndication(p.ink),
+                                onClick = {
+                                    Mc02Haptics.tap(context, view, haptics)
+                                    onSelect(idx)
+                                }
+                            ),
+                        verticalAlignment = Alignment.CenterVertically
                     ) {
-                        PixelNumeral(
-                            text = tab.index,
-                            cell = 2.5.dp,
-                            color = if (isSelected) p.lime else p.ink3
+                        Box(
+                            modifier = Modifier
+                                .width(Mc02Dimens.ActiveBar)
+                                .fillMaxHeight()
+                                .background(if (isSelected) p.lime else Color.Transparent)
                         )
-                        Text(
-                            text = tab.label,
-                            color = if (isSelected) Color.White else p.ink2,
-                            style = Mc02TextStyles.labelUi.copy(fontSize = 11.sp),
-                            maxLines = 1,
-                            modifier = Modifier.padding(top = 4.dp)
-                        )
-                        if (showEnLabel) {
-                            Text(
-                                text = tab.enLabel,
-                                color = if (isSelected) Color.White.copy(alpha = 0.78f) else p.ink3,
-                                style = Mc02TextStyles.microLabel.copy(fontSize = 8.5.sp),
-                                maxLines = 1,
-                                modifier = Modifier.padding(top = 1.dp)
+                        Column(
+                            modifier = Modifier
+                                .weight(1f)
+                                .padding(horizontal = 4.dp, vertical = 4.dp),
+                            horizontalAlignment = Alignment.CenterHorizontally,
+                            verticalArrangement = Arrangement.Center
+                        ) {
+                            PixelNumeral(
+                                text = tab.index,
+                                cell = 2.5.dp,
+                                color = if (isSelected) p.lime else p.ink3
                             )
+                            Text(
+                                text = tab.label,
+                                color = if (isSelected) Color.White else p.ink2,
+                                style = Mc02TextStyles.labelUi.copy(fontSize = 11.sp),
+                                maxLines = 1,
+                                modifier = Modifier.padding(top = 4.dp)
+                            )
+                            if (showEnLabel) {
+                                Text(
+                                    text = tab.enLabel,
+                                    color = if (isSelected) Color.White.copy(alpha = 0.78f) else p.ink3,
+                                    style = Mc02TextStyles.microLabel.copy(fontSize = 8.5.sp),
+                                    maxLines = 1,
+                                    modifier = Modifier.padding(top = 1.dp)
+                                )
+                            }
                         }
                     }
                 }

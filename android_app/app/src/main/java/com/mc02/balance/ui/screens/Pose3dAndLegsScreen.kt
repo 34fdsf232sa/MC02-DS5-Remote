@@ -1,5 +1,6 @@
 package com.mc02.balance.ui.screens
 
+import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.layout.Arrangement
@@ -19,6 +20,7 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
@@ -28,10 +30,13 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.mc02.balance.kinematics.ClosedChainLegPose
 import com.mc02.balance.ui.canvas.AttitudeIndicator
@@ -44,10 +49,12 @@ import com.mc02.balance.ui.canvas.MIN_POSE_ZOOM
 import com.mc02.balance.ui.canvas.Pose3dScene
 import com.mc02.balance.ui.canvas.PoseDrawCache
 import com.mc02.balance.ui.canvas.rememberPoseDrawCache
+import com.mc02.balance.ui.components.HipDifferentialGuardBar
 import com.mc02.balance.ui.components.MatrixCell
 import com.mc02.balance.ui.components.ModuleIndexBand
 import com.mc02.balance.ui.components.Panel
 import com.mc02.balance.ui.components.SecondaryKey
+import com.mc02.balance.ui.components.SegmentedKeyChip
 import com.mc02.balance.ui.components.StatusBlock
 import com.mc02.balance.ui.components.exposedMatrix
 import com.mc02.balance.ui.shell.LocalMc02WidthClass
@@ -56,12 +63,12 @@ import com.mc02.balance.ui.theme.Mc02Dimens
 import com.mc02.balance.ui.theme.Mc02TextStyles
 import com.mc02.balance.ui.theme.Mc02Theme
 import com.mc02.balance.viewmodel.BalanceUiState
+import kotlin.math.abs
 
 @Composable
 fun Pose3dAndLegsScreen(state: BalanceUiState) {
     val p = Mc02Theme.palette
     val widthClass = LocalMc02WidthClass.current
-    val t = state.telemetry
 
     var camAzimuthDeg by remember { mutableFloatStateOf(DEFAULT_POSE_AZ_DEG) }
     var camElevationDeg by remember { mutableFloatStateOf(DEFAULT_POSE_EL_DEG) }
@@ -106,6 +113,8 @@ fun Pose3dAndLegsScreen(state: BalanceUiState) {
                 onToggleGlossary = { glossaryExpanded = !glossaryExpanded },
                 cache = cache
             )
+
+            FullVehicleHealthPanel(state = state, compact = true)
         } else {
             Row(
                 modifier = Modifier.fillMaxWidth(),
@@ -137,6 +146,8 @@ fun Pose3dAndLegsScreen(state: BalanceUiState) {
                     modifier = Modifier.weight(0.48f)
                 )
             }
+
+            FullVehicleHealthPanel(state = state, compact = false)
         }
 
         Spacer(modifier = Modifier.height(12.dp))
@@ -157,6 +168,7 @@ private fun PosePfdPanel(
     modifier: Modifier = Modifier
 ) {
     val t = state.telemetry
+    val ext = state.telemetryExt
     var showCad by remember { mutableStateOf(true) }
     val source = when {
         !state.linkConnected -> "未连接"
@@ -184,28 +196,77 @@ private fun PosePfdPanel(
             onElevationChange = onElevationChange,
             onZoomChange = onZoomChange,
             cache = cache,
+            gimbalYawRad = ext.gimbalYawRad,
+            gimbalPitchRad = ext.gimbalPitchRad,
             modifier = Modifier
                 .fillMaxWidth()
                 .aspectRatio(1.45f)
                 .heightIn(min = 220.dp)
         )
 
-        // Orbit reset + zoom keys (- / reset / +)
+        // Quick-view camera SegmentedKeyChip strip (ISO / 侧视 / 正视 / 俯视 / 复位)
+        val isIso = abs(camAzimuthDeg - DEFAULT_POSE_AZ_DEG) < 2f && abs(camElevationDeg - DEFAULT_POSE_EL_DEG) < 2f
+        val isSide = abs(camAzimuthDeg - 90f) < 2f && abs(camElevationDeg) < 2f
+        val isFront = abs(camAzimuthDeg) < 2f && abs(camElevationDeg) < 2f
+        val isTop = abs(camElevationDeg - 89f) < 2f
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(4.dp)
+        ) {
+            SegmentedKeyChip(
+                label = "ISO",
+                selected = isIso,
+                onClick = {
+                    onAzimuthChange(DEFAULT_POSE_AZ_DEG)
+                    onElevationChange(DEFAULT_POSE_EL_DEG)
+                },
+                modifier = Modifier.weight(1f)
+            )
+            SegmentedKeyChip(
+                label = "侧视",
+                selected = isSide,
+                onClick = {
+                    onAzimuthChange(90f)
+                    onElevationChange(0f)
+                },
+                modifier = Modifier.weight(1f)
+            )
+            SegmentedKeyChip(
+                label = "正视",
+                selected = isFront,
+                onClick = {
+                    onAzimuthChange(0f)
+                    onElevationChange(0f)
+                },
+                modifier = Modifier.weight(1f)
+            )
+            SegmentedKeyChip(
+                label = "俯视",
+                selected = isTop,
+                onClick = {
+                    onAzimuthChange(90f)
+                    onElevationChange(89f)
+                },
+                modifier = Modifier.weight(1f)
+            )
+            SegmentedKeyChip(
+                label = "复位",
+                selected = false,
+                onClick = onResetCamera,
+                modifier = Modifier.weight(1f)
+            )
+        }
+
+        // CAD / 简图 toggle + zoom keys (- / +)
         Row(
             modifier = Modifier.fillMaxWidth(),
             horizontalArrangement = Arrangement.spacedBy(6.dp),
             verticalAlignment = Alignment.CenterVertically
         ) {
-            SecondaryKey(
-                text = if (showCad) "切换简图" else "切换 CAD",
-                sublabel = if (showCad) "轮角估算" else "简图",
+            SegmentedKeyChip(
+                label = if (showCad) "CAD 38-LINK" else "简图",
+                selected = showCad,
                 onClick = { showCad = !showCad },
-                modifier = Modifier.weight(1f)
-            )
-            SecondaryKey(
-                text = "复位视角",
-                sublabel = "%.1fX".format(camZoom),
-                onClick = onResetCamera,
                 modifier = Modifier.weight(1f)
             )
             SecondaryKey(
@@ -213,14 +274,20 @@ private fun PosePfdPanel(
                 onClick = {
                     onZoomChange((camZoom / 1.15f).coerceIn(MIN_POSE_ZOOM, MAX_POSE_ZOOM))
                 },
-                modifier = Modifier.width(64.dp)
+                modifier = Modifier.width(58.dp)
+            )
+            Text(
+                text = "%.1fX".format(camZoom),
+                color = Mc02Theme.palette.ink2,
+                style = Mc02TextStyles.metricCompact,
+                maxLines = 1
             )
             SecondaryKey(
                 text = "＋",
                 onClick = {
                     onZoomChange((camZoom * 1.15f).coerceIn(MIN_POSE_ZOOM, MAX_POSE_ZOOM))
                 },
-                modifier = Modifier.width(64.dp)
+                modifier = Modifier.width(58.dp)
             )
         }
 
@@ -497,6 +564,362 @@ private fun LegSagittalColumn(
                     value = if (pose.valid) "VALID" else "NOMINAL",
                     valueColor = if (pose.valid) p.mintInk else p.amberInk,
                     valueStyle = Mc02TextStyles.metricCompact.copy(fontWeight = FontWeight.Bold),
+                    modifier = Modifier.weight(1f)
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun FullVehicleHealthPanel(
+    state: BalanceUiState,
+    compact: Boolean,
+    modifier: Modifier = Modifier
+) {
+    val p = Mc02Theme.palette
+    val hairline = Mc02Dimens.hairlineDp()
+    val t = state.telemetry
+    val ext = state.telemetryExt
+    val hasExt = state.hasTelemetryExt
+
+    Panel(
+        index = 3,
+        title = "全车执行器健康、髋差动限位与云台/头部 IMU",
+        tag = if (hasExt) "0x86 EXT // 6-MOTOR" else "0x86 EXT WAIT",
+        badgeColor = if (hasExt && ext.isHipDiffGuardTripped) p.danger else p.cobalt,
+        modifier = modifier
+    ) {
+        // Paired Hip Differential Guards (-1.16..+1.06 rad)
+        if (compact) {
+            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                HipDifferentialGuardBar(
+                    label = "左腿差动 (qLF - qLR)",
+                    diffRad = state.hipDiffLeftRad
+                )
+                HipDifferentialGuardBar(
+                    label = "右腿差动 (qRF - qRR)",
+                    diffRad = state.hipDiffRightRad
+                )
+            }
+        } else {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(14.dp)
+            ) {
+                HipDifferentialGuardBar(
+                    label = "左腿差动 (qLF - qLR)",
+                    diffRad = state.hipDiffLeftRad,
+                    modifier = Modifier.weight(1f)
+                )
+                HipDifferentialGuardBar(
+                    label = "右腿差动 (qRF - qRR)",
+                    diffRad = state.hipDiffRightRad,
+                    modifier = Modifier.weight(1f)
+                )
+            }
+        }
+
+        HorizontalDivider(thickness = hairline, color = p.matrixLine)
+
+        if (compact) {
+            MotorHealthStrip(state = state)
+            HorizontalDivider(thickness = hairline, color = p.matrixLine)
+            TurretImuOdomMatrix(state = state)
+        } else {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(14.dp),
+                verticalAlignment = Alignment.Top
+            ) {
+                MotorHealthStrip(
+                    state = state,
+                    modifier = Modifier.weight(0.54f)
+                )
+                TurretImuOdomMatrix(
+                    state = state,
+                    modifier = Modifier.weight(0.46f)
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun MotorHealthStrip(
+    state: BalanceUiState,
+    modifier: Modifier = Modifier
+) {
+    val p = Mc02Theme.palette
+    val hairline = Mc02Dimens.hairlineDp()
+    val t = state.telemetry
+    val ext = state.telemetryExt
+    val hasExt = state.hasTelemetryExt
+
+    Column(
+        modifier = modifier.fillMaxWidth(),
+        verticalArrangement = Arrangement.spacedBy(6.dp)
+    ) {
+        Text(
+            text = "6-ACTUATOR HEALTH & THERMAL // 六电机健康与温升",
+            color = p.ink3,
+            style = Mc02TextStyles.microLabel
+        )
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .background(p.surfaceRaised)
+                .border(1.dp, p.matrixLine)
+        ) {
+            val hipLabels = arrayOf("LF 髋前", "LR 髋后", "RF 髋前", "RR 髋后")
+            for (i in 0..3) {
+                val qTgtText = if (hasExt) "%+.3f".format(ext.qHipTargetRad.getOrElse(i) { 0f }) else "--"
+                MotorHealthRow(
+                    name = hipLabels[i],
+                    online = t.isHipMotorOnline(i),
+                    primaryMetric = "q %+.3f / tgt %s".format(t.qHipRad.getOrElse(i) { 0f }, qTgtText),
+                    torqueMetric = "τ %+.2fNm".format(t.tauHipNm.getOrElse(i) { 0f }),
+                    tempC = if (hasExt) ext.hipTempC.getOrNull(i) else null,
+                    faultCode = if (hasExt) ext.hipFaultState.getOrNull(i) else null
+                )
+                HorizontalDivider(thickness = hairline, color = p.matrixLine)
+            }
+            val wheelLabels = arrayOf("WL 左轮", "WR 右轮")
+            for (i in 0..1) {
+                MotorHealthRow(
+                    name = wheelLabels[i],
+                    online = t.isWheelMotorOnline(i),
+                    primaryMetric = "ω %+.2f rad/s".format(t.dqWheelRadS.getOrElse(i) { 0f }),
+                    torqueMetric = "τ %+.2fNm".format(t.tauWheelNm.getOrElse(i) { 0f }),
+                    tempC = if (hasExt) ext.wheelTempC.getOrNull(i) else null,
+                    faultCode = null
+                )
+                if (i == 0) HorizontalDivider(thickness = hairline, color = p.matrixLine)
+            }
+        }
+    }
+}
+
+@Composable
+private fun MotorHealthRow(
+    name: String,
+    online: Boolean,
+    primaryMetric: String,
+    torqueMetric: String,
+    tempC: Int?,
+    faultCode: Int?
+) {
+    val p = Mc02Theme.palette
+    val tempVal = tempC ?: 0
+    val tempColor = when {
+        tempC == null -> p.ink3
+        tempVal >= 65 -> p.danger
+        tempVal >= 50 -> p.amber
+        else -> p.mint
+    }
+    val tempTextColor = when {
+        tempC == null -> p.ink3
+        tempVal >= 65 -> p.danger
+        tempVal >= 50 -> p.amberInk
+        else -> p.mintInk
+    }
+    val tempText = if (tempC != null) "%2d°C".format(tempVal) else "--°C"
+    val tempFrac = if (tempC != null) (tempVal / 80f).coerceIn(0f, 1f) else 0f
+
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(horizontal = 8.dp, vertical = 6.dp),
+        horizontalArrangement = Arrangement.spacedBy(8.dp),
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        Box(
+            modifier = Modifier
+                .size(8.dp)
+                .background(if (online) p.mint else p.danger)
+        )
+        Text(
+            text = name,
+            color = p.ink,
+            style = Mc02TextStyles.labelUi,
+            maxLines = 1,
+            softWrap = false,
+            modifier = Modifier.width(56.dp)
+        )
+        Column(
+            modifier = Modifier.weight(1f),
+            verticalArrangement = Arrangement.spacedBy(2.dp)
+        ) {
+            Text(
+                text = primaryMetric,
+                color = p.ink,
+                style = Mc02TextStyles.codeTag,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis
+            )
+            Text(
+                text = torqueMetric,
+                color = p.ink2,
+                style = Mc02TextStyles.microLabel,
+                maxLines = 1,
+                softWrap = false
+            )
+        }
+        // Thermal bar + °C readout
+        Column(
+            horizontalAlignment = Alignment.End,
+            verticalArrangement = Arrangement.spacedBy(2.dp),
+            modifier = Modifier.width(66.dp)
+        ) {
+            Text(
+                text = tempText,
+                color = tempTextColor,
+                style = Mc02TextStyles.metricCompact,
+                maxLines = 1,
+                softWrap = false
+            )
+            Canvas(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(5.dp)
+                    .background(p.surface)
+                    .border(0.5.dp, p.matrixLine)
+            ) {
+                if (tempFrac > 0f) {
+                    drawRect(
+                        color = tempColor,
+                        topLeft = Offset.Zero,
+                        size = Size(size.width * tempFrac, size.height)
+                    )
+                }
+            }
+        }
+        if (faultCode != null) {
+            StatusBlock(
+                text = if (faultCode == 0) "OK" else "F$faultCode",
+                fillColor = if (faultCode == 0) p.mint else p.danger,
+                textColor = Color.Black
+            )
+        }
+    }
+}
+
+@Composable
+private fun TurretImuOdomMatrix(
+    state: BalanceUiState,
+    modifier: Modifier = Modifier
+) {
+    val p = Mc02Theme.palette
+    val hairlinePx = with(LocalDensity.current) { Mc02Dimens.hairlineDp().toPx() }
+    val ext = state.telemetryExt
+    val hasExt = state.hasTelemetryExt
+
+    val yawDegText = if (hasExt) "%+.1f°".format(Math.toDegrees(ext.gimbalYawRad.toDouble())) else "--"
+    val pitchDegText = if (hasExt) "%+.1f°".format(Math.toDegrees(ext.gimbalPitchRad.toDouble())) else "--"
+    val yawVelTau = if (hasExt) "%+.2fr/s %+.2fNm".format(ext.gimbalDyawRadS, ext.gimbalTauNm.getOrElse(0) { 0f }) else "--"
+    val pitchVelTau = if (hasExt) "%+.2fr/s %+.2fNm".format(ext.gimbalDpitchRadS, ext.gimbalTauNm.getOrElse(1) { 0f }) else "--"
+    val headRpyText = if (hasExt) {
+        "%+.1f / %+.1f / %+.1f".format(
+            ext.headImuRpyDeg.getOrElse(0) { 0f },
+            ext.headImuRpyDeg.getOrElse(1) { 0f },
+            ext.headImuRpyDeg.getOrElse(2) { 0f }
+        )
+    } else "-- / -- / --"
+    val l0Text = if (hasExt) {
+        "%.0f / %.0f".format(ext.l0M.getOrElse(0) { 0f } * 1000f, ext.l0M.getOrElse(1) { 0f } * 1000f)
+    } else "-- / --"
+    val staggerText = if (hasExt) "%+.1f".format(ext.staggerMm) else "--"
+    val vEstText = if (hasExt) "%+.2f".format(ext.vEstMps) else "--"
+    val busVatText = if (hasExt) {
+        "%.1fV  %.1fA  %.0fW".format(ext.batteryV, ext.busCurrentA, state.busPowerW)
+    } else "--V  --A  --W"
+
+    Column(
+        modifier = modifier.fillMaxWidth(),
+        verticalArrangement = Arrangement.spacedBy(6.dp)
+    ) {
+        Text(
+            text = "TURRET / HEAD IMU / ODOM / POWER // 云台与里程计",
+            color = p.ink3,
+            style = Mc02TextStyles.microLabel
+        )
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .background(p.surface)
+                .exposedMatrix(
+                    cols = 2,
+                    rows = 4,
+                    lineColor = p.matrixLine,
+                    drawOuterBorder = true,
+                    strokePx = hairlinePx
+                )
+        ) {
+            Row(modifier = Modifier.fillMaxWidth()) {
+                MatrixCell(
+                    label = "云台 YAW",
+                    value = yawDegText,
+                    unit = "deg",
+                    valueColor = p.violet,
+                    valueStyle = Mc02TextStyles.metricCompact,
+                    modifier = Modifier.weight(1f)
+                )
+                MatrixCell(
+                    label = "云台 PITCH",
+                    value = pitchDegText,
+                    unit = "deg",
+                    valueColor = p.cobaltInk,
+                    valueStyle = Mc02TextStyles.metricCompact,
+                    modifier = Modifier.weight(1f)
+                )
+            }
+            Row(modifier = Modifier.fillMaxWidth()) {
+                MatrixCell(
+                    label = "YAW ω / τ",
+                    value = yawVelTau,
+                    valueColor = p.ink2,
+                    valueStyle = Mc02TextStyles.codeTag,
+                    modifier = Modifier.weight(1f)
+                )
+                MatrixCell(
+                    label = "PITCH ω / τ",
+                    value = pitchVelTau,
+                    valueColor = p.ink2,
+                    valueStyle = Mc02TextStyles.codeTag,
+                    modifier = Modifier.weight(1f)
+                )
+            }
+            Row(modifier = Modifier.fillMaxWidth()) {
+                MatrixCell(
+                    label = "头部 IMU R/P/Y",
+                    value = headRpyText,
+                    unit = "deg",
+                    valueColor = p.ink,
+                    valueStyle = Mc02TextStyles.codeTag,
+                    modifier = Modifier.weight(1f)
+                )
+                MatrixCell(
+                    label = "MCU 腿长 L0 L/R",
+                    value = l0Text,
+                    unit = "mm",
+                    valueColor = p.mintInk,
+                    valueStyle = Mc02TextStyles.metricCompact,
+                    modifier = Modifier.weight(1f)
+                )
+            }
+            Row(modifier = Modifier.fillMaxWidth()) {
+                MatrixCell(
+                    label = "轮距错位 / vEst",
+                    value = "$staggerText mm · $vEstText m/s",
+                    valueColor = if (hasExt && abs(ext.staggerMm) > 9f) p.amberInk else p.ink,
+                    valueStyle = Mc02TextStyles.codeTag,
+                    modifier = Modifier.weight(1f)
+                )
+                MatrixCell(
+                    label = "母线 V / A / W",
+                    value = busVatText,
+                    valueColor = if (hasExt && ext.batteryV in 0.1f..21.5f) p.danger else p.amberInk,
+                    valueStyle = Mc02TextStyles.codeTag,
                     modifier = Modifier.weight(1f)
                 )
             }

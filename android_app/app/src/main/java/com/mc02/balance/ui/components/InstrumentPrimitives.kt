@@ -38,7 +38,9 @@ import androidx.compose.ui.graphics.luminance
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.Layout
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalHapticFeedback
+import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.semantics.ProgressBarRangeInfo
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.disabled
@@ -237,7 +239,7 @@ fun InstrumentViewport(
 
 /**
  * Centered bidirectional 0px instrument gauge with zero datum line, quarter ticks,
- * and diagonal-striped tolerance band for outdoor/grayscale legibility.
+ * and flat mint tolerance band for outdoor/grayscale legibility.
  */
 @Composable
 fun BidirectionalGauge(
@@ -263,26 +265,16 @@ fun BidirectionalGauge(
         val safeMax = maxAbs.coerceAtLeast(1e-3f)
         val hair = 1.dp.toPx()
 
-        // Optional striped mint tolerance band (e.g. +/-35 mrad)
+        // Optional flat mint tolerance band (e.g. +/-35 mrad)
         if (toleranceBandAbs != null && toleranceBandAbs > 0f) {
             val bandHalfW = ((toleranceBandAbs / safeMax).coerceIn(0f, 1f)) * midX
             val left = midX - bandHalfW
             val right = midX + bandHalfW
-            val step = 4.dp.toPx()
-            var sx = left - size.height
-            while (sx < right) {
-                val x0 = sx.coerceIn(left, right)
-                val x1 = (sx + size.height).coerceIn(left, right)
-                if (x1 > x0) {
-                    drawLine(
-                        color = p.mint.copy(alpha = 0.45f),
-                        start = Offset(x0, size.height),
-                        end = Offset(x1, 0f),
-                        strokeWidth = 1.5.dp.toPx()
-                    )
-                }
-                sx += step
-            }
+            drawRect(
+                color = p.mint.copy(alpha = 0.25f),
+                topLeft = Offset(left, 0f),
+                size = Size(right - left, size.height)
+            )
         }
 
         // Fill bar from center
@@ -319,6 +311,109 @@ fun BidirectionalGauge(
 }
 
 /**
+ * Knee-hip inner differential guard bar on open interval (-1.16, +1.06) rad per MC02-Infantry-RL & UI v3 spec.
+ * Zero datum sits at 1.16 / 2.22 of track width. Caution starts at <= -1.06 or >= +0.96 rad.
+ * Indicator drawing is clamped to (-1.16, +1.06) while exact rad/deg readout remains unclamped.
+ */
+@Composable
+fun HipDifferentialGuardBar(
+    label: String,
+    diffRad: Float,
+    modifier: Modifier = Modifier
+) {
+    val p = Mc02Theme.palette
+    val minRad = -1.16f
+    val maxRad = 1.06f
+    val span = 2.22f
+    val isLimit = diffRad <= minRad || diffRad >= maxRad
+    val isWarn = !isLimit && (diffRad <= -1.06f || diffRad >= 0.96f)
+    val barColor = when {
+        isLimit -> p.danger
+        isWarn -> p.amber
+        else -> p.mint
+    }
+    val badgeText = when {
+        isLimit -> "LIMIT"
+        isWarn -> "WARN"
+        else -> "SAFE"
+    }
+    val readoutColor = when {
+        isLimit -> p.danger
+        isWarn -> p.amberInk
+        else -> p.ink2
+    }
+
+    Column(
+        modifier = modifier.fillMaxWidth(),
+        verticalArrangement = Arrangement.spacedBy(4.dp)
+    ) {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Text(
+                text = label,
+                color = p.ink,
+                style = Mc02TextStyles.labelUi,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier.weight(1f)
+            )
+            Text(
+                text = "%+.3f rad (%+.1f°)".format(diffRad, Math.toDegrees(diffRad.toDouble())),
+                color = readoutColor,
+                style = Mc02TextStyles.metricCompact,
+                maxLines = 1,
+                softWrap = false
+            )
+            StatusBlock(
+                text = badgeText,
+                fillColor = barColor,
+                textColor = Color.Black
+            )
+        }
+        Canvas(
+            modifier = Modifier
+                .fillMaxWidth()
+                .height(12.dp)
+                .background(p.surfaceRaised)
+                .border(1.dp, p.matrixLine)
+        ) {
+            fun xAt(rad: Float): Float = ((rad - minRad) / span).coerceIn(0f, 1f) * size.width
+            val zeroX = (1.16f / span) * size.width
+            val leftWarnEnd = xAt(-1.06f)
+            val rightWarnStart = xAt(0.96f)
+
+            // Subtle caution end zones (-1.16..-1.06 and +0.96..+1.06)
+            val warnTint = p.amber.copy(alpha = 0.22f)
+            drawRect(warnTint, topLeft = Offset.Zero, size = Size(leftWarnEnd, size.height))
+            drawRect(
+                warnTint,
+                topLeft = Offset(rightWarnStart, 0f),
+                size = Size((size.width - rightWarnStart).coerceAtLeast(0f), size.height)
+            )
+
+            // Clamped indicator fill from zero datum
+            val valX = xAt(diffRad.coerceIn(minRad, maxRad))
+            val barLeft = minOf(zeroX, valX)
+            val barW = abs(valX - zeroX)
+            if (barW > 0.5f) {
+                val insetY = 1.5.dp.toPx()
+                drawRect(
+                    color = barColor,
+                    topLeft = Offset(barLeft, insetY),
+                    size = Size(barW, (size.height - 2f * insetY).coerceAtLeast(1f))
+                )
+            }
+
+            // Zero datum vertical line (2.dp)
+            drawLine(p.ink, Offset(zeroX, 0f), Offset(zeroX, size.height), 2.dp.toPx())
+        }
+    }
+}
+
+/**
  * Compact 0px segmented hardware keycap: selected = solid cobalt + white text + 3.dp lime top bar.
  */
 @Composable
@@ -332,6 +427,9 @@ fun SegmentedKeyChip(
     minHeight: Dp = Mc02Dimens.MinTouch
 ) {
     val p = Mc02Theme.palette
+    val context = LocalContext.current
+    val view = LocalView.current
+    val haptics = LocalHapticFeedback.current
     val selBg = accent ?: p.cobalt
     val bg = if (selected) selBg else p.surfaceRaised
     val border = if (selected) selBg else p.matrixLine
@@ -362,7 +460,10 @@ fun SegmentedKeyChip(
                     )
                 }
             }
-            .clickable(onClick = onClick)
+            .clickable(onClick = {
+                Mc02Haptics.toggle(context, view, haptics)
+                onClick()
+            })
             .padding(top = Mc02Dimens.ActiveBar)
             .padding(horizontal = 6.dp, vertical = 6.dp),
         contentAlignment = Alignment.Center

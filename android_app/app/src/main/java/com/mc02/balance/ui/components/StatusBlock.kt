@@ -30,6 +30,7 @@ enum class StateKind {
     ARMED,
     SOFT,
     ACTIVE,
+    RECOVERY,
     FAULT
 }
 
@@ -161,12 +162,18 @@ fun MachineStateBlock(
             text = "SOFT",
             fillColor = p.mint,
             textColor = Color.Black,
-            striped = true,
+            striped = false,
             modifier = modifier
         )
         StateKind.ACTIVE -> StatusBlock(
             text = "ACTIVE",
             fillColor = p.mint,
+            textColor = Color.Black,
+            modifier = modifier
+        )
+        StateKind.RECOVERY -> StatusBlock(
+            text = "RECOV",
+            fillColor = p.amber,
             textColor = Color.Black,
             modifier = modifier
         )

@@ -1,5 +1,7 @@
 package com.mc02.balance.ui.theme
 
+import androidx.compose.foundation.LocalIndication
+import androidx.compose.material3.LocalContentColor
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.darkColorScheme
 import androidx.compose.material3.lightColorScheme
@@ -7,6 +9,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.ReadOnlyComposable
 import androidx.compose.ui.graphics.Color
+import com.mc02.balance.ui.components.PressInvertIndication
 
 object Mc02Theme {
     val palette: Mc02Palette
@@ -73,11 +76,15 @@ fun Mc02BalanceTheme(
     val palette = if (mode == Mc02ThemeMode.VOID) VoidPalette else PaperPalette
     val colorScheme = if (mode == Mc02ThemeMode.VOID) voidColorScheme(palette) else paperColorScheme(palette)
 
-    CompositionLocalProvider(LocalMc02Palette provides palette) {
-        MaterialTheme(
-            colorScheme = colorScheme,
-            typography = Mc02Typography,
-            shapes = Mc02Shapes,
+    MaterialTheme(
+        colorScheme = colorScheme,
+        typography = Mc02Typography,
+        shapes = Mc02Shapes
+    ) {
+        CompositionLocalProvider(
+            LocalMc02Palette provides palette,
+            LocalContentColor provides palette.ink,
+            LocalIndication provides PressInvertIndication(palette.ink),
             content = content
         )
     }

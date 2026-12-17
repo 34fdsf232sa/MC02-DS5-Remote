@@ -16,8 +16,8 @@ if archive:
 else:
     source = 'balance_chassis_description/urdf/balance_chassis.urdf'
     tree = ET.parse(root/'urdf/balance_chassis.urdf')
-def xyz(element):
-    return list(map(float, element.get('xyz').split()))
+def xyz(element, attr='xyz'):
+    return list(map(float, element.get(attr, '0 0 0').split()))
 
 def packed(a):
     return np.rint(a*100000).astype('<i2').tobytes()
@@ -25,7 +25,7 @@ def packed(a):
 def convert(link):
     name = link.get('name')
     visual = link.find('visual')
-    assert xyz(visual.find('origin')) == [0]*3 and visual.find('origin').get('rpy') == '0 0 0'
+    assert xyz(visual.find('origin')) == [0]*3 and xyz(visual.find('origin'), 'rpy') == [0]*3
     uri = visual.find('geometry/mesh').get('filename')
     if archive:
         path = Path(tmp.name)/'current.stl'
@@ -44,7 +44,7 @@ def convert(link):
     poly = edges.GetOutput()
     lines = vtk_to_numpy(poly.GetPoints().GetData())[vtk_to_numpy(poly.GetLines().GetConnectivityArray()).reshape(-1,2)]
     lengths = np.linalg.norm(lines[:,0]-lines[:,1],axis=1)
-    limit = 32000 if name=='base_link' else 5500
+    limit = 32000 if name=='base_link' else 7500
     threshold = .0025 if name=='base_link' else .0007
     if len(lines)>limit: threshold = max(threshold,np.partition(lengths,-limit)[-limit])
     lines = lines[lengths >= threshold]
@@ -95,14 +95,24 @@ if archive:
 
 bindings = []
 for joint in tree.findall('joint'):
-    assert joint.find('origin').get('rpy')=='0 0 0'
-    bindings.append([joint.get('name'),joint.find('parent').get('link'),joint.find('child').get('link'),xyz(joint.find('origin')),xyz(joint.find('axis'))])
+    origin = joint.find('origin')
+    axis_el = joint.find('axis')
+    axis = xyz(axis_el) if axis_el is not None else [0.0, 0.0, 0.0]
+    rpy = xyz(origin, 'rpy')
+    bindings.append([
+        joint.get('name'),
+        joint.find('parent').get('link'),
+        joint.find('child').get('link'),
+        xyz(origin),
+        axis,
+        rpy,
+    ])
 
 order = ['base_link'] + [row[2] for row in bindings]
 assert len(order) == len(links) and set(order) == set(links)
-assert len([n for n in order if not n.startswith('gw_')]) == 15
-assert all(order.index(parent) < order.index(child) and axis == [0,1,0]
-           for _, parent, child, _, axis in bindings)
+assert len([n for n in order if not n.startswith('gw_')]) in (15, 18)
+assert all(order.index(parent) < order.index(child) and axis in ([0.0, 1.0, 0.0], [0.0, 0.0, 1.0], [0.0, 0.0, 0.0])
+           for _, parent, child, _, axis, _ in bindings)
 assets = Path(__file__).resolve().parents[1]/'app/src/main/assets/chassis'
 assets.mkdir(parents=True, exist_ok=True)
 with (assets/'cad.mesh').open('wb') as out:

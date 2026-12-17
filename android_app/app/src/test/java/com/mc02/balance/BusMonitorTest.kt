@@ -24,10 +24,12 @@ class BusMonitorTest {
         assertTrue(BusMonitor.waitingFor(true, good).isEmpty())
     }
 
-    @Test fun onlyMotionEntryCommandsRequireFeedback() {
-        assertTrue(BusMonitor.requiresFeedback(BridgeProtocol.ACT_ARM_TELEOP, 1))
-        assertTrue(BusMonitor.requiresFeedback(BridgeProtocol.ACT_TIMED_RUN, 0))
+    @Test fun passiveMonitorNeverBlocksCommands() {
+        assertFalse(BusMonitor.requiresFeedback(BridgeProtocol.ACT_ARM_TELEOP, 1))
         assertFalse(BusMonitor.requiresFeedback(BridgeProtocol.ACT_ARM_TELEOP, 0))
+        assertFalse(BusMonitor.requiresFeedback(BridgeProtocol.ACT_TIMED_RUN, 0))
+        assertFalse(BusMonitor.requiresFeedback(BridgeProtocol.ACT_TRIGGER_RECOVERY, 1))
         assertFalse(BusMonitor.requiresFeedback(BridgeProtocol.ACT_EMERGENCY_STOP, 0))
+        assertFalse(BusMonitor.requiresFeedback(BridgeProtocol.ACT_SET_STANDUP_MODE, 0))
     }
 }

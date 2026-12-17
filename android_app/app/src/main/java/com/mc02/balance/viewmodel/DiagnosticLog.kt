@@ -1,5 +1,6 @@
 package com.mc02.balance.viewmodel
 
+import com.mc02.balance.kinematics.ClosedChainLegPose
 import com.mc02.balance.protocol.*
 import com.mc02.balance.recording.SessionRecorder
 import java.io.ByteArrayOutputStream
@@ -7,6 +8,7 @@ import java.io.File
 import java.io.OutputStream
 import java.time.LocalDateTime
 import java.time.format.DateTimeFormatter
+import java.util.Locale
 
 class DiagnosticLog(dir: File) {
     data class Snapshot(val lines: List<String>, val buses: List<String>, val ack: String,
@@ -27,6 +29,7 @@ class DiagnosticLog(dir: File) {
     private var lastSample = 0L
     private var lastAck = ""
     private var recording = false
+    private var manualRecording = false
     private var closed = false
     private var invalid = 0L
     private val requests = mutableMapOf<Int, Long>()
@@ -50,16 +53,52 @@ class DiagnosticLog(dir: File) {
     }
 
     @Synchronized fun retryRecording() {
-        if (connectedMode != null && recorder.state.value.error.isNotEmpty()) record(true)
+        if ((connectedMode != null || manualRecording) && recorder.state.value.error.isNotEmpty()) record(true)
     }
 
-    private fun record(enable: Boolean) {
+    @Synchronized fun startManualRecording(mode: String = "MANUAL") {
+        if (closed) return
+        manualRecording = true
+        record(true, connectedMode ?: mode)
+    }
+
+    @Synchronized fun stopManualRecording() {
+        manualRecording = false
+        record(false)
+    }
+
+    @Synchronized fun addMarker(label: String) {
+        val clean = label.trim()
+        if (closed || clean.isEmpty()) return
+        if (lines.size >= 300) lines.removeFirst()
+        lines.addLast("${LocalDateTime.now().format(stamp)} MARKER $clean")
+        recorder.addMarker(clean)
+    }
+
+    fun setAutoRecord(enabled: Boolean) = recorder.setAutoRecord(enabled)
+
+    fun setRecordSim(enabled: Boolean) = recorder.setRecordSim(enabled)
+
+    fun setSlimLogOnly(enabled: Boolean) = recorder.setSlimLogOnly(enabled)
+
+    fun updateKinematics(left: ClosedChainLegPose, right: ClosedChainLegPose) {
+        if (closed) return
+        recorder.updateKinematics(left, right)
+    }
+
+    private fun shouldAutoRecord(mode: String): Boolean {
+        val state = recorder.state.value
+        if (!state.autoRecordEnabled) return false
+        return mode == "BLE_GATT" || mode == "WIFI_UDP" || (mode == "DEMO_SIM" && state.recordSimEnabled)
+    }
+
+    private fun record(enable: Boolean, modeOverride: String? = null) {
         if (closed) return
         val retry = enable && recorder.state.value.error.isNotEmpty()
         if (enable == recording && !retry) return
         if (enable) {
             recording = true
-            recorder.start(connectedMode ?: "MANUAL")
+            recorder.start(modeOverride ?: connectedMode ?: "MANUAL")
             event("REC 开始")
         } else {
             event("REC 停止")
@@ -80,6 +119,7 @@ class DiagnosticLog(dir: File) {
     }
 
     @Synchronized fun close() {
+        manualRecording = false
         record(false)
         closed = true
         recorder.close()
@@ -89,13 +129,13 @@ class DiagnosticLog(dir: File) {
         if (closed) return
         if (!connected && connectedMode != null && connectedMode != mode) return
         if (connected && connectedMode != mode) {
-            if (connectedMode != null) record(false)
+            if (connectedMode != null && !manualRecording) record(false)
             connectedMode = mode
-            if (mode == "BLE_GATT" || mode == "WIFI_UDP") record(true)
+            if (shouldAutoRecord(mode)) record(true, mode)
         }
         event("LINK $mode ${if (connected) "已连接" else "断开 / 等待"}")
         if (!connected) {
-            if (connectedMode != null) record(false)
+            if (connectedMode != null && !manualRecording) record(false)
             connectedMode = null
             partial.reset(); skipLine = false; cliSeq = null; tlmSeq = null
             requests.clear(); invalid = 0L
@@ -111,6 +151,7 @@ class DiagnosticLog(dir: File) {
         val cmd = key and 255
         event("请求 $mode seq=$seq cmd=$cmd", request = seq to cmd)
     }
+
     @Synchronized fun receive(frame: ParsedDownlinkFrame) {
         when (frame) {
             is TerminalChunk -> terminal(frame)
@@ -133,10 +174,19 @@ class DiagnosticLog(dir: File) {
                 tlmSeq = frame.seq
                 lastStatus = status
             }
+            is TelemetryExtFrame -> event(
+                "EXT seq=${frame.seq} phase=${StandupPhase.fromId(frame.standupPhase).label} " +
+                    "mode=${StandupMode.fromId(frame.standupMode).code} " +
+                    "chassis=${ChassisMode.fromId(frame.chassisMode).label} " +
+                    "bat=${"%.2f".format(Locale.US, frame.batteryV)}V",
+                frame,
+                display = false
+            )
             is BridgeStatusFrame -> event(
                 "PICO uptime=${frame.picoUptimeMs}ms flags=${frame.bridgeFlags} RX=${frame.mc02RxFramesLo} TX=${frame.uartTxFramesLo}",
                 frame, display = frame.seq % 5 == 0
             )
+            is KeymapWirePayload -> event("KEYMAP seq=${frame.seq} bytes=${frame.payload64.size}", frame)
         }
     }
     private fun terminal(chunk: TerminalChunk) {

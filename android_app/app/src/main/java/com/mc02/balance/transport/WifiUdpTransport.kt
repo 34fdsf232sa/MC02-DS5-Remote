@@ -101,7 +101,7 @@ class WifiUdpTransport(
                 }
 
                 val parser = StreamFrameParser()
-                val rxBuf = ByteArray(512)
+                val rxBuf = ByteArray(1024)
                 val rxPacket = DatagramPacket(rxBuf, rxBuf.size)
                 var lastRxTimeMs = android.os.SystemClock.elapsedRealtime()
 

@@ -24,8 +24,9 @@ import java.util.concurrent.ConcurrentHashMap
 
 /**
  * BLE GATT Nordic UART Service (`6E400001-B5A3-F393-E0A9-E50E24DCCA9E`) client for Pico 2 W.
- * Negotiates MTU 247 + `CONNECTION_PRIORITY_HIGH` so 84-byte `0x82` telemetry frames arrive
- * unfragmented at low latency, while still supporting automatic reassembly at MTU 23.
+ * Negotiates MTU 247 + `CONNECTION_PRIORITY_HIGH` so 84-byte `0x82`, 96-byte `0x86` extended telemetry,
+ * and 64-byte `0x87` keymap config frames arrive unfragmented at low latency, while still supporting
+ * automatic reassembly across MTU 23..247 via [StreamFrameParser].
  */
 @SuppressLint("MissingPermission")
 class BleGattTransport(

@@ -12,7 +12,7 @@ object Mc02Dimens {
     val Unit = 4.dp
     val Module = 8.dp
     val Row = 24.dp
-    val ContentInset = 12.dp
+    val ContentInset = 14.dp
     val PanelGap = 16.dp
     val MinTouch = 48.dp
     val PrimaryKey = 56.dp
@@ -27,7 +27,7 @@ object Mc02Dimens {
     val RadiusKey = 0.dp
     val RadiusFrame = 0.dp
     val BorderWidth = 1.dp
-    val ScreenPadding = 12.dp
+    val ScreenPadding = 14.dp
     val ModuleSpacing = 16.dp
     val MinTouchHeight = 48.dp
 

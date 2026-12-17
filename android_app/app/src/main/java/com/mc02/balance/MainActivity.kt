@@ -17,14 +17,14 @@ import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.platform.LocalContext
-import com.mc02.balance.ui.screens.CalibrationWizardScreen
+import com.mc02.balance.ui.screens.GamepadMappingScreen
 import com.mc02.balance.ui.screens.LinkAndDs5Screen
-import com.mc02.balance.ui.screens.DiagnosticScreen
 import com.mc02.balance.ui.screens.RecordingsScreen
 import com.mc02.balance.ui.screens.OscilloscopeScreen
 import com.mc02.balance.ui.screens.Pose3dAndLegsScreen
 import com.mc02.balance.ui.screens.RlConsoleScreen
 import com.mc02.balance.ui.shell.Mc02AdaptiveScaffold
+import com.mc02.balance.ui.shell.NAV_TABS
 import com.mc02.balance.ui.theme.Mc02BalanceTheme
 import com.mc02.balance.ui.theme.Mc02ThemeMode
 import com.mc02.balance.viewmodel.BalanceViewModel
@@ -35,8 +35,8 @@ class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge(
-            statusBarStyle = SystemBarStyle.dark(0xFF000000.toInt()),
-            navigationBarStyle = SystemBarStyle.dark(0xFF000000.toInt())
+            statusBarStyle = SystemBarStyle.dark(0xFF0A0C10.toInt()),
+            navigationBarStyle = SystemBarStyle.dark(0xFF0A0C10.toInt())
         )
         setContent {
             val themeMode by viewModel.themeMode.collectAsState()
@@ -45,18 +45,18 @@ class MainActivity : ComponentActivity() {
             LaunchedEffect(themeMode) {
                 if (themeMode == Mc02ThemeMode.VOID) {
                     enableEdgeToEdge(
-                        statusBarStyle = SystemBarStyle.dark(0xFF000000.toInt()),
-                        navigationBarStyle = SystemBarStyle.dark(0xFF000000.toInt())
+                        statusBarStyle = SystemBarStyle.dark(0xFF0A0C10.toInt()),
+                        navigationBarStyle = SystemBarStyle.dark(0xFF0A0C10.toInt())
                     )
                 } else {
                     enableEdgeToEdge(
                         statusBarStyle = SystemBarStyle.light(
                             0xFFFFFFFF.toInt(),
-                            0xFFDEDDDF.toInt()
+                            0xFFEAECEF.toInt()
                         ),
                         navigationBarStyle = SystemBarStyle.light(
                             0xFFFFFFFF.toInt(),
-                            0xFFDEDDDF.toInt()
+                            0xFFEAECEF.toInt()
                         )
                     )
                 }
@@ -91,17 +91,18 @@ private fun KeepScreenOnEffect(keepOn: Boolean) {
 private fun Mc02CompanionApp(viewModel: BalanceViewModel) {
     val state by viewModel.uiState.collectAsState()
     var currentTab by rememberSaveable { mutableIntStateOf(0) }
+    val safeTab = currentTab.coerceIn(0, NAV_TABS.lastIndex)
 
     Mc02AdaptiveScaffold(
         state = state,
-        currentTab = currentTab,
-        onSelectTab = { currentTab = it },
+        currentTab = safeTab,
+        onSelectTab = { currentTab = it.coerceIn(0, NAV_TABS.lastIndex) },
         onEmergencyStop = viewModel::triggerEmergencyStop,
         onDismissAck = viewModel::dismissAckBanner
     ) {
-        when (currentTab) {
+        when (safeTab) {
             0 -> LinkAndDs5Screen(state = state, viewModel = viewModel)
-            1 -> CalibrationWizardScreen(state = state, viewModel = viewModel)
+            1 -> GamepadMappingScreen(state = state, viewModel = viewModel)
             2 -> Pose3dAndLegsScreen(state = state)
             // Scope gets only its 25 Hz slice: unchanged list instance => skipped on 50 Hz telemetry-only frames
             3 -> OscilloscopeScreen(
@@ -110,8 +111,7 @@ private fun Mc02CompanionApp(viewModel: BalanceViewModel) {
                 viewModel = viewModel
             )
             4 -> RlConsoleScreen(state = state, viewModel = viewModel)
-            5 -> DiagnosticScreen(viewModel.diagnostics, state) { currentTab = 6 }
-            6 -> RecordingsScreen(viewModel.diagnostics, state.linkConnected)
+            5 -> RecordingsScreen(log = viewModel.diagnostics, state = state, viewModel = viewModel)
         }
     }
 }

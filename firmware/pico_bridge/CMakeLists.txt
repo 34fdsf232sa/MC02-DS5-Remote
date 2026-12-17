@@ -35,6 +35,7 @@ endif()
 
 add_executable(${PROJECT_NAME}
   src/main.c
+  src/keymap.c
   src/wifi_udp_bridge.c
   src/ble_gatt_bridge.c
   ${BTSTACK_DHCP_SERVER_DIR}/dhserver.c
@@ -76,6 +77,8 @@ target_link_libraries(${PROJECT_NAME} PUBLIC
   pico_unique_id
   hardware_uart
   hardware_irq
+  hardware_flash
+  hardware_sync
   pico_cyw43_arch_lwip_threadsafe_background
   pico_btstack_ble
   pico_btstack_classic

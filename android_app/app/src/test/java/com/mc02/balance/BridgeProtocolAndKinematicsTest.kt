@@ -1,22 +1,28 @@
 package com.mc02.balance
 
-import com.mc02.balance.kinematics.ImuAxisSolver
 import com.mc02.balance.kinematics.WheelLegKinematics
 import com.mc02.balance.protocol.AckFrame
 import com.mc02.balance.protocol.BridgeProtocol
+import com.mc02.balance.protocol.ChassisMode
+import com.mc02.balance.protocol.KeymapWirePayload
+import com.mc02.balance.protocol.StandupMode
+import com.mc02.balance.protocol.StandupPhase
 import com.mc02.balance.protocol.StreamFrameParser
+import com.mc02.balance.protocol.TelemetryExtFrame
 import com.mc02.balance.protocol.TelemetryFrame
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
-import kotlin.math.sin
 
 class BridgeProtocolAndKinematicsTest {
 
+    @Suppress("DEPRECATION")
     @Test
     fun appCommandAndHelloEncoding_hasValidLengthAndCrc() {
         val hello = BridgeProtocol.encodeAppHello(seq = 5, subscribeTelemetry = true)
@@ -111,30 +117,13 @@ class BridgeProtocolAndKinematicsTest {
         val ack = decoded[1] as AckFrame
         assertEquals(9, ack.seq)
         assertEquals(58, ack.resultI16[1])
-    }
 
-    @Test
-    fun imuAxisSolver_roundTripsAll48States_andSolvesAll24ProperRotationsFromTwoPoses() {
-        val all = ImuAxisSolver.all48Configs()
-        assertEquals(48, all.size)
-        assertEquals(24, ImuAxisSolver.allProperRightHandedConfigs().size)
-
-        val g = 9.81f
-        val pitchRad = Math.toRadians(35.0).toFloat()
-        // In body frame: level = [0, 0, +g]; nose pitched down (+pitch about +Y) -> [-g*sin(p), 0, +g*cos(p)]
-        val bodyLevel = floatArrayOf(0f, 0f, g)
-        val bodyNoseDown = floatArrayOf(-g * sin(pitchRad), 0f, g * kotlin.math.cos(pitchRad))
-
-        for (trueCfg in ImuAxisSolver.allProperRightHandedConfigs()) {
-            val sensorPose1 = trueCfg.unmapBodyToSensor(bodyLevel)
-            val sensorPose2 = trueCfg.unmapBodyToSensor(bodyNoseDown)
-            val solved = ImuAxisSolver.solveFromTwoPoses(sensorPose1, sensorPose2)
-            assertTrue("Failed for ${trueCfg.formatLabel()}: ${solved.message}", solved.ok)
-            assertNotNull(solved.config)
-            assertEquals(trueCfg.code, solved.config!!.code)
-            assertArrayEquals(trueCfg.axis, solved.config!!.axis)
-            assertArrayEquals(trueCfg.sign, solved.config!!.sign)
-        }
+        val directTlm = BridgeProtocol.decodeTelemetry(stream, 5)
+        assertNotNull(directTlm)
+        assertEquals(42, directTlm!!.seq)
+        val directAck = BridgeProtocol.decodeAck(stream, 5 + BridgeProtocol.SIZE_TELEMETRY_DOWN)
+        assertNotNull(directAck)
+        assertEquals(9, directAck!!.seq)
     }
 
     @Test
@@ -164,5 +153,227 @@ class BridgeProtocolAndKinematicsTest {
         val rightNominal = WheelLegKinematics.solveRight(0.425f, -0.225f)
         assertTrue(rightNominal.valid)
         assertEquals(nominal.virtualLengthM, rightNominal.virtualLengthM, 0.003f)
+    }
+
+    @Test
+    fun decodeTelemetryExt_viaChunkedStreamFrameParser_decodesAll96ByteFields() {
+        val extBuf = ByteBuffer.allocate(BridgeProtocol.SIZE_TELEMETRY_EXT_DOWN)
+            .order(ByteOrder.LITTLE_ENDIAN)
+        extBuf.put(BridgeProtocol.SOF0)
+        extBuf.put(BridgeProtocol.SOF1)
+        extBuf.put(BridgeProtocol.MSG_TELEMETRY_EXT_DOWN.toByte())
+        extBuf.put(0xAB.toByte()) // seq = 171
+        extBuf.putInt(0x12345678) // uptime_ms
+        // dq_hip_mrad_s[4] (negative & positive)
+        extBuf.putShort(-1250)
+        extBuf.putShort(2340)
+        extBuf.putShort(-512)
+        extBuf.putShort(890)
+        // q_hip_target_mrad[4]
+        extBuf.putShort(425)
+        extBuf.putShort(-225)
+        extBuf.putShort(410)
+        extBuf.putShort(-240)
+        // hip_temp_c[4], wheel_temp_c[2], hip_fault_state[4]
+        extBuf.put(35.toByte())
+        extBuf.put(38.toByte())
+        extBuf.put(36.toByte())
+        extBuf.put(41.toByte())
+        extBuf.put(31.toByte())
+        extBuf.put(33.toByte())
+        extBuf.put(0.toByte())
+        extBuf.put(1.toByte())
+        extBuf.put(0.toByte())
+        extBuf.put(2.toByte())
+        // gimbal_yaw_mrad, gimbal_pitch_mrad, gimbal_dyaw_mrad_s, gimbal_dpitch_mrad_s
+        extBuf.putShort(-314)
+        extBuf.putShort(157)
+        extBuf.putShort(1200)
+        extBuf.putShort(-850)
+        // gimbal_tau_cNm[2]
+        extBuf.putShort(-145)
+        extBuf.putShort(220)
+        // head_imu_rpy_cdeg[3]
+        extBuf.putShort(-1234)
+        extBuf.putShort(567)
+        extBuf.putShort(-8901)
+        // rl_action_q14[6]
+        val q14Values = shortArrayOf(-16384, 8192, -4096, 16384, 0, -12288)
+        for (v in q14Values) extBuf.putShort(v)
+        // l0_mm[2], v_est_mmps, stagger_tenth_mm
+        extBuf.putShort(362)
+        extBuf.putShort(358)
+        extBuf.putShort(-450)
+        extBuf.putShort(-65) // -6.5 mm
+        // battery_mv, bus_current_cA, handoff_dwell_ms
+        extBuf.putShort(24150.toShort())
+        extBuf.putShort(-325) // -3.25 A regen
+        extBuf.putShort(280.toShort())
+        // standup_mode, standup_phase, chassis_mode, blend_weight_pct, guard_flags, active_keymap_id
+        extBuf.put(StandupMode.RECOVERY_360_250N.id.toByte())
+        extBuf.put(StandupPhase.BLEND.id.toByte())
+        extBuf.put(ChassisMode.CROUCH.id.toByte())
+        extBuf.put(75.toByte())
+        val guardFlags = BridgeProtocol.GUARD_PITCH_OK or
+            BridgeProtocol.GUARD_ROLL_OK or
+            BridgeProtocol.GUARD_STAGGER_OK or
+            BridgeProtocol.GUARD_HIP_DIFF_TRIPPED or
+            BridgeProtocol.GUARD_GIMBAL_HOLD_ACTIVE
+        extBuf.put(guardFlags.toByte())
+        extBuf.put(3.toByte()) // active_keymap_id
+        extBuf.putShort(0x8E6C.toShort()) // active_keymap_hash
+        // reserved[8]
+        for (i in 0 until 8) extBuf.put(0.toByte())
+
+        val extBytes = extBuf.array()
+        val extCrc = BridgeProtocol.crc16Ccitt(extBytes, 0, BridgeProtocol.SIZE_TELEMETRY_EXT_DOWN - 2)
+        extBuf.putShort(BridgeProtocol.SIZE_TELEMETRY_EXT_DOWN - 2, extCrc.toShort())
+
+        // Feed in 20-byte BLE MTU-23 chunks
+        val parser = StreamFrameParser()
+        val decoded = mutableListOf<Any>()
+        var offset = 0
+        while (offset < extBytes.size) {
+            val chunk = minOf(20, extBytes.size - offset)
+            decoded.addAll(parser.feed(extBytes, offset, chunk))
+            offset += chunk
+        }
+
+        assertEquals(1, decoded.size)
+        assertEquals(0L, parser.crcErrors)
+        val ext = decoded[0] as TelemetryExtFrame
+        assertEquals(171, ext.seq)
+        assertEquals(0x12345678L, ext.uptimeMs)
+        assertArrayEquals(floatArrayOf(-1.25f, 2.34f, -0.512f, 0.89f), ext.dqHipRadS, 0.0001f)
+        assertArrayEquals(floatArrayOf(0.425f, -0.225f, 0.41f, -0.24f), ext.qHipTargetRad, 0.0001f)
+        assertArrayEquals(intArrayOf(35, 38, 36, 41), ext.hipTempC)
+        assertArrayEquals(intArrayOf(31, 33), ext.wheelTempC)
+        assertArrayEquals(intArrayOf(0, 1, 0, 2), ext.hipFaultState)
+        assertEquals(-0.314f, ext.gimbalYawRad, 0.0001f)
+        assertEquals(0.157f, ext.gimbalPitchRad, 0.0001f)
+        assertEquals(1.2f, ext.gimbalDyawRadS, 0.0001f)
+        assertEquals(-0.85f, ext.gimbalDpitchRadS, 0.0001f)
+        assertArrayEquals(floatArrayOf(-1.45f, 2.20f), ext.gimbalTauNm, 0.0001f)
+        assertArrayEquals(floatArrayOf(-12.34f, 5.67f, -89.01f), ext.headImuRpyDeg, 0.001f)
+        assertArrayEquals(floatArrayOf(-1.0f, 0.5f, -0.25f, 1.0f, 0.0f, -0.75f), ext.rlAction, 0.0001f)
+        assertArrayEquals(floatArrayOf(0.362f, 0.358f), ext.l0M, 0.0001f)
+        assertEquals(-0.45f, ext.vEstMps, 0.0001f)
+        assertEquals(-6.5f, ext.staggerMm, 0.01f)
+        assertEquals(24.15f, ext.batteryV, 0.001f)
+        assertEquals(-3.25f, ext.busCurrentA, 0.001f)
+        assertEquals(280, ext.handoffDwellMs)
+        assertEquals(StandupMode.RECOVERY_360_250N.id, ext.standupMode)
+        assertEquals(StandupPhase.BLEND.id, ext.standupPhase)
+        assertEquals(ChassisMode.CROUCH.id, ext.chassisMode)
+        assertEquals(75, ext.blendWeightPct)
+        assertEquals(guardFlags, ext.guardFlags)
+        assertEquals(3, ext.activeKeymapId)
+        assertEquals(0x8E6C, ext.activeKeymapHash)
+
+        assertTrue(ext.isPitchGateOk)
+        assertTrue(ext.isRollGateOk)
+        assertFalse(ext.isGyroGateOk)
+        assertFalse(ext.isVelGateOk)
+        assertFalse(ext.isHipNomGateOk)
+        assertTrue(ext.isStaggerGateOk)
+        assertTrue(ext.isHipDiffGuardTripped)
+        assertTrue(ext.isGimbalHoldActive)
+    }
+
+    @Test
+    fun decodeKeymapConfigDown_validatesFrameAndRejectsCorruptedCrc() {
+        val buf = ByteBuffer.allocate(BridgeProtocol.SIZE_KEYMAP_CFG_DOWN)
+            .order(ByteOrder.LITTLE_ENDIAN)
+        buf.put(BridgeProtocol.SOF0)
+        buf.put(BridgeProtocol.SOF1)
+        buf.put(BridgeProtocol.MSG_KEYMAP_CFG_DOWN.toByte())
+        buf.put(17.toByte()) // seq
+        buf.put(2.toByte())  // preset_id
+        buf.put(0x03.toByte()) // profile_flags
+        for (i in 0 until 6) {
+            buf.put((i + 1).toByte())
+            buf.put((i * 4).toByte())
+            buf.put(5.toByte())
+            buf.put(100.toByte())
+        }
+        for (i in 0 until 12) {
+            buf.putShort((1 shl i).toShort())
+        }
+        val raw = buf.array()
+        val hash = BridgeProtocol.crc16Ccitt(raw, 4, 50)
+        buf.putShort(54, hash.toShort())
+        val crc = BridgeProtocol.crc16Ccitt(raw, 0, BridgeProtocol.SIZE_KEYMAP_CFG_DOWN - 2)
+        buf.putShort(BridgeProtocol.SIZE_KEYMAP_CFG_DOWN - 2, crc.toShort())
+
+        val decoded = BridgeProtocol.decodeKeymapConfigDown(raw)
+        assertNotNull(decoded)
+        assertEquals(17, decoded!!.seq)
+        assertEquals(BridgeProtocol.SIZE_KEYMAP_CFG_DOWN, decoded.payload64.size)
+        assertArrayEquals(raw, decoded.payload64)
+
+        val parser = StreamFrameParser()
+        val streamFrames = parser.feed(raw, 0, 20) + parser.feed(raw, 20, raw.size - 20)
+        assertEquals(1, streamFrames.size)
+        assertTrue(streamFrames[0] is KeymapWirePayload)
+
+        // Corrupt a payload byte and verify CRC rejection
+        val corrupted = raw.copyOf()
+        corrupted[10] = (corrupted[10].toInt() xor 0x55).toByte()
+        assertNull(BridgeProtocol.decodeKeymapConfigDown(corrupted))
+        assertTrue(parser.feed(corrupted).isEmpty())
+        assertTrue(parser.crcErrors > 0L)
+    }
+
+    @Test
+    fun encodeAppCommand_v3Commands_haveValidFieldsAndCrc() {
+        val commands = listOf(
+            BridgeProtocol.encodeAppCommand(
+                seq = 1,
+                cmdId = BridgeProtocol.ACT_SET_STANDUP_MODE,
+                argU8 = StandupMode.RL_UNIFIED_HEADLESS.id,
+                argI16 = intArrayOf(1, 0, 0, 0),
+                argF32 = floatArrayOf(0.012f, 0f, 0f)
+            ),
+            BridgeProtocol.encodeAppCommand(
+                seq = 2,
+                cmdId = BridgeProtocol.ACT_TRIGGER_RECOVERY,
+                argU8 = 1
+            ),
+            BridgeProtocol.encodeAppCommand(
+                seq = 3,
+                cmdId = BridgeProtocol.ACT_SET_CHASSIS_MODE,
+                argU8 = ChassisMode.SPIN.id
+            ),
+            BridgeProtocol.encodeAppCommand(
+                seq = 4,
+                cmdId = BridgeProtocol.ACT_PICO_GET_KEYMAP
+            )
+        )
+
+        val expectedCmdIds = intArrayOf(
+            BridgeProtocol.ACT_SET_STANDUP_MODE,
+            BridgeProtocol.ACT_TRIGGER_RECOVERY,
+            BridgeProtocol.ACT_SET_CHASSIS_MODE,
+            BridgeProtocol.ACT_PICO_GET_KEYMAP
+        )
+
+        commands.forEachIndexed { idx, bytes ->
+            assertEquals(BridgeProtocol.SIZE_APP_CMD_UP, bytes.size)
+            val bb = ByteBuffer.wrap(bytes).order(ByteOrder.LITTLE_ENDIAN)
+            assertEquals(BridgeProtocol.SOF0, bb.get(0))
+            assertEquals(BridgeProtocol.SOF1, bb.get(1))
+            assertEquals(BridgeProtocol.MSG_APP_CMD_UP, bb.get(2).toInt() and 0xFF)
+            assertEquals(idx + 1, bb.get(3).toInt() and 0xFF)
+            assertEquals(expectedCmdIds[idx], bb.get(4).toInt() and 0xFF)
+            val wireCrc = bb.getShort(BridgeProtocol.SIZE_APP_CMD_UP - 2).toInt() and 0xFFFF
+            assertEquals(BridgeProtocol.crc16Ccitt(bytes, 0, BridgeProtocol.SIZE_APP_CMD_UP - 2), wireCrc)
+        }
+
+        assertEquals(StandupMode.RL_UNIFIED_HEADLESS, StandupMode.fromId(3))
+        assertEquals(StandupMode.LQR_TO_RL_WALK, StandupMode.fromId(99))
+        assertEquals(StandupPhase.RECOVERY, StandupPhase.fromId(5))
+        assertEquals(StandupPhase.IDLE, StandupPhase.fromId(-1))
+        assertEquals(ChassisMode.SPIN, ChassisMode.fromId(1))
+        assertEquals(ChassisMode.FOLLOW, ChassisMode.fromId(42))
     }
 }

@@ -1,0 +1,673 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>LabConsole / Calm Precision / 03</title>
+<style>
+:root{--bg:#0A0C10;--surface:#11141B;--surfaceRaised:#181C26;--hairline:#232834;--matrixStrong:#3B4354;--matrixFaint:#141820;--ink:#EAEEF5;--ink2:#95A0B2;--ink3:#5E687A;--accent:#3B6EF5;--accentSoft:#6E95FF;--activeLime:#45FE01;--pass:#2ECB88;--passInk:#2ECB88;--caution:#E5A238;--cautionInk:#E5A238;--fault:#E0524C;--safetyPlate:#FFD400;--secondaryViolet:#8E5BF5;--bleAccent:#E052A8;--knockout:#EAEEF5;--onKnockout:#0A0C10;--trace1:#FFD400;--trace2:#2ECB88;--trace3:#E052A8;--trace4:#6E95FF;--cad1:#EAEEF5;--cad2:#2ECB88;--cad3:#8E5BF5;--cad4:#E5A238;--cad5:#6E95FF;--faultSurface:#261012;--cautionSurface:#241A09;--passSurface:#0B241A;--accentSurface:#0D1633;--violetSurface:#1D1033;--mono:"JetBrains Mono",Consolas,"Courier New",monospace;color-scheme:dark}
+:root.day{--bg:#EAECEF;--surface:#FFFFFF;--surfaceRaised:#F4F6F9;--hairline:#C2C8D4;--matrixStrong:#181C24;--matrixFaint:#EEF1F5;--ink:#0B0E14;--ink2:#3D4554;--ink3:#616B7D;--accent:#1E4CE0;--accentSoft:#3B6EF5;--activeLime:#45FE01;--pass:#00A86B;--passInk:#007E4A;--caution:#E5A238;--cautionInk:#9B6200;--fault:#D12020;--safetyPlate:#FFD400;--secondaryViolet:#7540E0;--bleAccent:#C4007A;--knockout:#0B0E14;--onKnockout:#FFFFFF;--trace1:#9B6200;--trace2:#007E4A;--trace3:#C4007A;--trace4:#1E4CE0;--cad1:#0B0E14;--cad2:#007E4A;--cad3:#7540E0;--cad4:#9B6200;--cad5:#1E4CE0;--faultSurface:#FFFFFF;--cautionSurface:#FFFFFF;--passSurface:#FFFFFF;--accentSurface:#FFFFFF;--violetSurface:#FFFFFF;color-scheme:light}
+*{box-sizing:border-box;border-radius:0;box-shadow:none}
+body{background:var(--bg);color:var(--ink);font:13px/18px Arial,sans-serif;margin:0}
+button,input,select{appearance:none;font:600 12px/16px Arial,sans-serif;background:var(--surfaceRaised);color:var(--ink);border:1px solid var(--matrixStrong);min-height:48px;min-width:0;padding:4px 8px;cursor:pointer}
+button:hover,select:hover{border-color:var(--accentSoft)}
+button:active{filter:invert(.24)}
+button:disabled{color:var(--ink3);cursor:default;background:var(--surface);filter:none}
+button:focus-visible,input:focus-visible,select:focus-visible,canvas:focus-visible{outline:2px solid var(--accentSoft);outline-offset:-3px}
+button[aria-pressed=true],nav button.on{background:var(--accent);color:white;position:relative;border-color:transparent}
+button[aria-pressed=true]:before,nav button.on:before{content:"";position:absolute;inset:-1px -1px auto;height:3px;background:var(--activeLime)}
+b,code,small,output,input,select,.mono,time{font:700 12px/15px var(--mono);font-feature-settings:"tnum";font-variant-numeric:tabular-nums}
+small,code{font-size:11px;line-height:14px;letter-spacing:.4px;color:var(--ink3);font-weight:400}
+b{font-size:16px;line-height:20px;letter-spacing:-.2px}
+h1,h2,h3,p{margin:0}h1{font-size:28px;letter-spacing:-1px;line-height:36px}h2{font-size:17px;line-height:22px}h3{font-size:14px;line-height:19px}
+p{color:var(--ink2)}.line,.between,.row,.pair,.group,.tabs,.stats,.modes,.legend,.titles{display:flex;align-items:center;gap:8px;min-width:0}
+.between,.titles{justify-content:space-between}.row>*,.pair>*,.group>*,.tabs>*{flex:1;min-width:0}
+.group,.tabs{gap:0}.group button,.tabs button{padding:4px}.stack{display:grid;gap:12px;min-width:0;align-content:start}
+.shell{display:grid;grid-template-columns:284px 1fr;min-height:100vh}
+aside{display:flex;flex-direction:column;gap:24px;border-right:1px solid var(--hairline);background:var(--surface);padding:28px 24px;z-index:1}
+.brand{display:flex;align-items:center;gap:12px}
+.mark{background:var(--accent);color:white;display:grid;place-items:center;width:44px;height:44px;flex:none}
+aside h3{margin-bottom:8px}aside footer{margin-top:auto;border-top:1px solid var(--hairline);padding-top:16px}
+#jump{display:grid;gap:4px}#jump button{text-align:left;display:grid;grid-template-columns:32px 1fr auto;align-items:center;border:0;background:transparent;color:var(--ink2);font-size:14px;padding:0 12px}
+#jump button.current{background:var(--accentSurface);outline:1px solid var(--accent);color:var(--ink)}
+#jump button:hover{color:var(--accentSoft)}#jump button.current:after{content:">";color:var(--accentSoft)}
+#jump .mono{color:var(--accentSoft)}
+#forms button{display:grid;align-content:center;gap:4px}#forms output{font-size:11px}
+main{display:grid;position:relative;place-items:center;min-width:0;overflow:auto;background:var(--surfaceRaised)}
+#board{position:absolute;inset:0;width:100%;height:100%;pointer-events:none}
+#mount{position:relative;margin:28px 0}
+#device{position:absolute;left:0;top:0;transform-origin:0 0;display:flex;flex-direction:column;width:390px;height:844px;outline:1px solid var(--matrixStrong);background:var(--bg)}
+#device.wide{width:844px;height:390px}
+.cross{position:absolute;width:12px;height:12px;border:solid var(--ink3);border-width:1px 0 0 1px;top:-10px;left:-10px}
+.cross:nth-child(2){left:auto;right:-10px;transform:rotate(90deg)}.cross:nth-child(3){top:auto;bottom:-10px;transform:rotate(-90deg)}.cross:nth-child(4){inset:auto -10px -10px auto;transform:rotate(180deg)}
+#chrome{display:flex;min-height:96px;background:var(--surface);align-items:stretch}
+.wide #chrome{min-height:48px}
+#telemetry{width:75%;position:relative;display:grid;grid-template-columns:repeat(3,1fr);padding-bottom:4px}
+.wide #telemetry{grid-template-columns:repeat(6,1fr)}
+#telemetry>div{display:grid;align-content:center;justify-content:center;gap:2px;border:solid var(--hairline);border-width:0 1px 1px 0;text-align:center}
+#telemetry small{font-size:10px;line-height:12px;color:var(--ink2)}
+#telemetry>canvas{position:absolute;bottom:0;width:100%;height:4px}
+#safety{width:25%;display:flex;justify-content:flex-end;align-items:center}
+#stop{width:96px;height:96px;background:var(--safetyPlate);border:none;display:grid;place-items:center;padding:0}
+#stop span{background:var(--fault);color:black;border-radius:50%;width:72px;height:72px;display:grid;place-items:center;font-size:16px;letter-spacing:1px}
+.wide #safety:before{content:"LOCAL SIM";margin-right:auto;margin-left:16px;font:700 11px var(--mono);color:var(--cautionInk)}.wide #stop{width:48px;height:48px}.wide #stop span{width:40px;height:40px;font-size:11px}
+#below{display:flex;flex-direction:column-reverse;min-height:0;flex:1}
+.wide #below{flex-direction:row}
+nav{display:flex;background:var(--surface);position:relative;padding-top:4px;flex:none}
+nav>canvas{position:absolute;top:0;width:100%;height:4px}
+nav button{flex:1;display:grid;place-content:center;gap:4px;height:56px;background:var(--surface);color:var(--ink2);border:0;border-right:1px solid var(--hairline);font-size:11px}
+nav svg{justify-self:center}
+.wide nav{flex-direction:column;width:96px;padding:0;overflow:auto}.wide nav>canvas{display:none}
+.wide nav button{gap:1px;min-height:56px;border-bottom:1px solid var(--hairline)}
+.wide nav .on:before{inset:0 auto 0 0;height:100%;width:3px}
+nav em{display:none;font:11px Arial}.wide nav em{display:block}
+#view{overflow:auto;scrollbar-width:thin;scrollbar-color:var(--matrixStrong) transparent;flex:1;padding:16px;min-width:0;overscroll-behavior:contain}
+#view:focus-within input:focus{outline-color:var(--accent)}
+ #device:has(input[type=text]:focus) nav{display:none}
+#band{background:var(--surface);display:grid;grid-template-columns:20% 1fr;align-items:stretch;margin-bottom:16px}
+#band>div:last-child{padding:8px 12px}
+#band code{font-size:10px;letter-spacing:.15px}
+#band>div:first-child{background:var(--accent);display:grid;place-items:center}
+.panels{display:grid;gap:16px;align-items:start;grid-template-columns:minmax(0,1fr)}
+.wide .panels{grid-template-columns:repeat(2,minmax(0,1fr))}
+article{background:var(--surface);border-block:1px solid var(--hairline);min-width:0}
+.full{grid-column:1/-1}
+article header{height:34px;display:flex;align-items:center;gap:8px;padding:0 14px;border-bottom:1px solid var(--hairline)}
+article header output{width:20px;height:18px;background:var(--accent);color:white;display:grid;place-items:center}
+article header code{margin-left:auto;font-size:10px}
+article section{padding:14px;display:grid;gap:12px;grid-template-columns:minmax(0,1fr)}
+.badge{color:black;background:var(--pass);display:inline-flex;align-items:center;justify-content:center;padding:4px 8px;gap:4px;font:700 11px/14px var(--mono)}
+.dot{display:inline-block;height:6px;width:6px;background:currentColor;margin-right:4px}
+.warn{background:var(--caution);color:black}.danger,.fail{background:var(--fault);color:black}.primary,.knock{background:var(--knockout);color:var(--onKnockout)}
+.primary,.danger,.hold{min-height:56px;font-size:14px;font-weight:700}
+#fault{min-height:36px;padding:8px}#ack{min-height:48px;width:100%;text-align:left;border-block:2px solid var(--bg)}
+canvas{display:block;width:100%;height:100px;min-width:0}
+.stage{outline:1px solid var(--hairline);outline-offset:-1px}
+.matrix{display:grid;grid-template-columns:repeat(var(--cols,3),minmax(0,1fr));gap:1px;background:var(--hairline);padding:1px}
+.matrix>div{background:var(--surface);padding:8px 10px;display:grid;gap:4px}
+.matrix label,.caption{font:600 12px/16px Arial;color:var(--ink2)}
+.matrix small{font-size:10px;color:var(--ink2)}
+.matrix output{font-size:16px;line-height:20px}.matrix .between{gap:2px}
+.wide .full .matrix{grid-template-columns:repeat(var(--all,6),minmax(0,1fr))}
+select{width:100%;background:var(--surfaceRaised);color:var(--ink);border-left:3px solid var(--accent)}
+option{background:var(--surface);color:var(--ink)}
+#wire{height:232px}#adi{height:112px}.leg{height:120px}
+.pair{align-items:start;gap:12px}.pair>div{display:grid;gap:8px}
+.strip{height:4px}.bar{height:10px}.passText{color:var(--passInk)}.warnText{color:var(--cautionInk)}.failText{color:var(--fault)}
+#scope{height:216px;cursor:crosshair;touch-action:none}.wide #scope{height:164px}
+.legend{display:grid;grid-template-columns:32px 1fr 60px 92px;padding:8px 4px;border-bottom:1px solid var(--hairline);gap:4px}
+.legend canvas{height:14px}.legend output,.legend small{text-align:right}.legend small{font-size:10px;color:var(--ink2)}
+.legend:last-child{border:0}.well{background:var(--surfaceRaised);padding:8px;border:1px solid var(--hairline)}
+.two,.four,.modes{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:4px}
+.wide .full .modes{grid-template-columns:repeat(3,minmax(0,1fr))}
+.modes button{display:grid;grid-template-columns:62% 38%;text-align:left;min-height:88px;align-items:center;padding:4px}
+.modes output{overflow-wrap:anywhere;font-size:11px}.modes span{padding:4px;font-size:11px;display:grid;gap:4px}
+.modes span+span{border-left:1px solid currentColor;font:11px var(--mono)}
+.hold{display:grid;gap:4px;align-content:center;touch-action:none;user-select:none}.hold canvas{height:6px}
+.check,.binding{display:grid;align-items:center;grid-template-columns:1fr auto auto;gap:8px;min-height:48px;background:var(--surfaceRaised);border-bottom:1px solid var(--hairline);padding:4px}
+.check output{font-size:11px}.binding{grid-template-columns:48px 1fr 76px;gap:4px}.binding select{padding:4px;font-size:11px}
+.binding.conflict{outline:1px solid var(--caution);background:var(--cautionSurface)}
+#bits{display:grid;grid-template-columns:repeat(6,1fr);gap:4px}
+#bits button{padding:4px;font:700 11px var(--mono)}.lit{background:var(--accent);color:white}
+details{border-block-start:1px solid var(--hairline);padding:4px 0}
+summary{cursor:pointer;list-style:none;display:grid;grid-template-columns:1fr 96px 16px;align-items:center;gap:8px;min-height:64px}
+summary:after{content:"+";font:20px var(--mono)}details[open] summary:after{content:"-"}
+summary canvas.stage{height:60px}summary div{display:grid;gap:4px}
+.fader{position:relative;height:48px}.fader canvas{height:42px;position:absolute;top:3px}.fader input{position:absolute;inset:0;margin:0;width:100%;opacity:0}
+.fader:focus-within{outline:1px solid var(--accentSoft)}
+#terminal{height:320px;overflow:auto;overflow-wrap:anywhere}
+#terminal>div{margin-bottom:12px}#terminal time{margin-left:8px}
+[hidden]{display:none!important}
+@media(max-width:900px){.shell{display:block}aside{padding:12px;flex-flow:row wrap;align-items:center;justify-content:center;gap:12px}aside>div:not(.brand){min-width:150px}aside .brand,aside footer,aside .modules,aside h3{display:none}main{min-height:calc(100vh - 76px)}}
+</style>
+</head>
+<body>
+<div class="shell">
+<aside>
+<div class="brand"><div class="mark" id="logo"></div><div><h1>LabConsole</h1><code>CALM PRECISION // V3</code></div></div>
+<div><h3>Palette</h3><div class="group" id="pal"></div></div>
+<div><h3>Viewport</h3><div class="group" id="forms"></div></div>
+<div class="modules"><h3>Modules</h3><div id="jump"></div></div>
+<footer class="stack"><div><span class="badge warn">LOCAL SIM</span></div><p>Interactive design preview. Transport, commands and storage are simulated.</p><code>LAB // UI KIT // 03</code></footer>
+</aside>
+<main><canvas id="board"></canvas>
+<div id="mount"><div id="device">
+<i class="cross"></i><i class="cross"></i><i class="cross"></i><i class="cross"></i>
+<div id="chrome"><div id="telemetry">
+<div><strong id="beacon"></strong><output>LAB / V3</output></div>
+<div><small>LINK</small><output id="link"></output></div>
+<div><small>RX / UP</small><output id="up"></output></div>
+<div><small>STATE</small><output id="state"></output></div>
+<div><small>LOOP / DWT</small><output id="loop"></output></div>
+<div><small>Nm / degC</small><output id="temp"></output></div>
+<canvas id="beat"></canvas></div>
+<div id="safety"><button id="stop" data-act="stop" aria-label="Immediate stop"><span>STOP</span></button></div></div>
+<div id="fault" class="fail" role="alert" hidden></div><button id="ack" class="knock" data-act="dismiss" hidden></button>
+<div id="below"><nav id="nav" aria-label="Console tabs"></nav><div id="view"></div></div>
+</div></div>
+</main></div>
+<script>
+"use strict";
+
+const $=id=>document.getElementById(id), all=s=>Array.from(document.querySelectorAll(s))
+const pad=n=>String(n).padStart(2,'0'), clock=s=>[Math.floor(s/3600),Math.floor(s/60)%60,Math.floor(s)%60].map(pad).join(':')
+const clamp=(x,a=0,b=1)=>Math.min(b,Math.max(a,x)), fmt=(x,n=2)=>Number(x).toFixed(n), sin=Math.sin, cos=Math.cos, pi=Math.PI
+const put=(id,x)=>{const n=$(id);if(n&&n.textContent!==String(x))n.textContent=x}
+const html=(id,x)=>{if($(id))$(id).innerHTML=x}
+const tabs=['LINK','INPUT','POSE','SCOPE','POLICY','RECORD'], subs=['Transport','Matrix','Kinematics','Signals','Control','Telemetry']
+const titles=['Link & Transport','Input Matrix','Kinematic Pose','Live Oscilloscope','Policy Console','Telemetry & Log']
+const tags=['TRANSPORT // UDP-BLE-SIM // HEARTBEAT','OPERATOR // 6-AXIS // 12-CH BINDINGS','ARTICULATED // SAGITTAL // JOINT LIMITS','SCOPE // TEK 1-2-5 // 50HZ','LOCOMOTION // DWT // 500HZ','STREAM // 115-COL // DIAGNOSTICS']
+let day=false,wide=false,tab=2,C={},packet=10362,online=true,paused=false,age=0,t=0,mode=2,sim=0,scanning=false,peer=0,hud=50,sound=false,haptic=true,host='192.168.4.1',port='5000',halt=false
+let cam=0,turn=0,dt=0,now=performance.now(),last=now,lastFrame=now,lastPaint=0,ackTimer
+const digits=['0E11131519110E','040C040404040E','0E11010204081F','1E01010E01011E','02060A121F0202','1F10101E01011E','0610101E11110E']
+function pixel(n,ink,d=2){
+ const glyph=n==='*'?['150E1F0E15']:pad(n).split('').map(x=>digits[x])
+ let paths=''
+ glyph.forEach((s,k)=>s.match(/../g).forEach((v,j)=>{for(let i=0;i<5;i++)if(parseInt(v,16)&(16>>i))paths+=`M${i+k*6} ${j}h1v1h-1z`}))
+ const w=glyph.length*6-1,h=n==='*'?5:7
+ return `<svg aria-hidden="true" width="${w*d}" height="${h*d}" viewBox="0 0 ${w} ${h}" fill="${ink}" shape-rendering="crispEdges"><path d="${paths}"/></svg>`
+}
+function btn(text,id,on=null,cls='',disabled=false){
+ return `<button data-act="${id}" class="${cls}" ${on===null?'':'aria-pressed="'+on+'"'} ${disabled?'disabled':''}>${text}</button>`
+}
+const group=(items,id,selected,cls='group')=>`<div class="${cls}">${items.map((x,i)=>btn(x,id+':'+i,i===selected)).join('')}</div>`
+const panel=(n,title,tag,body,full=false)=>`<article class="${full?'full':''}"><header><output>${pad(n)}</output><h3>${title}</h3><code>${tag}</code></header><section>${body}</section></article>`
+const canvas=(id,cls='stage',extra='')=>`<canvas class="${cls}" id="${id}" ${extra}></canvas>`
+const opt=(a,i)=>a.map((x,k)=>`<option value="${k}" ${k===i?'selected':''}>${x}</option>`).join('')
+const select=(id,a,i,label)=>`<select aria-label="${label}" id="${id}">${opt(a,i)}</select>`
+const matrix=(cols,data)=>`<div class="matrix" style="--cols:${cols};--all:${data.length}">${data.map(([l,u,id])=>`<div><div class="between"><label>${l}</label><small>${u}</small></div><output id="${id}">--</output></div>`).join('')}</div>`
+const badge=(s,cls='')=>`<span class="badge ${cls}">${s}</span>`
+const labels=a=>`<div class="between">${a.map(x=>`<small>${x}</small>`).join('')}</div>`
+function ack(msg){
+ clearTimeout(ackTimer);put('ack',msg+'     /     DISMISS');$('ack').hidden=false
+ ackTimer=setTimeout(()=>$('ack').hidden=true,3000)
+}
+function draw(id,fn,stage=false){
+ let a=$(id);if(!a||!a.clientWidth||!a.clientHeight)return
+ const w=a.clientWidth,h=a.clientHeight,d=Math.min(3,window.devicePixelRatio||1)
+ if(a.width!==Math.round(w*d)||a.height!==Math.round(h*d)){a.width=Math.round(w*d);a.height=Math.round(h*d)}
+ const g=a.getContext('2d');g.setTransform(d,0,0,d,0,0);g.clearRect(0,0,w,h)
+ function line(x,y,X,Y,c,s=1){g.beginPath();g.lineWidth=s;g.strokeStyle=c;g.moveTo(x,y);g.lineTo(X,Y);g.stroke()}
+ function box(x,y,b,l,c){g.fillStyle=c;g.fillRect(x,y,b,l)}
+ if(stage){
+  for(let x=0;x<w;x+=8)box(x,0,1,h,C.matrixFaint)
+  for(let y=0;y<h;y+=8)box(0,y,w,1,C.matrixFaint)
+ }
+ g.save();fn(g,w,h,line,box);g.restore()
+ if(stage)for(let x of [0,w-4])for(let y of [0,h-4])box(x,y,4,4,C.matrixStrong)
+}
+function fit(){
+ const mobile=innerWidth<=900, W=wide?844:390,H=wide?390:844
+ const k=Math.min(1,Math.max(.25,(innerWidth-(mobile?24:340))/W),Math.max(mobile?.8:.56,(innerHeight-(mobile?112:64))/H))
+ $('mount').style.cssText=`width:${W*k}px;height:${H*k}px`
+ $('device').style.transform=`scale(${k})`
+ draw('board',(g,w,h,l,b)=>{for(let x=w/2%24;x<w;x+=24)for(let y=h/2%24;y<h;y+=24)b(Math.floor(x),Math.floor(y),1,1,C.matrixStrong)})
+}
+function renderChrome(){
+ document.documentElement.classList.toggle('day',day);$('device').classList.toggle('wide',wide)
+ const style=getComputedStyle(document.documentElement)
+ for(const n of 'bg surface surfaceRaised hairline matrixStrong matrixFaint ink ink2 ink3 accent accentSoft pass passInk caution cautionInk fault safetyPlate secondaryViolet bleAccent knockout onKnockout trace1 trace2 trace3 trace4 cad1 cad2 cad3 cad4 cad5'.split(' '))C[n]=style.getPropertyValue('--'+n).trim()
+ html('logo',pixel('*','white',6));html('beacon',pixel('*',C.passInk,3))
+ html('pal',btn('VOID','day:0',!day)+btn('PAPER','day:1',day))
+ html('forms',btn('Portrait<output>390 x 844</output>','wide:0',!wide)+btn('Landscape<output>844 x 390</output>','wide:1',wide))
+ html('jump',tabs.map((x,i)=>btn(`<span class="mono">${pad(i+1)}</span>${x}`,'tab:'+i,null,i===tab?'current':'')).join(''))
+ html('nav',canvas('ticks','strip')+tabs.map((x,i)=>`<button aria-label="${pad(i+1)} ${x}" data-act="tab:${i}" ${i===tab?'aria-current="page" class="on"':''}>${pixel(i+1,i===tab?'var(--activeLime)':C.ink3)}${x}<em>${subs[i]}</em></button>`).join(''))
+ draw('ticks',(g,w,h,l,b)=>{for(let i=0;i<120;i++)b(i*w/120,0,1,i%5?2:4,C.ink3);b(tab*w/6,0,w/6,h,C.accent)})
+ fit()
+}
+function render(reset=false){
+ cancelHold()
+ const y=reset?0:$('view').scrollTop
+ renderChrome()
+ html('view',`<div id="band"><div>${pixel(tab+1,'white',4)}</div><div><h2>${titles[tab]}</h2><code>${tags[tab]}</code></div></div><div class="panels">${[linkUI,inputUI,poseUI,scopeUI,policyUI,recordUI][tab]()}</div>`)
+ if(tab===0&&mode===0){$('host').value=host;$('port').value=port}
+ if(tab===1)bindings()
+ if(tab===2){
+ const model=$('wire')
+ let origin=0
+ model.style.touchAction='pan-y'
+ model.onpointerdown=e=>{if(cam===0){origin=e.clientX-turn*90;model.setPointerCapture(e.pointerId)}}
+ model.onpointermove=e=>{if(model.hasPointerCapture(e.pointerId))turn=(e.clientX-origin)/90}
+ }
+ if(tab===3)scopePointer()
+ if(tab===5&&logMode)terminal()
+ $('view').scrollTop=y
+ paint()
+}
+function beat(id){
+ draw(id,(g,w,h,l,b)=>{const n=Math.floor(w/4);for(let i=0;i<n;i++){
+  let d=(packet-i+n)%n
+  b(i*4,0,3,h,!online||age>500?C.ink3:d<4?C.pass:d<16?C.accent:i%2?C.hairline:C.matrixStrong)
+ }})
+}
+function linkUI(){
+ const form=mode===0?`<div class="row"><label>Host IP<input style="width:100%" type="text" id="host"></label><label>Port<input style="width:100%" type="text" inputmode="numeric" id="port"></label></div>`:
+ mode===1?btn(scanning?'Stop scan':'Scan','scan',scanning)+(scanning?group(['NODE A / -51 dBm','NODE B / -73 dBm'],'peer',peer,'stack'):'<p>Scan for simulated peripherals.</p>'):
+ select('sim',['NOMINAL_STAND','STEP_DISTURBANCE','JOINT_LIMIT_TEST'],sim,'Simulation')
+ return panel(1,'Transport mode','SIMULATED',group(['UDP LAN','BLE GATT','LOCAL SIM'],'mode',mode)+form+btn(online?(mode===2?'Stop simulator':'Disconnect'):(mode===2?'Start simulator':'Connect'),'connect',null,online?'':'primary',!online&&mode===1&&!scanning))+
+ panel(2,'Link health','RX // 50HZ',matrix(3,[['Rate','Hz','rate'],['RTT','ms','rtt'],['RX','PKT','rx'],['TX','PKT','tx'],['Drop','%','drop'],['Protocol','VER','ver']])+canvas('health','strip')+'<div class="between"><span>Stale threshold</span><output>500 ms</output></div>'+btn(paused?'Resume RX':'Pause RX','pause',paused,'',!online),true)+
+ panel(3,'Display and feedback','HUD',group(['VOID LAB','PAPER DAYLIGHT'],'day',+day)+group(['20 Hz','50 Hz'],'hud',hud===50?1:0)+`<div class="row">${btn('Audio','audio',sound)}${btn('Haptics','haptic',haptic)}</div>`+btn('Reset stop interlock','resetStop',null,'',!halt))
+}
+
+const axes=['VX_CMD','WZ_CMD','Z_HEIGHT','PITCH_TRIM','AUX_A','AUX_B']
+const actions=['UNASSIGNED','ENGAGE_GATE','LOCK_OUT','UPPER_STAGE_HOLD','POSTURE_RESTORE_A','POSTURE_RESTORE_B','REC_TOGGLE','REC_MARKER','SPEED_BOOST','HEIGHT_PRESET_LOW','HEIGHT_PRESET_NOM','FAULT_CLEAR']
+const presets=['STANDARD','PRECISION','BENCH_SAFE','CUSTOM'],defaults=()=>axes.map(()=>[.04,.3,1,false])
+let curves=defaults(),binding=actions.map((_,i)=>(i+1)%12),armed=-1,bits=Array(12).fill(false),profile=0,opened=new Set(),activeHash=''
+function hash(){let v=5381;for(let c of JSON.stringify([curves,binding]))v=(v*33)^c.charCodeAt(0);return (v>>>0).toString(16).toUpperCase().padStart(8,'0')}
+activeHash=hash()
+function fader(id,name,v,a,b,step,unit,ref=''){
+ return `<div><div class="between"><label for="${id}">${name}</label><output id="${id}v">${fmt(v)} ${unit}</output></div><div class="fader">${canvas(id+'f','')}<input id="${id}" type="range" min="${a}" max="${b}" step="${step}" value="${v}" data-unit="${unit}" data-ref="${ref}"></div>${labels([a,fmt((a+b)/2),b])}</div>`
+}
+function paintFaders(){
+ for(const el of all('input[type=range]')){
+ const a=+el.min,b=+el.max,v=+el.value
+ put(el.id+'v',fmt(v,el.step==='1'?0:2)+' '+el.dataset.unit)
+ draw(el.id+'f',(g,w,h,l,r)=>{
+  const X=u=>6+(w-12)*(u-a)/(b-a),x=X(v)
+  r(6,18,w-12,6,C.matrixStrong);r(6,18,x-6,6,C.accent)
+  for(let i=0;i<=20;i++)r(6+(w-12)*i/20,34,1,i%5?4:8,C.ink2)
+  if(el.dataset.ref!==''){let n=X(+el.dataset.ref);r(n,6,2,22,C.caution);g.beginPath();g.moveTo(n-5,0);g.lineTo(n+5,0);g.lineTo(n,7);g.fill()}
+  r(x-6,8,12,26,C.ink);r(x,12,1,18,C.bg)
+ })
+ }
+}
+function inputUI(){
+ return panel(1,'Profile presets',activeHash,group(presets,'preset',profile,'two')+`<div class="row">${btn('Apply preset','applyPreset')+btn('Reset defaults','defaults')}</div>`)+
+ panel(2,'Input schematic','AX01..06',canvas('pads')+labels(['AX01 / AX02','AX03 / AX04','AX05 / AX06'])+`<div id="bits">${bits.map((v,i)=>btn('CH'+pad(i+1),'bit:'+i,null,v?'lit':'')).join('')}</div><p>Tap a channel or press keys 1-9, 0, - or = to send an edge.</p>`)+
+ panel(3,'Axis curve and scale','RAW // SHAPED',axes.map((name,i)=>{
+ let a=curves[i]
+ return `<details data-axis="${i}" ${opened.has(i)?'open':''}><summary><div><output>AX0${i+1} / ${name}</output>${canvas('raw'+i,'bar')+canvas('out'+i,'bar')}</div>${canvas('curve'+i)}</summary><div class="stack">${fader('a'+i+'0','Deadband',a[0],0,.25,.01,'')+fader('a'+i+'1','Expo',a[1],0,1,.01,'')+fader('a'+i+'2','Scale',a[2],.1,1.5,.01,'x')+btn('Invert','invert:'+i,a[3])}</div></details>`
+ }).join(''))+
+ panel(4,'Digital bindings','12-CH','<div id="guard" role="status"></div><div id="bindings"></div>'+btn('Apply mapping','save',null,'primary'))
+}
+function conflict(i){return binding[i]!==0&&binding.indexOf(binding[i])!==binding.lastIndexOf(binding[i])}
+function bindings(){
+ const clash=binding.some((_,i)=>conflict(i))
+ html('guard',(clash?'<p class="warnText">Duplicate actions. Reassign highlighted rows or select UNASSIGNED.</p>':'')+(armed>=0?`<p>CH${pad(armed+1)} armed. Next edge swaps assignments.</p>`:''))
+ html('bindings',binding.map((a,i)=>`<div class="binding ${conflict(i)?'conflict':''}"><output class="${bits[i]?'passText':''}">${bits[i]?'+':'-'}CH${pad(i+1)}</output>${select('bind'+i,actions,a,'CH'+pad(i+1))+btn(armed===i?'Cancel':'Capture','capture:'+i,armed===i)}</div>`).join(''))
+ all('[data-act=save],[data-act=applyPreset]').forEach(x=>x.disabled=clash)
+}
+function edge(i){
+ bits[i]=!bits[i]
+ if(armed>=0){[binding[armed],binding[i]]=[binding[i],binding[armed]];armed=-1;ack('Captured CH'+pad(i+1))}
+ document.querySelector('[data-act="bit:'+i+'"]').classList.toggle('lit',bits[i]);bindings()
+}
+function bar(id,x){
+ draw(id,(g,w,h,l,b)=>{b(0,0,w,h,C.surfaceRaised);b(w/2,0,clamp(x,-1,1)*w/2,h,C.accent)
+ for(let i=1;i<4;i++)b(w*i/4,0,i===2?2:1,h,i===2?C.ink:C.ink3)})
+}
+function inputPaint(){
+ const raw=axes.map((_,i)=>.93*sin(t*(.7+i*.08)+i))
+ draw('pads',(g,w,h,l,b)=>{
+ for(let i=0;i<2;i++){
+ let x=w*(i+.5)/3,y=h/2,d=40
+ g.strokeStyle=C.matrixStrong;g.strokeRect(x-d,y-d,2*d,2*d)
+ l(x-d,y,x+d,y,C.ink3);l(x,y-d,x,y+d,C.ink3)
+ b(x+d*raw[2*i]-4,y-d*raw[2*i+1]-4,8,8,C.accent)
+ b(w*(9+i*2)/12-8,10,16,80,C.hairline);b(w*(9+i*2)/12-8,90,16,-40*(1+raw[i+4]),C.accent)
+ }
+ },true)
+ curves.forEach(([d,e,s,inv],i)=>{
+ const shape=x=>{const u=clamp((Math.abs(x)-d)/(1-d));return clamp(Math.sign(x)*(inv?-1:1)*s*u*(1-e+e*u*u),-1,1)}
+ bar('raw'+i,raw[i]);bar('out'+i,shape(raw[i]))
+ draw('curve'+i,(g,w,h,l,b)=>{
+ l(0,h/2,w,h/2,C.matrixStrong);l(w/2,0,w/2,h,C.matrixStrong)
+ for(let x=0;x<w;x++)l(x,h/2*(1-shape(2*x/w-1)),x+1,h/2*(1-shape(2*(x+1)/w-1)),C.accentSoft,2)
+ b(w/2*(1+raw[i])-3,h/2*(1-shape(raw[i]))-3,6,6,C.ink)
+ },true)
+ })
+}
+function poseUI(){
+ return panel(1,'Articulated model','WORLD // XYZ',canvas('wire','stage','aria-label="Projected articulated assembly"')+group(['ISO','SIDE','FRONT','TOP','RESET'],'camera',cam))+
+ panel(2,'Sagittal monitors','L / R',`<div class="pair">${['Left','Right'].map((s,i)=>`<div><h3>${s} assembly</h3>${canvas('leg'+i,'stage leg')}${['q_hip','q_knee','omega_drive'].map((n,k)=>`<div class="between"><span class="caption">${n}</span><output id="q${i}${k}"></output></div>`).join('')}${canvas('tor'+i,'bar')}<small>TORQUE // N*m</small></div>`).join('')}</div>`)+
+ panel(3,'Joint differential','LIMIT // RAD',['Left','Right'].map((s,i)=>`<div class="between"><strong>${s} pair</strong><output id="diff${i}"></output></div>${canvas('guard'+i,'bar')+labels(['-1.16','0','+1.06 rad'])}`).join('')+'<p>Amber starts 0.10 rad from each stop.</p>')+
+ panel(4,'Upper stage and attitude','ADI // 5 DEG',canvas('adi')+matrix(3,[['Pitch','deg','pitch'],['Roll','deg','roll'],['Yaw','rad/s','yaw'],['Upper','rad','upper'],['Base Z','m','z'],['VX','m/s','vx']]))
+}
+function joint(i){return sim===2?1.2*sin(t+i):.48*sin(1.6*t+i*2)+.12}
+function posePaint(){
+ const pitch=.055*sin(t*1.6),roll=.08*cos(t),yaw=.28*sin(t*.7)
+ draw('wire',(g,w,h,l,b)=>{
+ const az=[.65+turn,0,pi/2,0][cam],el=[.34,0,0,pi/2][cam],s=Math.min(w/290,h/255)
+ function project([x,y,z]){return [w/2+s*(x*cos(az)-y*sin(az)),h/2+s*((x*sin(az)+y*cos(az))*sin(el)-(z-88)*cos(el))]}
+ function seg(a,b,c,f=1){l(...project(a),...project(b),c,f)}
+ function cuboid(o,d,c,angle=0){
+ const pts=Array.from({length:8},(_,i)=>{
+ const x=d[0]*(i&1?.5:-.5),y=d[1]*(i&2?.5:-.5)
+ return [o[0]+x*cos(angle)-y*sin(angle),o[1]+y*cos(angle)+x*sin(angle),o[2]+d[2]*(i&4?.5:-.5)]})
+ for(let i=0;i<8;i++)for(let k of [1,2,4])if(!(i&k))seg(pts[i],pts[i+k],c,i>=4?1.7:1)
+ }
+ for(let j=-120;j<=120;j+=20){
+ seg([j,-100,0],[j,100,0],j?C.hairline:C.matrixStrong)
+ seg([-120,j,0],[120,j,0],j?C.hairline:C.matrixStrong)
+ }
+ const z=124+5*sin(t*1.2)
+ for(let i of [0,1]){
+ const side=i?1:-1,y=side*57,k=36+joint(i)*13,c=i?C.cad2:C.cad5
+ const points=[[-12,y,z],[k,y,82],[0,y,25]]
+ for(let j=0;j<2;j++){
+ let a=points[j],d=points[j+1]
+ for(let f of [-1,1])for(let e of [-1,1])seg([a[0]+5*f,y+5*e,a[2]],[d[0]+5*f,y+5*e,d[2]],c,1.6)
+ }
+ for(let p of points)cuboid(p,[14,16,12],C.cad1)
+ // Faceted hub drives use straight edges and axial ribs.
+ for(let j=0;j<12;j++){
+ const rim=(n,e)=>[25*cos(n*pi/6),y+e*10,25+25*sin(n*pi/6)]
+ for(let e of [-1,1])seg(rim(j,e),rim(j+1,e),c,1.6)
+ seg(rim(j,-1),rim(j,1),c)
+ if(j%3===0)seg(points[2],rim(j,side),C.cad4)
+ }
+ seg([-12,y,z],[-12,side*42,z],C.cad1,4)
+ }
+ cuboid([0,0,z],[94,86,25],C.cad1)
+ cuboid([0,0,z+20],[44,44,15],C.cad3,yaw)
+ cuboid([0,0,z+38],[80,52,20],C.cad4,yaw)
+ cuboid([14*cos(yaw),14*sin(yaw),z+54],[42,32,12],C.cad5,yaw)
+ for(let i=-2;i<=2;i++)seg([i*12,-43,z-8],[i*12,-43,z+8],C.cad5)
+ },true)
+ for(let i of [0,1]){
+ const v=joint(i),c=i?C.cad2:C.cad5,a=.5+.26*v,k=a+v
+ draw('leg'+i,(g,w,h,l,b)=>{
+ let x=w*.4,p=[[x,18],[x+48*sin(a),60],[x+14*sin(k),98]]
+ l(10,110,w-10,110,C.matrixStrong);l(x,10,x,110,C.ink3)
+ for(let j=0;j<2;j++)l(...p[j],...p[j+1],c,5)
+ for(let [u,y] of p){b(u-5,y-5,10,10,C.ink);b(u-2,y-2,4,4,C.surface)}
+ let u=p[2][0]+20,Y=78+6*sin(t+i)
+ l(u,110,u,Y,C.cad4,2);l(u-4,Y+6,u,Y,C.cad4,2);l(u+4,Y+6,u,Y,C.cad4,2)
+ },true)
+ ;[a,k,sin(t+i)*3].forEach((x,j)=>put('q'+i+j,fmt(x)+(j===2?' /s':' rad')))
+ bar('tor'+i,.8*sin(t+i))
+ const bad=v<=-1.16||v>=1.06,warn=v<=-1.06||v>=.96
+ put('diff'+i,(bad?'LIMIT / ':'')+fmt(v)+' rad / '+fmt(v*180/pi,1)+' deg')
+ $('diff'+i).className=bad?'failText':warn?'warnText':''
+ draw('guard'+i,(g,w,h,l,b)=>{
+ const x=z=>clamp((z+1.16)/2.22)*w
+ b(0,0,w,h,C.matrixStrong);b(0,0,x(-1.06),h,C.caution);b(x(.96),0,w-x(.96),h,C.caution)
+ b(x(0),0,x(v)-x(0),h,bad?C.fault:warn?C.caution:C.pass)
+ for(let n of [0,x(0),w-2,clamp(x(v)-1,0,w-2)])b(n,0,2,h,C.ink)
+ })
+ }
+ draw('adi',(g,w,h,l,b)=>{
+ g.save();g.translate(w/2,h/2+pitch*150);g.rotate(roll);b(-w,-h,w*2,h,C.accent);b(-w,0,w*2,h,C.bg)
+ for(let i=-5;i<=5;i++){const d=i===0?w:i%2?14:28;l(-d,i*13,d,i*13,'white')}
+ g.restore();b(w/2-36,h/2-2,28,3,C.caution);b(w/2+8,h/2-2,28,3,C.caution)
+ },true)
+ ;[pitch*180/pi,roll*180/pi,.196*cos(.7*t),yaw,.24+.01*sin(t),.3*cos(t)].forEach((x,i)=>put(['pitch','roll','yaw','upper','z','vx'][i],fmt(x)))
+}
+const channels=[['PITCH','ROLL','YAW','ACC Z'],['HIP L','HIP R','KNEE L','KNEE R'],['Q1 L','Q1 R','Q2 L','Q2 R'],['LAST','MEAN','PEAK','JITTER']]
+const dashes=[[],[12,6],[4,4],[10,4,2,4]],units=[['deg','deg','deg/s','m/s2'],Array(4).fill('N*m'),Array(4).fill('rad'),Array(4).fill('us')]
+let family=0,windowS=5,autoScale=true,frozen=null,cursor=null,clearAt=-10
+function scopeUI(){
+ return panel(1,'Channel group','TEK // 1-2-5',group(['IMU & ATT','TORQUE','KINEMATICS','POLICY & TIMING'],'family',family,'two')+
+ `<div class="row">${btn(frozen===null?'Freeze':'Live','freeze',frozen!==null)+group(['2s','5s','10s'],'window',[2,5,10].indexOf(windowS))}</div><div class="row">${btn('Autoscale 1-2-5','scale',autoScale)+btn('Clear','clearScope')}</div>`)+
+ panel(2,'Waveforms',frozen===null?'LIVE // 50HZ':'FROZEN',`<div class="between"><output id="division"></output>${frozen===null?badge('NOW'):'<span class="badge" style="background:var(--bleAccent)">FROZEN</span>'}</div>${canvas('scope','stage','tabindex="0" aria-label="Scrub traces with left and right arrows"')}<div class="between"><output id="cursorTime"></output>${btn('Clear cursor','uncursor')}</div>`,true)+
+ panel(3,'Trace legend','VALUE // MIN / MAX',`<div id="legend">${channels[family].map((n,i)=>`<div class="legend">${canvas('dash'+i,'')}<div><strong>${n}</strong><br><small>${units[family][i]}</small></div><output id="val${i}"></output><small id="min${i}"></small></div>`).join('')}</div>`)+
+ panel(4,'Recording markers',recording?'REC':'IDLE',markers(['STEP','SLIP','CONTACT','NOTE'])+btn('Open recorder','tab:5'))
+}
+function scopePointer(){
+ const el=$('scope')
+ function seek(e){const r=el.getBoundingClientRect();cursor=clamp((e.clientX-r.left)/r.width);scopePaint()}
+ el.onpointerdown=e=>{el.setPointerCapture(e.pointerId);seek(e)}
+ el.onpointermove=e=>{if(el.hasPointerCapture(e.pointerId))seek(e)}
+ el.onkeydown=e=>{if(e.key.startsWith('Arrow')){e.preventDefault();cursor=clamp((cursor??.5)+(e.key==='ArrowLeft'?-.01:.01));scopePaint()}}
+}
+function wave(u,i){
+ if(family===3)return [400+120*sin(4*u),390+60*sin(2*u),590+40*sin(u),40*cos(u*7)][i]
+ return [6,4,.8][family]*((.68-i*.1)*sin(u*(2.1+i*.95)+i)+.16*sin(8*u+i)+.07*cos(14*u+i))
+}
+function tek(v){let p=10**Math.floor(Math.log10(Math.max(v,.0001)));return [1,2,5,10].find(d=>d*p>=v)*p}
+function scopePaint(){
+ const end=frozen??t,N=windowS*50,at=Math.round((cursor??1)*N),xs=Array.from({length:N+1},(_,j)=>end-windowS+j/50)
+ const traces=dashes.map((_,i)=>xs.map(u=>u<clearAt?null:wave(u,i)))
+ const div=autoScale?tek(Math.max(.1,...traces.flat().map(Math.abs))/3.8):[2,1,.5,200][family]
+ put('division',windowS/10+' s/div / '+fmt(div,div>=1?0:2)+' /div')
+ put('cursorTime',cursor===null?'Drag to inspect':'T '+fmt((at-N)/50,3)+' s')
+ $('legend').className=cursor===null?'':'knock'
+ draw('scope',(g,w,h,l,b)=>{
+ for(let i=0;i<=50;i++)b(Math.floor(i*w/50),0,1,h,i%5?C.matrixFaint:C.hairline)
+ for(let j=0;j<=40;j++)b(0,Math.floor(j*h/40),w,1,j===20?C.matrixStrong:j%5?C.matrixFaint:C.hairline)
+ traces.forEach((data,i)=>{
+ const color=C['trace'+(i+1)],vals=data.filter(x=>x!==null)
+ g.strokeStyle=color;g.setLineDash(dashes[i]);g.lineWidth=1.8;g.beginPath()
+ data.forEach((v,k)=>{if(v!==null)g.lineTo(w*k/N,h/2-h*v/(8*div))});g.stroke()
+ const precision=family===3?0:2
+ put('val'+i,data[at]===null?'--':fmt(data[at],precision))
+ put('min'+i,vals.length?fmt(Math.min(...vals),precision)+' / '+fmt(Math.max(...vals),precision):'--')
+ draw('dash'+i,(g,w,h,line)=>{g.setLineDash(dashes[i]);line(0,h/2,w,h/2,color,2)})
+ })
+ if(cursor!==null)b(Math.min(w-1,w*at/N),0,1,h,C.ink)
+ b(w-3,h/2,3,3,C.ink)
+ })
+}
+
+const modes=['IDLE_DAMP','STAND_NOMINAL','CROUCH_LOW','SELF_RIGHT_FWD','SELF_RIGHT_REV','360_RESTORE']
+const ops=['LOCKED','SOFT_START','ACTIVE_POLICY','BENCH_TEST'],checks=['IMU orientation','Link freshness','Joint pose window','Actuator bus ready','Thermal envelope','Operator hold-enable']
+let startup=1,op=1,upper=false,enable=false,limits=[60,1.2,2,.24],dwell=0,engaged=false,benchEnd=0,bench='',ping=false,hold=null,peak=0,total=0,samples=0
+const loadUs=()=>Math.round(425+96*sin(t*3)+32*cos(7*t))
+function testGate(){
+ return [Math.abs(sim===1?.3*sin(t):.05*sin(t))<.25,online&&age<150&&rate()>=45,[0,1].every(i=>joint(i)>-1.16&&joint(i)<1.06),online&&!halt,thermal()<65,enable]
+}
+const thermal=()=>Math.round(42+2*sin(t)), rate=()=>!online||age>=150?0:50
+function holdBtn(name,id){return `<button class="hold" data-hold="${id}" disabled>${name}${canvas(id+'Hold','')}</button>`}
+function policyUI(){
+ return panel(1,'Startup and restore','6 MODES',`<div class="modes">${modes.map((n,i)=>btn(`<span><output>${pad(i+1)}<br>${n.replaceAll('_','_<wbr>')}</output>${['Passive','Upright','Low stance','Front','Rear','Full turn'][i]}</span><span>${['0 N*m','0.24 m','0.14 m','FWD','REV','360 deg'][i]}</span>`,'startup:'+i,i===startup)).join('')}</div>`,true)+
+ panel(2,'Handoff gate','LIVE',checks.map((s,i)=>`<div class="check"><span><i class="dot" id="lamp${i}"></i>${s}</span><output id="detail${i}"></output><span class="badge" id="check${i}"></span></div>`).join('')+btn('Operator hold-enable','enable',enable)+`<div class="between"><output id="checks"></output><output id="dwell"></output></div>`+canvas('progress','bar'))+
+ panel(3,'Operation mode','REFERENCE',group(ops,'op',op,'two')+btn('Upper-stage hold','upper',upper))+
+ panel(4,'Output and motion limits','MCU // 60%',fader('p0','Output scale',limits[0],0,100,1,'%',60)+fader('p1','VX MAX',limits[1],0,2.5,.05,'m/s')+fader('p2','WZ MAX',limits[2],0,4,.05,'rad/s')+fader('p3','Z HEIGHT',limits[3],.12,.32,.01,'m'))+
+ panel(5,'Timed bench run','HOLD // 1200 MS',holdBtn('BENCH STEP 3.0S','step')+holdBtn('BENCH SINUSOID 5.0S','sine')+'<output id="bench"></output><b id="budget"></b>'+canvas('blocks','bar')+matrix(2,[['Last','us','last'],['Max','us','peak'],['Mean','us','mean'],['Loop','Hz','hz']]))+
+ panel(6,'Master gate','HOLD // 1200 MS','<p id="reason"></p>'+holdBtn('ENGAGE POLICY','engage')+btn('LOCK OUT','lock',null,'danger')+btn('Bus sensor readiness ping','ping')+'<div id="nodes"></div>')
+}
+function allowed(id){return online&&!halt&&!engaged&&!benchEnd&&dwell>=500&&testGate().every(Boolean)&&(id==='engage'?[1,2].includes(op):op===3)}
+function cancelHold(){hold=null}
+function beginHold(el,key){
+ if(hold||!allowed(el.dataset.hold))return
+ hold={el,id:el.dataset.hold,start:performance.now(),key,step:0}
+}
+function updateHold(){
+ if(!hold)return
+ const {id,start}=hold
+ if(!allowed(id)||document.hidden){cancelHold();return}
+ const step=Math.floor((now-start)/120)
+ if(step>hold.step){if(haptic)navigator.vibrate?.(6);hold.step=step}
+ if(step<10)return
+ cancelHold()
+ if(id==='engage'){
+  engaged=true;eventLog('INFO','POLICY','Engaged '+modes[startup]);if(autoRec&&!recording)startRec()
+ }else{bench=id==='step'?'STEP':'SINUSOID';benchEnd=now+(id==='step'?3000:5000);eventLog('INFO','POLICY','Bench '+bench)}
+ ack(id==='engage'?'Policy engaged':'Bench run started')
+}
+function policyPaint(){
+ const ok=testGate(),details=[fmt(sim===1?.3*sin(t):.05*sin(t))+' rad',Math.round(age)+' ms / '+rate()+' Hz',ok[2]?'IN BAND':'LIMIT',ok[3]?'6 / 6':'OFFLINE',thermal()+' degC',enable?'ON':'OFF']
+ ok.forEach((v,i)=>{
+ const el=$('check'+i);put('detail'+i,details[i]);put('check'+i,v?'PASS':i===5?'WAIT':'FAIL')
+ el.className='badge '+(v?'':i===5?'warn':'fail');$('lamp'+i).style.color=v?C.pass:i===5?C.caution:C.fault
+ })
+ put('checks',ok.filter(Boolean).length+' / 6 CHECKS');put('dwell',Math.floor(dwell)+' / 500 ms')
+ draw('progress',(g,w,h,l,b)=>{b(0,0,w,h,C.hairline);b(0,0,w*dwell/500,h,dwell>=500?C.pass:C.accent)})
+ for(let el of all('[data-hold]')){
+ const id=el.dataset.hold;el.disabled=!allowed(id)
+ draw(id+'Hold',(g,w,h,l,b)=>{for(let i=0;i<10;i++)b(i*w/10,0,w/10-2,h,hold?.id===id&&i<hold.step?C.accent:C.matrixStrong)})
+ }
+ put('reason',engaged?'Engaged':dwell<500?'All six checks must pass continuously for 500 ms.':op===3?'Bench mode selected.':op===0?'Select an operation mode.':'Ready. Hold to engage.')
+ put('bench',benchEnd?bench+' / '+fmt((benchEnd-now)/1000,1)+' s':op===3?'BENCH_TEST':'SELECT BENCH_TEST')
+ const us=loadUs()
+ put('budget',us+' / 2000 us');put('last',us);put('mean',samples?Math.round(total/samples):us);put('peak',peak);put('hz',500)
+ draw('blocks',(g,w,h,l,b)=>{
+ for(let i=0;i<20;i++)b(w*i/20,0,w/20-2,h,i*100>=us?C.hairline:us<500?C.pass:us<1200?C.caution:C.fault)
+ b(peak*w/2000,0,2,h,C.ink)
+ })
+ if(ping)html('nodes',Array.from({length:6},(_,i)=>`<div class="between"><output>BUS 0${i+1}</output><output>${ok[3]?fmt(.2+i*.08)+' ms / PASS':'-- / FAIL'}</output></div>`).join(''))
+}
+let logMode=false,recording=false,autoRec=false,split=false,recStart=0,rows=0,elapsed=0,marks=[],seq=2,events=[],filter=0,pauseLog=false,inspect=-1,pending=-1
+let sessions=[{file:'LAB_01.csv.gz',rows:6824,elapsed:136.48,marks:['00:00:12.010 STEP','00:01:06.400 SLIP']}]
+const levels=['ALL','INFO','CAUTION','FAULT']
+const markers=names=>`<div class="four">${names.map((x,i)=>btn('+M'+(i+1)+' '+x,'mark:'+x,null,'mono',!recording)).join('')}</div>`
+function recordUI(){
+ const toggle=group(['STREAM REC','EVENT LOG'],'logMode',+logMode,'full group')
+ if(logMode)return toggle+panel(1,'Diagnostic terminal','READ ONLY',group(levels,'filter',filter)+`<div class="row">${btn('Pause scroll','pauseLog',pauseLog)}${btn('Clear','clearLog')}</div><div id="terminal" class="well mono"></div>`,true)
+ return toggle+panel(1,'Stream recorder','CSV.GZ // UNLIMITED',`<div class="between">${badge('115-COL SCHEMA','knock')}${badge(recording?'REC':'IDLE',recording?'fail':'warn')}</div>`+
+ matrix(2,[['Elapsed','','elapsed'],['Rows','','rows'],['File size','MB','size'],['Write','KB/s','write'],['Free','GB','free']])+
+ (recording?btn('STOP & FLUSH','stopRec',null,'danger'):btn('START STREAM','startRec',null,'primary'))+
+ `<div class="row">${btn('Auto on engage','autoRec',autoRec)+btn('Split 100 MB','split',split)}</div>`,true)+
+ panel(2,'Event markers','SYNC // MS',markers(['NOMINAL','STEP','SLIP','FAULT_NOTE'])+'<output id="marks"></output>')+
+ panel(3,'Saved sessions','SIM // RAM',sessions.map((s,i)=>`<div class="stack well"><output>${s.file}</output><div class="between"><output>${clock(s.elapsed)}</output><output>${s.rows} rows</output><output>${fmt(s.rows*.00048)} MB</output></div><output>${s.marks.length} markers</output><div class="row">${btn('Inspect','inspect:'+i,inspect===i)+btn(pending===i?'Confirm delete':'Delete','delete:'+i)}</div>${inspect===i?'<code>115-COL // CSV.GZ</code><output>'+(s.marks.join('<br>')||'No markers')+'</output>':''}</div>`).join('')||'<p>No saved sessions</p>')
+}
+function stamp(){return new Date().toISOString().slice(11,23)}
+function eventLog(level,tag,msg){
+ events.push({time:stamp(),level,tag,msg})
+ if(events.length>500)events.shift()
+ if($('terminal'))terminal()
+}
+function terminal(){
+ const el=$('terminal'),y=el.scrollTop
+ el.innerHTML=events.filter(e=>!filter||e.level===levels[filter]).map(e=>`<div>${badge(e.level,e.level==='FAULT'?'fail':e.level==='CAUTION'?'warn':'knock')}<time>${e.time}</time> [${e.tag}]<br>${e.msg}</div>`).join('')||'No matching events'
+ el.scrollTop=pauseLog?y:el.scrollHeight
+}
+function startRec(){recording=true;rows=0;elapsed=0;marks=[];recStart=now;eventLog('INFO','REC','Stream started')}
+function flush(){
+ if(!recording)return
+ recording=false;sessions.unshift({file:'LAB_'+pad(seq++)+'.csv.gz',rows,elapsed,marks:[...marks]})
+ pending=inspect=-1;eventLog('INFO','REC','Flushed '+rows+' rows')
+}
+function recPaint(){
+ put('elapsed',clock(elapsed));put('rows',rows);put('size',fmt(rows*.00048,3));put('write',recording?fmt(rate()*.48,1):'0.0')
+ put('free',fmt(Math.max(0,32-(sessions.reduce((a,s)=>a+s.rows,0)+(recording?rows:0))*.00000048),3))
+ put('marks',marks.length+' MARKERS / '+(marks.at(-1)||'--'))
+}
+
+function lockOut(reason){
+ cancelHold();engaged=false;enable=false;dwell=0;benchEnd=0;op=0
+ eventLog(halt?'FAULT':'CAUTION','POLICY',reason);ack(reason)
+}
+function click(id){
+ const [act,arg]=id.split(':'),i=+arg
+ if(sound&&window.AudioContext&&act!=="stop"&&act!=="lock"){const ctx=new AudioContext(),osc=ctx.createOscillator(),gain=ctx.createGain();gain.gain.value=.025;osc.connect(gain);gain.connect(ctx.destination);osc.start();osc.stop(ctx.currentTime+.04);osc.onended=()=>ctx.close()}
+ switch(act){
+ case 'day':day=!!i;break
+ case 'wide':wide=!!i;break
+ case 'tab':tab=i;armed=-1;return render(true)
+ case 'stop':halt=true;lockOut('Stop interlock active');if(haptic)navigator.vibrate?.(100);break
+ case 'resetStop':halt=false;ack('Stop reset / LOCKED');break
+ case 'dismiss':$('ack').hidden=true;return
+ case 'mode':if(i!==mode){mode=i;online=paused=scanning=false;lockOut('Transport changed')}break
+ case 'connect':
+ if(!online&&mode===0&&(!/^\d+(\.\d+){3}$/.test(host)||host.split('.').some(x=>+x>255)||!/^\d+$/.test(port)||+port<1||+port>65535))return ack('Check IP and port')
+ online=!online;paused=false;age=0;if(!online)lockOut('Disconnected')
+ eventLog('INFO','LINK',online?'Connected':'Offline');break
+ case 'pause':paused=!paused;break
+ case 'scan':scanning=!scanning;break
+ case 'peer':peer=i;break
+ case 'hud':hud=i?50:20;break
+ case 'audio':sound=!sound;break
+ case 'haptic':haptic=!haptic;break
+ case 'preset':profile=i;break
+ case 'applyPreset':if(profile!==3)curves=axes.map(()=>[[.04,.08,.12][profile],[.3,.55,.7][profile],[1,.65,.25][profile],false]);activeHash=hash();ack('Preset applied');break
+ case 'defaults':profile=0;curves=defaults();binding=actions.map((_,k)=>(k+1)%12);armed=-1;activeHash=hash();break
+ case 'save':if(binding.some((_,k)=>conflict(k)))return;activeHash=hash();ack('Mapping applied');break
+ case 'invert':curves[i][3]=!curves[i][3];profile=3;break
+ case 'capture':armed=armed===i?-1:i;bindings();return
+ case 'bit':return edge(i)
+ case 'camera':cam=i===4?0:i;turn=0;break
+ case 'family':family=i;cursor=null;break
+ case 'window':windowS=[2,5,10][i];break
+ case 'freeze':frozen=frozen===null?t:null;break
+ case 'scale':autoScale=!autoScale;break
+ case 'clearScope':clearAt=frozen??t;cursor=null;break
+ case 'uncursor':cursor=null;break
+ case 'startup':if(engaged||benchEnd)lockOut('Startup changed');startup=i;break
+ case 'enable':enable=!enable;if(!enable){dwell=0;if(engaged||benchEnd)lockOut('Enable released')}break
+ case 'upper':upper=!upper;break
+ case 'op':if(i===0||engaged||benchEnd)lockOut('Mode changed');op=i;break
+ case 'lock':lockOut('Locked out');break
+ case 'ping':ping=true;eventLog('INFO','BUS','Readiness queried');break
+ case 'logMode':logMode=!!i;break
+ case 'startRec':startRec();break
+ case 'stopRec':flush();break
+ case 'autoRec':autoRec=!autoRec;break
+ case 'split':split=!split;break
+ case 'mark':if(recording){marks.push(stamp()+' '+arg);rows++;eventLog('INFO','REC',arg);ack('Marker / '+arg)}return
+ case 'inspect':inspect=inspect===i?-1:i;pending=-1;break
+ case 'delete':if(pending===i){sessions.splice(i,1);inspect=pending=-1}else pending=i;break
+ case 'filter':filter=i;terminal();all('[data-act^="filter:"]').forEach((n,k)=>n.setAttribute('aria-pressed',i===k));return
+ case 'pauseLog':pauseLog=!pauseLog;document.querySelector('[data-act=pauseLog]').setAttribute('aria-pressed',pauseLog);terminal();return
+ case 'clearLog':events=[];terminal();return
+ }
+ render()
+}
+document.addEventListener('click',e=>{const el=e.target.closest('[data-act]');if(el&&!el.disabled)click(el.dataset.act)})
+document.addEventListener('toggle',e=>{const el=e.target;if(el.dataset?.axis!==undefined&&el.isConnected){const i=+el.dataset.axis;if(el.open)opened.add(i);else opened.delete(i);paintFaders()}},true)
+document.addEventListener('input',e=>{
+ let el=e.target,id=el.id,v=+el.value
+ if(id==='port')port=el.value
+ if(id==='host')host=el.value
+ if(id==='sim')sim=v
+ if(/^a\d\d$/.test(id)){curves[+id[1]][+id[2]]=v;profile=3;all('[data-act^="preset:"]').forEach((n,k)=>n.setAttribute('aria-pressed',k===3))}
+ if(/^p\d$/.test(id))limits[+id[1]]=v
+ if(id.startsWith('bind')){binding[+id.slice(4)]=v;bindings()}
+})
+document.addEventListener('pointerdown',e=>{
+ const el=e.target.closest('[data-hold]')
+ if(el&&e.button===0){el.setPointerCapture(e.pointerId);beginHold(el,e.pointerId)}
+})
+for(const type of ['pointerup','pointercancel','lostpointercapture'])document.addEventListener(type,e=>{if(hold&&hold.key===e.pointerId)cancelHold()})
+document.addEventListener('pointermove',e=>{
+ if(hold?.key===e.pointerId){const r=hold.el.getBoundingClientRect();if(e.clientX<r.left||e.clientX>r.right||e.clientY<r.top||e.clientY>r.bottom)cancelHold()}
+})
+document.addEventListener('keydown',e=>{
+ if(e.repeat)return
+ if(e.target.dataset.hold&&[' ','Enter'].includes(e.key)){e.preventDefault();beginHold(e.target,e.key);return}
+ if(tab===1&&e.key.length===1&&!e.ctrlKey&&!e.altKey&&!['INPUT','SELECT'].includes(e.target.tagName)){
+ const i='1234567890-='.indexOf(e.key);if(i>=0)edge(i)
+ }
+})
+document.addEventListener('keyup',e=>{if(hold?.key===e.key)cancelHold()})
+document.addEventListener('focusout',e=>{if(hold?.el===e.target)cancelHold()})
+window.addEventListener('blur',cancelHold)
+document.addEventListener('visibilitychange',()=>{cancelHold();dwell=0})
+window.addEventListener('resize',fit)
+function paint(){
+ const stale=online&&age>500,live=online&&!stale
+ put('link',!online?'OFFLINE':stale?'STALE':['UDP','BLE','SIM'][mode]+' '+rate()+'Hz')
+ $('link').style.color=stale?C.cautionInk:!online?C.ink2:[C.passInk,C.bleAccent,C.cautionInk][mode]
+ put('up',clock(t));put('loop','500 / '+loadUs());put('temp',fmt(2*sin(t),1)+' / '+thermal())
+ put('state',halt?'FAULT':engaged?'ACTIVE':benchEnd?'BENCH':'LOCKED')
+ $('state').className='badge '+(halt?'fail':engaged?'':benchEnd?'warn':'knock')
+ $('fault').hidden=!(halt||stale)
+ put('fault',halt?'STOP INTERLOCK / Reset in LINK':stale?'STALE LINK / RX age > 500 ms':'')
+ $('fault').className=halt?'fail':'warn'
+ $('beacon').style.opacity=live&&packet%50<30?'1':'.4'
+ beat('beat')
+ if(tab===0){
+ beat('health')
+ ;[rate(),live?mode===2?'0.0':'4.1':'--',packet,Math.floor(packet/5),live?'0.00':'--','03.1'].forEach((x,i)=>put(['rate','rtt','rx','tx','drop','ver'][i],x))
+ }else if(tab===1)inputPaint()
+ else if(tab===2)posePaint()
+ else if(tab===3)scopePaint()
+ else if(tab===4)policyPaint()
+ else if(!logMode)recPaint()
+ if(tab===1||tab===4)paintFaders()
+}
+function tick(ms){
+ now=ms;dt=Math.max(0,now-last);last=now
+ if(dt>=150){cancelHold();dwell=0;if(engaged||benchEnd){lockOut('Sampling gap');if(tab===4)render()}}
+ const n=Math.max(0,Math.floor((now-lastFrame)/20))
+ if(n>0)lastFrame+=n*20
+ const before=age
+ if(online&&!paused){packet+=n;t+=n/50;age=now-lastFrame
+ if(n){peak=Math.max(peak,loadUs());total+=loadUs()*n;samples+=n;if(recording)rows+=n}
+ }else age+=dt
+ if(before<=500&&age>500&&online)eventLog('CAUTION','LINK','Stale telemetry')
+ if(testGate().every(Boolean))dwell=Math.min(500,dwell+(dt>=150?0:dt))
+ else{dwell=0;if(engaged||benchEnd){lockOut('Gate lost');if(tab===4)render()}}
+ if(benchEnd&&ms>=benchEnd){benchEnd=0;eventLog('INFO','POLICY','Bench run complete')}
+ if(recording){elapsed=(now-recStart)/1000;if(split&&rows*.00048>=100){flush();startRec();if(tab===5)render()}}
+ updateHold()
+ if(ms-lastPaint>=1000/hud){lastPaint=ms-((ms-lastPaint)%(1000/hud));paint()}
+ requestAnimationFrame(tick)
+}
+eventLog('INFO','LINK','Local simulator connected')
+eventLog('INFO','BUS','Six nodes ready')
+eventLog('INFO','POLICY','Outputs locked')
+render(true);requestAnimationFrame(tick)
+</script>
+</body>
+</html>

@@ -184,6 +184,20 @@ class Receiver {
     return out;
   }
 
+  static std::array<std::uint8_t, sizeof(ds5_telemetry_ext_frame_t)> FinalizeTelemetryExt(
+      ds5_telemetry_ext_frame_t& ext, std::uint8_t seq) {
+    ext.sof0 = DS5_REMOTE_SOF0;
+    ext.sof1 = DS5_REMOTE_SOF1;
+    ext.msg_type = DS5_MSG_TELEMETRY_EXT_DOWN;
+    ext.seq = seq;
+    std::array<std::uint8_t, sizeof(ds5_telemetry_ext_frame_t)> out{};
+    std::memcpy(out.data(), &ext, sizeof(ext));
+    const std::uint16_t crc = ds5_crc16_ccitt(out.data(), sizeof(ext) - sizeof(std::uint16_t));
+    ext.crc16 = crc;
+    std::memcpy(out.data() + sizeof(ext) - sizeof(std::uint16_t), &crc, sizeof(crc));
+    return out;
+  }
+
   std::uint32_t ValidFrames() const { return valid_frames_; }
   std::uint32_t ValidAppCommands() const { return valid_app_cmds_; }
   std::uint32_t DroppedAppCommands() const { return dropped_app_cmds_; }

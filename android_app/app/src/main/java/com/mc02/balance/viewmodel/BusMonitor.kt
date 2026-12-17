@@ -20,6 +20,10 @@ object BusMonitor {
         }
     }
 
-    fun requiresFeedback(cmd: Int, arg: Int) = cmd == BridgeProtocol.ACT_TIMED_RUN ||
-        (cmd == BridgeProtocol.ACT_ARM_TELEOP && (arg and 0xff) != 0)
+    /**
+     * Passive-only telemetry policy: Android never blocks command transmission locally.
+     * MC02 firmware owns all arming/safety/interlock enforcement.
+     */
+    @Suppress("UNUSED_PARAMETER")
+    fun requiresFeedback(cmd: Int, arg: Int): Boolean = false
 }

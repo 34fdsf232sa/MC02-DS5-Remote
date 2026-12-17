@@ -162,7 +162,9 @@ fun Pose3dScene(
     onElevationChange: (Float) -> Unit,
     onZoomChange: (Float) -> Unit,
     cache: PoseDrawCache,
-    modifier: Modifier = Modifier
+    modifier: Modifier = Modifier,
+    gimbalYawRad: Float = 0f,
+    gimbalPitchRad: Float = 0f
 ) {
     val p = Mc02Theme.palette
     val flingScope = rememberCoroutineScope()
@@ -240,7 +242,19 @@ fun Pose3dScene(
             androidx.compose.ui.viewinterop.AndroidView(
                 factory = { CadViewport(it) },
                 modifier = Modifier.fillMaxSize(),
-                update = { it.submit(telemetry, leftPose, rightPose, frameMs, camAzimuthDeg, camElevationDeg, zoom) }
+                update = {
+                    it.submit(
+                        t = telemetry,
+                        l = leftPose,
+                        r = rightPose,
+                        ms = frameMs,
+                        az = camAzimuthDeg,
+                        el = camElevationDeg,
+                        zoom = zoom,
+                        gimbalYawRad = gimbalYawRad,
+                        gimbalPitchRad = gimbalPitchRad
+                    )
+                }
             )
         } else Canvas(modifier = Modifier.fillMaxSize()) {
             drawChassis3dScene(
@@ -447,7 +461,13 @@ private fun DrawScope.drawChassis3dScene(
     val centre = projectWorld(0f, 0f, 0f)
     val plumbFoot = projectWorld(0f, 0f, gridZ)
     drawLine(palette.ink3.copy(alpha = 0.8f), centre, plumbFoot, u, pathEffect = cache.dashFine)
-    drawCircle(palette.ink3.copy(alpha = 0.8f), radius = 2.5f * u, center = plumbFoot, style = Stroke(width = u))
+    val plumbSq = 5f * u
+    drawRect(
+        color = palette.ink3.copy(alpha = 0.8f),
+        topLeft = Offset(plumbFoot.x - plumbSq * 0.5f, plumbFoot.y - plumbSq * 0.5f),
+        size = Size(plumbSq, plumbSq),
+        style = Stroke(width = u)
+    )
 
     // 4) 3D chassis body box with depth-cued edges & red +X front highlight
     val c0 = projectBody(-hx, -hy, -hz)

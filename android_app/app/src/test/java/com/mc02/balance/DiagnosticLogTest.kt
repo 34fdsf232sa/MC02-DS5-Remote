@@ -71,4 +71,36 @@ class DiagnosticLogTest {
         assertEquals(3, out.toString("UTF-8").lines().count { "mask=" in it })
         log.close()
     }
+
+    @Test fun handlesExtTelemetryKeymapAndAutoManualRecordingControls() {
+        val log = DiagnosticLog(tmp.root)
+        try {
+            log.setAutoRecord(false)
+            log.connection("WIFI_UDP", true)
+            assertNull(log.recorder.state.value.active)
+
+            log.startManualRecording()
+            log.receive(TelemetryExtFrame(seq = 12, batteryV = 24.5f, standupMode = 1, standupPhase = 4))
+            log.receive(KeymapWirePayload(seq = 33, payload64 = ByteArray(64)))
+            assertTrue(log.snapshot().lines.any { "KEYMAP seq=33 bytes=64" in it })
+            assertFalse(log.snapshot().lines.any { "EXT seq=12" in it })
+
+            // Manual recording stays active across transient disconnect
+            log.connection("WIFI_UDP", false)
+            assertTrue(log.snapshot().recording)
+            log.stopManualRecording()
+            assertFalse(log.snapshot().recording)
+
+            // Enabling recordSim allows DEMO_SIM auto-recording when autoRecordEnabled is true
+            log.setAutoRecord(true)
+            log.setRecordSim(true)
+            log.connection("DEMO_SIM", true)
+            log.receive(TelemetryFrame(seq = 1))
+            assertTrue(log.snapshot().recording)
+            log.connection("DEMO_SIM", false)
+            assertFalse(log.snapshot().recording)
+        } finally {
+            log.close()
+        }
+    }
 }

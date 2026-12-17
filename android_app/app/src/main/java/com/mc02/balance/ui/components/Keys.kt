@@ -35,12 +35,13 @@ import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.drawscope.ContentDrawScope
-import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.node.DelegatableNode
 import androidx.compose.ui.node.DrawModifierNode
 import androidx.compose.ui.node.invalidateDraw
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalHapticFeedback
+import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.onLongClick
 import androidx.compose.ui.semantics.role
@@ -59,7 +60,7 @@ import kotlin.math.floor
 /**
  * 0px instant press-invert indication replacing Material circular ripple.
  */
-data class PressInvertIndication(val overlayColor: Color) : IndicationNodeFactory {
+data class PressInvertIndication(val overlayColor: Color = Color.White) : IndicationNodeFactory {
     override fun create(interactionSource: InteractionSource): DelegatableNode =
         PressInvertNode(interactionSource, overlayColor)
 
@@ -88,7 +89,10 @@ data class PressInvertIndication(val overlayColor: Color) : IndicationNodeFactor
         override fun ContentDrawScope.draw() {
             drawContent()
             if (isPressed) {
-                drawRect(overlayColor.copy(alpha = 0.24f))
+                drawRect(
+                    Color.White.copy(alpha = 0.24f),
+                    blendMode = androidx.compose.ui.graphics.BlendMode.Difference
+                )
             }
         }
     }
@@ -161,6 +165,9 @@ fun PrimaryKey(
     trailing: (@Composable RowScope.() -> Unit)? = null
 ) {
     val p = Mc02Theme.palette
+    val context = LocalContext.current
+    val view = LocalView.current
+    val haptics = LocalHapticFeedback.current
     val bg = if (enabled) p.knockout else p.surfaceRaised
     val fg = if (enabled) p.onKnockout else p.ink3
     val border = if (enabled) p.matrixStrong else p.matrixLine
@@ -176,7 +183,10 @@ fun PrimaryKey(
                 indication = PressInvertIndication(p.cobalt),
                 enabled = enabled,
                 role = Role.Button,
-                onClick = onClick
+                onClick = {
+                    Mc02Haptics.tap(context, view, haptics)
+                    onClick()
+                }
             )
             .padding(horizontal = 12.dp, vertical = 8.dp),
         contentAlignment = Alignment.Center
@@ -209,6 +219,9 @@ fun SecondaryKey(
     trailing: (@Composable RowScope.() -> Unit)? = null
 ) {
     val p = Mc02Theme.palette
+    val context = LocalContext.current
+    val view = LocalView.current
+    val haptics = LocalHapticFeedback.current
     val fg = if (enabled) (accent ?: p.ink) else p.ink3
     val border = if (enabled) (accent ?: p.matrixStrong) else p.matrixLine
     val interactionSource = remember { MutableInteractionSource() }
@@ -223,7 +236,10 @@ fun SecondaryKey(
                 indication = PressInvertIndication(p.ink),
                 enabled = enabled,
                 role = Role.Button,
-                onClick = onClick
+                onClick = {
+                    Mc02Haptics.tap(context, view, haptics)
+                    onClick()
+                }
             )
             .padding(horizontal = 10.dp, vertical = 8.dp),
         contentAlignment = Alignment.Center
@@ -253,6 +269,9 @@ fun DangerKey(
     minHeight: Dp = Mc02Dimens.PrimaryKey
 ) {
     val p = Mc02Theme.palette
+    val context = LocalContext.current
+    val view = LocalView.current
+    val haptics = LocalHapticFeedback.current
     val bg = if (enabled) p.danger else p.surfaceRaised
     val fg = if (enabled) Color.Black else p.ink3
     val interactionSource = remember { MutableInteractionSource() }
@@ -267,7 +286,10 @@ fun DangerKey(
                 indication = PressInvertIndication(Color.White),
                 enabled = enabled,
                 role = Role.Button,
-                onClick = onClick
+                onClick = {
+                    Mc02Haptics.danger(context, view, haptics)
+                    onClick()
+                }
             )
             .padding(horizontal = 12.dp, vertical = 8.dp),
         contentAlignment = Alignment.Center
@@ -299,6 +321,9 @@ fun ToggleKey(
     minHeight: Dp = Mc02Dimens.MinTouch
 ) {
     val p = Mc02Theme.palette
+    val context = LocalContext.current
+    val view = LocalView.current
+    val haptics = LocalHapticFeedback.current
     val activeBg = checkedFill ?: p.cobalt
     val bg = when {
         !enabled -> p.surface
@@ -336,7 +361,10 @@ fun ToggleKey(
                 indication = PressInvertIndication(p.ink),
                 enabled = enabled,
                 role = Role.Switch,
-                onClick = { onCheckedChange(!checked) }
+                onClick = {
+                    Mc02Haptics.toggle(context, view, haptics)
+                    onCheckedChange(!checked)
+                }
             )
             .padding(top = Mc02Dimens.ActiveBar)
             .padding(horizontal = 10.dp, vertical = 6.dp),
@@ -372,8 +400,11 @@ fun HoldToConfirmKey(
     minHeight: Dp = Mc02Dimens.PrimaryKey
 ) {
     val p = Mc02Theme.palette
+    val context = LocalContext.current
+    val view = LocalView.current
     val haptics = LocalHapticFeedback.current
     val latestOnConfirm by rememberUpdatedState(onConfirm)
+    val latestEnabled by rememberUpdatedState(enabled)
     val safeDuration = durationMs.coerceAtLeast(200)
     val barColor = fillColor ?: p.cobalt
 
@@ -392,20 +423,27 @@ fun HoldToConfirmKey(
         progress = 0f
         lastStep = -1
         while (holding) {
+            if (!latestEnabled) {
+                holding = false
+                progress = 0f
+                return@LaunchedEffect
+            }
             val elapsed = (System.currentTimeMillis() - startMs).toFloat()
             val frac = (elapsed / safeDuration).coerceIn(0f, 1f)
             progress = frac
-            val step = floor(frac * 10f).toInt()
-            if (step > lastStep) {
-                lastStep = step
-                haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-            }
             if (frac >= 1f) {
-                haptics.performHapticFeedback(HapticFeedbackType.LongPress)
-                latestOnConfirm()
+                if (latestEnabled) {
+                    Mc02Haptics.holdConfirm(context, view, haptics)
+                    latestOnConfirm()
+                }
                 holding = false
                 progress = 0f
                 break
+            }
+            val step = floor(frac * 10f).toInt().coerceIn(0, 9)
+            if (step > lastStep) {
+                lastStep = step
+                Mc02Haptics.holdStep(context, view, haptics, step + 1)
             }
             delay(16L)
         }

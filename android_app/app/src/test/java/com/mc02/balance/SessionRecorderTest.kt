@@ -1,9 +1,12 @@
 package com.mc02.balance
 
+import com.mc02.balance.kinematics.WheelLegKinematics
 import com.mc02.balance.protocol.AckFrame
 import com.mc02.balance.protocol.BridgeProtocol
 import com.mc02.balance.protocol.BridgeStatusFrame
+import com.mc02.balance.protocol.TelemetryExtFrame
 import com.mc02.balance.protocol.TelemetryFrame
+import com.mc02.balance.recording.SensorColumns
 import com.mc02.balance.viewmodel.DiagnosticLog
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.runBlocking
@@ -186,6 +189,125 @@ class SessionRecorderTest {
             assertEquals("previous recording", export(reopened, false, "diagnostics").readText())
         } finally {
             reopened.close()
+        }
+    }
+
+    @Test fun fullSensorExtAndMarkersStreamToCsvWithZeroCap() {
+        assertEquals("\"坡道, \"\"test\"\"\"", SensorColumns.escapeCsv("坡道, \"test\""))
+        assertEquals(134, SensorColumns.columns.size)
+        assertEquals(47, SensorColumns.extValues(null).size)
+        assertTrue(SensorColumns.extValues(null).all { it == null })
+
+        val log = DiagnosticLog(tmp.root)
+        try {
+            log.connection("WIFI_UDP", true)
+            val leftPose = WheelLegKinematics.solveLeft(0.50f, -0.20f)
+            val rightPose = WheelLegKinematics.solveRight(0.45f, -0.25f)
+            log.updateKinematics(leftPose, rightPose)
+
+            val extFrame = TelemetryExtFrame(
+                seq = 9,
+                uptimeMs = 4567L,
+                dqHipRadS = floatArrayOf(1.25f, -0.5f, 0.75f, -1.0f),
+                qHipTargetRad = floatArrayOf(0.42f, -0.22f, 0.43f, -0.23f),
+                hipTempC = intArrayOf(38, 39, 40, 41),
+                wheelTempC = intArrayOf(35, 36),
+                hipFaultState = intArrayOf(0, 1, 0, 2),
+                gimbalYawRad = 0.35f,
+                gimbalPitchRad = -0.12f,
+                gimbalDyawRadS = 0.8f,
+                gimbalDpitchRadS = -0.4f,
+                gimbalTauNm = floatArrayOf(0.15f, -0.05f),
+                headImuRpyDeg = floatArrayOf(1.5f, -2.5f, 90.0f),
+                rlAction = floatArrayOf(0.125f, -0.25f, 0.5f, -0.75f, 1.0f, -1.0f),
+                l0M = floatArrayOf(0.245f, 0.248f),
+                vEstMps = 1.375f,
+                staggerMm = 12.5f,
+                batteryV = 25.4f,
+                busCurrentA = 8.25f,
+                handoffDwellMs = 300,
+                standupMode = 4,
+                standupPhase = 5,
+                chassisMode = 2,
+                blendWeightPct = 85,
+                guardFlags = 0x3F,
+                activeKeymapId = 3,
+                activeKeymapHash = 0xABCD
+            )
+            log.receive(extFrame)
+            log.receive(BridgeStatusFrame(seq = 4, picoUptimeMs = 4560L, lx = 0.5f, buttons = 3))
+            log.addMarker("台阶起步")
+
+            val tFrame1 = TelemetryFrame(
+                seq = 10,
+                uptimeMs = 4580L,
+                qHipRad = floatArrayOf(0.50f, -0.20f, 0.45f, -0.25f),
+                accMps2 = floatArrayOf(0f, 3f, 4f)
+            )
+            log.receive(tFrame1)
+            log.receive(tFrame1.copy(seq = 11, uptimeMs = 4600L))
+            log.connection("WIFI_UDP", false)
+
+            val lines = export(log, true).readLines()
+            assertEquals(3, lines.size)
+            val columns = lines.first().split(',')
+            assertEquals(134, columns.size)
+            assertEquals(columns.size, columns.distinct().size)
+
+            val row1Fields = lines[1].split(',')
+            val row2Fields = lines[2].split(',')
+            assertEquals(134, row1Fields.size)
+            assertEquals(134, row2Fields.size)
+
+            val row1 = columns.zip(row1Fields).toMap()
+            val row2 = columns.zip(row2Fields).toMap()
+            assertEquals("1.25", row1["dq_lf_rads"])
+            assertEquals("0.35", row1["gimbal_yaw_rad"])
+            assertEquals("0.125", row1["rl_act_0"])
+            assertEquals("1.375", row1["v_est_mps"])
+            assertEquals("12.5", row1["stagger_mm"])
+            assertEquals("25.4", row1["battery_v"])
+            assertEquals("4", row1["standup_mode"])
+            assertEquals("台阶起步", row1["event_marker"])
+            assertEquals(leftPose.virtualLengthM.toString(), row1["l0_left_m"])
+            assertEquals("5.0", row1["acc_norm_mps2"])
+
+            // Pending marker must be cleared immediately after the next telemetry CSV row.
+            assertEquals("", row2["event_marker"])
+        } finally {
+            log.close()
+        }
+    }
+
+    @Test fun slimLogModeSkipsTelemetryRowsWhileKeepingFullCsvAndEvents() {
+        val log = DiagnosticLog(tmp.root)
+        try {
+            log.setSlimLogOnly(true)
+            log.connection("WIFI_UDP", true)
+            log.addMarker("开始耐力")
+            log.receive(AckFrame(5, BridgeProtocol.ACT_ARM_TELEOP, 0, IntArray(4), 0L))
+            repeat(2000) { n ->
+                if (n % 10 == 0) {
+                    log.receive(TelemetryExtFrame(seq = n and 255, batteryV = 24.8f))
+                    log.receive(BridgeStatusFrame(seq = (n / 10) and 255, lx = 0.25f))
+                }
+                log.receive(TelemetryFrame(seq = n and 255, uptimeMs = n * 20L))
+            }
+            log.connection("WIFI_UDP", false)
+
+            val csv = export(log, true)
+            assertEquals(2001, csv.useLines { it.count() })
+
+            val rawLog = export(log, false)
+            assertTrue("Expected slim .log < 5 KB, was ${rawLog.length()} bytes", rawLog.length() < 5L * 1024L)
+            val logText = rawLog.readText()
+            assertTrue("MARKER 开始耐力" in logText)
+            assertTrue("APP ACK" in logText)
+            assertFalse(" TLM " in logText)
+            assertFalse(" PICO " in logText)
+            assertFalse(" EXT " in logText)
+        } finally {
+            log.close()
         }
     }
 }

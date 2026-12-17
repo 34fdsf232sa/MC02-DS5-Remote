@@ -1,10 +1,12 @@
 package com.mc02.balance.recording
 
+import com.mc02.balance.kinematics.ClosedChainLegPose
 import com.mc02.balance.protocol.AckFrame
 import com.mc02.balance.protocol.BridgeStatusFrame
+import com.mc02.balance.protocol.TelemetryExtFrame
 import com.mc02.balance.protocol.TelemetryFrame
 
-/** The first 17 columns retain the scope CSV order. Numeric conversions are locale independent. */
+/** The first 77 columns retain the legacy telemetry + bridge CSV order. Numeric conversions are locale independent. */
 internal object SensorColumns {
     private val telemetry = (
         "time_s,roll_deg,pitch_deg,yaw_deg,gyro_y_rads,q_lf_rad,q_lr_rad,q_rf_rad,q_rr_rad," +
@@ -20,17 +22,46 @@ internal object SensorColumns {
         "pico_phone_epoch_ms,pico_seq,pico_uptime_ms,pico_flags,pico_ds5_battery," +
         "ds5_lx,ds5_ly,ds5_rx,ds5_ry,ds5_l2,ds5_r2,ds5_buttons,mc02_rx_lo,uart_tx_lo"
     ).split(',')
-    val header = (telemetry + bridge).joinToString(",")
+    private val kinematics = (
+        "l0_left_m,l0_right_m,phi0_left_rad,phi0_right_rad," +
+        "hip_diff_l_rad,hip_diff_r_rad,knee_l_rad,knee_r_rad,acc_norm_mps2"
+    ).split(',')
+    private val ext = (
+        "dq_lf_rads,dq_lr_rads,dq_rf_rads,dq_rr_rads," +
+        "q_tgt_lf_rad,q_tgt_lr_rad,q_tgt_rf_rad,q_tgt_rr_rad," +
+        "temp_lf_c,temp_lr_c,temp_rf_c,temp_rr_c,temp_wl_c,temp_wr_c," +
+        "fault_lf,fault_lr,fault_rf,fault_rr," +
+        "gimbal_yaw_rad,gimbal_pitch_rad,gimbal_dyaw_rads,gimbal_dpitch_rads,gimbal_tau_yaw_nm,gimbal_tau_pitch_nm," +
+        "head_roll_deg,head_pitch_deg,head_yaw_deg," +
+        "rl_act_0,rl_act_1,rl_act_2,rl_act_3,rl_act_4,rl_act_5," +
+        "l0_mcu_l_m,l0_mcu_r_m,v_est_mps,stagger_mm,battery_v,bus_current_a,handoff_dwell_ms," +
+        "standup_mode,standup_phase,chassis_mode,blend_weight_pct,guard_flags,active_keymap_id,active_keymap_hash"
+    ).split(',')
+    private val marker = listOf("event_marker")
+
+    val columns = telemetry + bridge + kinematics + ext + marker
+    val header = columns.joinToString(",")
     val emptyBridge = ",".repeat(bridge.size - 1)
+    val emptyExt = ",".repeat(ext.size - 1)
+
+    init {
+        check(telemetry.size == 63)
+        check(bridge.size == 14)
+        check(kinematics.size == 9)
+        check(ext.size == 47)
+        check(marker.size == 1)
+        check(columns.size == 134)
+        check(columns.distinct().size == 134)
+    }
 
     fun picoValues(f: BridgeStatusFrame, epochMs: Long) = with(f) {
         listOf<Number>(epochMs, seq, picoUptimeMs, bridgeFlags, ds5Battery, lx, ly, rx, ry,
             l2, r2, buttons, mc02RxFramesLo, uartTxFramesLo)
-    }
+    }.also { check(it.size == bridge.size) }
 
     fun values(f: TelemetryFrame, epochMs: Long, seconds: Double, request: Pair<Int, Int>?,
                ack: AckFrame?) = with(f) {
-        buildList<Number?> {
+        buildList<Number?>(telemetry.size) {
             add(seconds)
             addAll(listOf(rollDeg, pitchDeg, yawDeg, gyroRadS[1]))
             addAll(qHipRad.asList())
@@ -52,6 +83,60 @@ internal object SensorColumns {
                 leftWheelEscId, rightWheelEscId, leftWheelSign, rightWheelSign))
             addAll(listOf(request?.first, request?.second, ack?.seq, ack?.cmdId, ack?.status))
         }
+    }.also { check(it.size == telemetry.size) }
+
+    fun kinematicsValues(
+        t: TelemetryFrame,
+        left: ClosedChainLegPose?,
+        right: ClosedChainLegPose?
+    ): List<Number?> = listOf<Number?>(
+        left?.virtualLengthM,
+        right?.virtualLengthM,
+        left?.virtualPitchRad,
+        right?.virtualPitchRad,
+        t.qHipRad[0] - t.qHipRad[1],
+        t.qHipRad[2] - t.qHipRad[3],
+        left?.kneeRelAngleRad,
+        right?.kneeRelAngleRad,
+        t.accNormMps2
+    ).also { check(it.size == kinematics.size) }
+
+    fun extValues(frame: TelemetryExtFrame?): List<Number?> {
+        if (frame == null) return List(ext.size) { null }
+        return buildList<Number?>(ext.size) {
+            addAll(frame.dqHipRadS.asList())
+            addAll(frame.qHipTargetRad.asList())
+            addAll(frame.hipTempC.asList())
+            addAll(frame.wheelTempC.asList())
+            addAll(frame.hipFaultState.asList())
+            add(frame.gimbalYawRad)
+            add(frame.gimbalPitchRad)
+            add(frame.gimbalDyawRadS)
+            add(frame.gimbalDpitchRadS)
+            addAll(frame.gimbalTauNm.asList())
+            addAll(frame.headImuRpyDeg.asList())
+            addAll(frame.rlAction.asList())
+            addAll(frame.l0M.asList())
+            add(frame.vEstMps)
+            add(frame.staggerMm)
+            add(frame.batteryV)
+            add(frame.busCurrentA)
+            add(frame.handoffDwellMs)
+            add(frame.standupMode)
+            add(frame.standupPhase)
+            add(frame.chassisMode)
+            add(frame.blendWeightPct)
+            add(frame.guardFlags)
+            add(frame.activeKeymapId)
+            add(frame.activeKeymapHash)
+        }.also { check(it.size == ext.size) }
+    }
+
+    /** RFC-4180 CSV field escaping. */
+    fun escapeCsv(text: String): String {
+        if (text.isEmpty()) return ""
+        val needsQuotes = text.any { it == ',' || it == '"' || it == '\n' || it == '\r' }
+        return if (!needsQuotes) text else "\"${text.replace("\"", "\"\"")}\""
     }
 
     fun namedValues(values: List<Number?>, pico: Boolean = false) = buildString {

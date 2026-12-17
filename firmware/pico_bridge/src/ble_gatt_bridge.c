@@ -28,7 +28,7 @@ static const uint8_t kNusServiceUuid128Le[16] = {
     0x93, 0xF3, 0xA3, 0xB5, 0x01, 0x00, 0x40, 0x6E,
 };
 
-#define BLE_TX_RING_CAPACITY 512u
+#define BLE_TX_RING_CAPACITY 1024u
 
 static hci_con_handle_t g_ble_con_handle = HCI_CON_HANDLE_INVALID;
 static bool g_ble_notify_enabled = false;
@@ -37,6 +37,7 @@ static uint16_t g_rx_value_handle = 0;
 static uint16_t g_tx_value_handle = 0;
 static uint16_t g_tx_cccd_handle = 0;
 static ble_app_cmd_cb_t g_on_cmd = NULL;
+static ble_keymap_cfg_cb_t g_on_keymap = NULL;
 
 static btstack_packet_callback_registration_t g_hci_cb_reg;
 static btstack_context_callback_registration_t g_notify_cb_reg;
@@ -103,8 +104,9 @@ static void ble_feed_rx_bytes(const uint8_t* data, uint16_t len) {
     while (g_rx_len >= 3u) {
       const uint8_t msg_type = g_rx_stream[2];
       const size_t expected = ds5_expected_frame_size(msg_type);
-      if ((msg_type != DS5_MSG_APP_CMD_UP && msg_type != DS5_MSG_APP_HELLO) || expected == 0u ||
-          expected > sizeof(g_rx_stream)) {
+      if ((msg_type != DS5_MSG_APP_CMD_UP && msg_type != DS5_MSG_APP_HELLO &&
+           msg_type != DS5_MSG_KEYMAP_CFG_UP) ||
+          expected == 0u || expected > sizeof(g_rx_stream)) {
         rx_resync_from(1u);
         continue;
       }
@@ -122,6 +124,10 @@ static void ble_feed_rx_bytes(const uint8_t* data, uint16_t len) {
         ds5_app_cmd_frame_t cmd;
         memcpy(&cmd, g_rx_stream, sizeof(cmd));
         g_on_cmd(&cmd);
+      } else if (msg_type == DS5_MSG_KEYMAP_CFG_UP && g_on_keymap != NULL) {
+        ds5_keymap_frame_t cfg;
+        memcpy(&cfg, g_rx_stream, sizeof(cfg));
+        g_on_keymap(&cfg);
       }
       rx_shift_left(expected);
     }
@@ -242,8 +248,10 @@ static void ble_hci_packet_handler(uint8_t packet_type, uint16_t channel, uint8_
   }
 }
 
-void ble_gatt_bridge_init(const char* device_name, ble_app_cmd_cb_t on_cmd) {
+void ble_gatt_bridge_init(const char* device_name, ble_app_cmd_cb_t on_cmd,
+                          ble_keymap_cfg_cb_t on_keymap) {
   g_on_cmd = on_cmd;
+  g_on_keymap = on_keymap;
   const size_t name_len = strlen(device_name);
 
   // 1) 运行时构建 ATT 数据库（GAP + GATT + Nordic UART Service）
@@ -312,7 +320,8 @@ void ble_gatt_bridge_send(const uint8_t* data, size_t len) {
   // 若队列剩余空间不足以容纳整帧，整帧丢弃以保证接收端不会拼出半截坏帧（控制应答帧体积小优先放行）
   const uint16_t free_space = (uint16_t)(BLE_TX_RING_CAPACITY - g_tx_count);
   if (len > free_space) {
-    if (data[2] == DS5_MSG_ACK_DOWN && len <= BLE_TX_RING_CAPACITY) {
+    if ((data[2] == DS5_MSG_ACK_DOWN || data[2] == DS5_MSG_KEYMAP_CFG_DOWN) &&
+        len <= BLE_TX_RING_CAPACITY) {
       g_tx_head = 0;
       g_tx_count = 0;
     } else {

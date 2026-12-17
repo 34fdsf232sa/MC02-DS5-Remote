@@ -1,37 +1,49 @@
-# MC02-DS5-Remote
+# MC02-DS5-Remote (v3.0.0)
 
-基于 **Raspberry Pi Pico W / Pico 2 W (Bluepad32 + CYW43 Wi-Fi SoftAP + BLE GATT)**、**达妙 DM-MC02 (STM32H723VGT6)** 与 **Android 配套调参/校准应用** 的三模无线遥控与实时遥测系统。
+基于 **Raspberry Pi Pico W / Pico 2 W (Bluepad32 + CYW43 Wi-Fi SoftAP + BLE GATT)**、**达妙 DM-MC02 (STM32H723VGT6)** 与 **Android Calm Precision v3 控制台应用 (`versionName 3.0.0`)** 的三模无线遥控、开放键位映射、全车 3D 数字孪生与无上限流式遥测系统。
 
 适用车型（共用同一份 Pico 2 W 桥接固件，MC02 端按车型映射）：
-1. **串联/闭链轮腿步兵 (`MC02-Infantry` `feat/rl-chassis-balance-v1`)**：500 Hz 平衡内环 + 50 Hz X-CUBE-AI 双模型推理 + 50 Hz 姿态/多连杆实时遥测 + 首次装车五步校准向导
+1. **串联/闭链轮腿步兵 (`MC02-Infantry`)**：500 Hz 平衡内环 + 50 Hz X-CUBE-AI 双模型推理 + `0x82`/`0x86` 全传感器扩展遥测 + 板上自校准 IMU 与控制器自起身/360° 自扶正状态机
 2. **过洞折叠云台全向轮**（折叠状态机锁死云台输入与小陀螺，堵转限位保护）
 3. **普通全向轮重装**（斜坡加减速、功率限制，失控斜坡减速至零）
 
 ---
 
-## 一、三模无线系统架构
+## 一、v3.0.0 核心演进
+
+- **移除旧版五步装车校准向导**：彻底删除 `CalibrationWizardScreen` 与手机端 `ImuAxisSolver`（保留 `0x02..0x08` 为协议废弃占位 ID）。IMU 朝向标定与站立零点由 DM-MC02 板上固件及自起身状态机独立完成。
+- **Calm Precision v3 (`MATRIX // VOID` & `PAPER`) 六页工业控制台**：支持 `VOID`（夜场/实验室暗底）与 `PAPER`（强日光白底）双色板、1 物理像素矩阵网格、0px 直角控件、常驻顶部 `SafetyTopBar` 急停栏与响应式 Dock / NavRail 布局（`COMPACT` / `MEDIUM` / `EXPANDED`）。设计规范与交互预览见 [docs/UI_DESIGN_SYSTEM_V3.md](docs/UI_DESIGN_SYSTEM_V3.md) 与 [docs/ui_preview_v3.html](docs/ui_preview_v3.html)。
+- **38 连杆全车 3D CAD 实时渲染**：基于 `mc02_final_v6_cad_rollers_full.urdf`（`binding.json` + `cad.mesh`），在 OpenGL ES 2.0 视口中同步渲染机架底座、左右八销轴闭链轮腿 (`O-A-C-E-F-Q-K-W`)、实时云台 Yaw/Pitch、17mm 测速模块 (`speed_monitor_17mm`) 与 20 个滚轮 (`4× gw_fly_*`、`8× gw_belly_*`、`8× gw_low_*`)。
+- **开放式 DS5 动态键位映射与 Pico 片外 Flash 持久化**：支持 6 轴曲率（死区/Expo/倍率/反向）与 12 路数字按键在线抓包重绑、安全冲突拦截、JSON 导入导出，内置 5 套 RoboMaster 战队预设（`MC02 原厂标准`、`跃鹿 YueLu 风格`、`华南虎 SCUT-RL FPS 风格`、`交龙 SJTU 轮腿风格`、`港科大 ENTERPRIZE 越障`），经 `0x04` / `0x87` 帧双向同步并写入 Pico 2 W 片外 Flash。
+- **无上限 134 列全量 CSV 流式录制与前台保活服务**：引入 `0x86` (`96 B`, 50 Hz) 全传感器扩展遥测帧，由 `SessionRecorder` 以 `O(1)` 内存直写 134 列 CSV + `.log` 事件日志，并通过 `RecordingForegroundService` (`dataSync`) 在锁屏或切后台时持续写盘，支持一键打点 (`+M1`..`+M4`) 与 SAF 流式进度导出。
+- **纯被动总线监控 (`BusMonitor`)**：Android 端仅被动解析 `0x82`/`0x86`/`0x85` 上报状态与 500 ms 链路新鲜度，不主动发送总线探测帧，也不在本地截断控制指令；全部解锁与安全互锁由 MC02 固件裁决。
+- **多强度触觉反馈 (`Mc02Haptics`)**：针对点按 (`tap`)、开关切换 (`toggle`)、长按确认逐格步进 (`holdStep`)、解锁确认波形 (`holdConfirm`) 与急停/危险操作 (`danger`) 提供分级 `VibrationEffect` 触觉反馈（无震动马达设备自动回退 `HapticFeedback`）。
+
+---
+
+## 二、三模无线系统架构
 
 ```text
 DualSense (DS5) ──Classic BT (100Hz HID)──┐
                                           ▼
-Android 调参台 ◄──Wi-Fi SoftAP UDP 14550──► Pico 2 W (RP2350 + CYW43439)
-  (校准/3D姿态/ ◄──BLE GATT NUS (MTU 247)──►   │  ▲
-   60fps示波器)          UART0 921600 8N1      │  │ 50Hz 0x81 灯条/震动 + 50Hz 0x82 84B 全状态遥测
-                        (100Hz 0x01 + 0x02)    ▼  │ + 0x83 校准应答 ACK
+Android v3 控制台 ◄─Wi-Fi SoftAP UDP 14550─► Pico 2 W (RP2350 + CYW43439 + Flash Keymap)
+  (6-Tab UI /     ◄─BLE GATT NUS (MTU 247)─►   │  ▲
+   38-Link CAD /         UART0 921600 8N1      │  │ 50Hz 0x81 灯条/震动 + 50Hz 0x82/0x86 遥测
+   134-Col CSV)     (100Hz 0x01 + 0x02/0x04)   ▼  │ + 0x83 ACK + 0x85 CLI + 0x87 键位回传
                                         达妙 DM-MC02 (UART7 / UART10)
                                                │
-                                 FDCAN1 / FDCAN2 / FDCAN3 ──> 4×小米铁蛋髋关节 + 2×M3508 驱动轮
+                                 FDCAN1 / FDCAN2 / FDCAN3 ──> 4×髋关节 + 2×驱动轮 + 云台
 ```
 
 ### Pico 2 W 无线接入参数
-- **Wi-Fi SoftAP 热点名**：`MC02-RL-XXXX`（`XXXX` 取自每块 Pico 唯一 Flash ID 后两字节，多车同场绝不撞名）
+- **Wi-Fi SoftAP 热点名**：`MC02-RL-XXXX`（`XXXX` 取自每块 Pico 唯一 Flash ID 后两字节，多车同场不撞名）
 - **Wi-Fi WPA2 密码**：`mc02balance`
-- **网关与 UDP 端口**：`192.168.4.1:14550`（内置轻量 DHCP 服务自动分配 `192.168.4.100..107`；Android 端自动将 Socket 绑定至 `TRANSPORT_WIFI`，无需关闭手机 5G 流量）
-- **BLE GATT 服务**：Nordic UART Service (`6E400001-B5A3-F393-E0A9-E50E24DCCA9E`)，支持免切 Wi-Fi 直连调参与校准
+- **网关与 UDP 端口**：`192.168.4.1:14550`（内置轻量 DHCP 服务分配 `192.168.4.100..107`；Android 端自动绑定至 `TRANSPORT_WIFI`，无需关闭手机蜂窝流量）
+- **BLE GATT 服务**：Nordic UART Service (`6E400001-B5A3-F393-E0A9-E50E24DCCA9E`)，支持免切 Wi-Fi 直连调参与遥测
 
 ---
 
-## 二、DM-MC02 硬件接线与供电说明
+## 三、DM-MC02 硬件接线与供电说明
 
 优先使用 MC02 板载 **`UART7` (`PE07/PE08`)** 或 **`UART10` (`PE02/PE03`)**（均为 `GH1.25 / A1257WV-S-4P` 端子，自带独立 5V@2A DCDC 输出，不抢占主控与 BMI088 的 3.3V 系统电源，也不占用 `SWD` 调试口）。
 
@@ -40,53 +52,49 @@ Android 调参台 ◄──Wi-Fi SoftAP UDP 14550──► Pico 2 W (RP2350 + CY
 | **Pin 1：`5V`** | 串 `1N5819` / `SS14` 肖特基二极管（负极朝 Pico） | **Pin 39：`VSYS`** | 1.8~5.5V 宽压输入，防 USB 调试倒灌；**严禁接 36 脚 `3V3`** |
 | **Pin 2：`GND`** | 直连 | **Pin 38：`GND`** | 必须共地 |
 | **Pin 3：`RX`** (`PE07` / `PE02`) | 直连（交叉） | **Pin 1：`GP0`** (UART0 TX) | 双端均为 3.3V 逻辑电平 |
-| **Pin 4：`TX`** (`PE08` / `PE03`) | 直连（交叉） | **Pin 2：`GP1`** (UART0 RX) | 回传灯条/震动 + 50 Hz 姿态遥测 + 校准 ACK |
+| **Pin 4：`TX`** (`PE08` / `PE03`) | 直连（交叉） | **Pin 2：`GP1`** (UART0 RX) | 回传灯条/震动 + 50 Hz `0x82`/`0x86` 遥测 + ACK/CLI |
 
 ### 必看硬件细节
-1. **`PC15` 5V 电源使能**：MC02 的 `UART7` / `UART10` / 舵机口 `VCC_5V` 受 `PC15` (`POWER_5V_Pin`) 控制，固件初始化必须将 `PC15` 推挽输出拉高，1 号脚才有 5V 输出（`MC02-Infantry` 默认已在 `MX_GPIO_Init` 中置高）。
-2. **128B DMA 缓冲对齐**：`MC02-Infantry` 的 LibXR `.axi_ram` 串口 DMA 缓冲为 `128 B`，因此下行 `0x82` 遥测帧严格定长 `84 B` 并与 `12 B` `0x81` 手柄反馈帧错相 10 ms 发送，单拍绝不超限。
+1. **`PC15` 5V 电源使能**：MC02 的 `UART7` / `UART10` / 舵机口 `VCC_5V` 受 `PC15` (`POWER_5V_Pin`) 控制，固件初始化必须将 `PC15` 推挽输出拉高，1 号脚才有 5V 输出。
+2. **128B DMA 缓冲对齐**：MC02 串口 DMA 单帧上限 `128 B`，下行 `0x82` (`84 B`)、`0x86` (`96 B`) 与 `0x81` (`12 B`) 保持在 128 B 限制内错相发送。
 
 ---
 
-## 三、二进制协议帧一览 (`protocol/include/ds5_remote/protocol.h`)
+## 四、二进制协议帧一览 (`protocol/include/ds5_remote/protocol.h`)
 
 所有帧均采用 `0xA5 0x5A` 帧头、小端字节序与末尾 `CRC-16/CCITT-FALSE (poly=0x1021, init=0xFFFF)`：
 
 | `msg_type` | 名称 | 长度 | 方向与频率 | 用途 |
 |---|---|---|---|---|
-| `0x01` | `DS5_MSG_CMD_UP` | `22 B` | Pico -> MC02 (100 Hz) | DualSense 摇杆、扳机、16 键位与 L1 死区使能 |
-| `0x02` | `DS5_MSG_APP_CMD_UP` | `28 B` | Android -> Pico -> MC02 | 急停、总线体检、IMU 轴向/校准、四髋零点、双轮映射、模型切换、试运行 |
-| `0x03` | `DS5_MSG_APP_HELLO` | `8 B` | Android -> Pico (2 Hz) | Wi-Fi UDP 自动发现与 50 Hz 遥测流订阅心跳 |
-| `0x81` | `DS5_MSG_FEEDBACK_DOWN` | `12 B` | MC02 -> Pico (50 Hz) | 按 RL 状态驱动手柄灯条（青=锁定、黄=待命、绿=闭环、红=故障）与震动 |
-| `0x82` | `DS5_MSG_TELEMETRY_DOWN` | `84 B` | MC02 -> Pico -> Android (50 Hz) | 四元数、三轴角速度/加速度、四髋原始角/模型角/力矩、双轮转速/力矩、AI 耗时、温度 |
-| `0x83` | `DS5_MSG_ACK_DOWN` | `24 B` | MC02 / Pico -> Android | 校准与控制命令执行结果（安全互锁：解锁态自动拒绝修改零点/轴向/模型） |
-| `0x84` | `DS5_MSG_BRIDGE_STATUS_DOWN` | `36 B` | Pico -> Android (5 Hz) | Pico 在线状态、DS5 实时摇杆监控、蓝牙电量与 NVS MAC 白名单状态 |
+| `0x01` | `DS5_MSG_CMD_UP` | `22 B` | Pico -> MC02 (100 Hz) | 经动态键位映射后的摇杆、扳机、16 键位与使能状态 |
+| `0x02` | `DS5_MSG_APP_CMD_UP` | `28 B` | Android -> Pico -> MC02 | 急停、模型/MIT 切换、力矩缩放、起身/自扶正/底盘模式、手柄/键位管理（`0x02..0x08` 已废弃保留） |
+| `0x03` | `DS5_MSG_APP_HELLO` | `8 B` | Android -> Pico (2 Hz) | Wi-Fi UDP 自动发现与遥测流订阅心跳 |
+| `0x04` | `DS5_MSG_KEYMAP_CFG_UP` | `64 B` | Android -> Pico (按需) | 下发 6 轴 + 12 按键动态键位配置并可选写入 Pico Flash |
+| `0x81` | `DS5_MSG_FEEDBACK_DOWN` | `12 B` | MC02 -> Pico (50 Hz) | 按状态驱动手柄灯条与震动 |
+| `0x82` | `DS5_MSG_TELEMETRY_DOWN` | `84 B` | MC02 -> Pico -> Android (50 Hz) | 四元数、角速度/加速度、四髋、双轮、AI DWT 耗时、温度、在线掩码 |
+| `0x83` | `DS5_MSG_ACK_DOWN` | `24 B` | MC02 / Pico -> Android | 控制与配置命令执行应答 |
+| `0x84` | `DS5_MSG_BRIDGE_STATUS_DOWN` | `36 B` | Pico -> Android (5 Hz) | Pico 状态、DS5 原始未映射输入（支持抓包绑定）、蓝牙电量与 MAC 白名单 |
+| `0x85` | `DS5_MSG_CLI_RX_DOWN` | `64 B` | MC02 -> Pico -> Android | 只读终端与 FDCAN 诊断文本流分片 |
+| `0x86` | `DS5_MSG_TELEMETRY_EXT_DOWN` | `96 B` | MC02 -> Pico -> Android (50 Hz) | 关节目标角/速度/温度/故障、云台双轴、头部 IMU、6D RL 动作、电流电压、站起阶段与当前键位哈希 |
+| `0x87` | `DS5_MSG_KEYMAP_CFG_DOWN` | `64 B` | Pico -> Android (按需) | 回传 Pico 当前激活或 Flash 持久化键位配置 |
 
 ---
 
-## 四、Android 配套应用功能与云编译下载
+## 五、Android 配套应用六大模块 (`android_app/`)
 
-Android 配套应用位于 `android_app/`（Kotlin + Jetpack Compose Material 3，`minSdk 26`）：
-1. **顶部常驻急停栏 (`E-STOP`)**：任意界面一键连发 3 帧高优急停指令，立即切断全部 6 路电机力矩并复位状态机。
-2. **链路与手柄中心**：支持 Wi-Fi SoftAP UDP、BLE GATT 扫描直连与 **离线 50 Hz 轮腿物理仿真模式**；提供 DS5 双摇杆雷达图、三车识别色震动测试与 **一键锁定当前 DS5 蓝牙 MAC 白名单**。
-3. **首次装车五步校准向导**：
-   - **步骤 1**：CAN 总线与传感器实时反馈（仅读取 MC02 遥测）
-   - **步骤 2**：**两步姿态自动识别 BMI088 安装轴向**（采集水平直立 + 车头低头 ~30° 自动求解 3D 正交旋转矩阵）与静止陀螺零偏校准
-   - **步骤 3**：按标定架名义站姿（`+0.425 / -0.225 rad`）一键捕获四髋编码器零点偏移，支持单关节 `±5 / ±20 mrad` 在线微调
-   - **步骤 4**：双轮电调 ESC ID (`1..4`) 与前进正极性手推实时核对、一键翻转
-   - **步骤 5**：吊架保护下 25%~40% 低增益 2s/4s 定时平衡试车与 DS5 `L1` 正式解锁
-4. **3D 四元数姿态与双侧 CAD 闭链多连杆实时同步**：手指可拖拽旋转 3D 车身线框，底部精确渲染 `MC02-Infantry-RL` `leg_drive.json` 实车八销轴闭链机构 (`O-A-C-E-F-Q-K-W`)。
-5. **实时多通道示波器 & RL 策略控制台**：支持冻结波形、导出完整会话 CSV、在线切换 `chassis_actor (125D)` / `full_actor (145D)` 与 `MIT 阻抗 / 纯力矩` 模式，以及触发 Cortex-M7 DWT 微秒级推理基准测试。
+Android 应用基于 Kotlin + Jetpack Compose Material 3（`minSdk 26`, `targetSdk 35`），顶部常驻 **`SafetyTopBar` 急停栏**（任意页面一键连发 3 帧 `0x01` 高优急停）：
 
-### 持续诊断和导出
+1. **`01 链路` (`LinkAndDs5Screen`)**：Wi-Fi SoftAP UDP、BLE GATT 扫描直连与离线 50 Hz 仿真模式切换；心跳刻度条、DS5 双摇杆雷达、灯条/震动测试、MAC 白名单锁定、`VOID` / `PAPER` 日夜主题切换。
+2. **`02 键位` (`GamepadMappingScreen`)**：6 轴死区/Expo/倍率/极性曲线编辑器、12 路按键实时抓包绑定、冲突检测拦截、5 套 RoboMaster 战队预设（`MC02` / `跃鹿` / `华南虎` / `交龙` / `港科大`）、JSON 分享导入与 `0x04`/`0x87` Pico Flash 双向同步。
+3. **`03 姿态` (`Pose3dAndLegsScreen`)**：38 连杆 `mc02_final_v6_cad_rollers_full` 3D 线框与深度视口（含实时云台、17mm 测速与 20 滚轮）、航空姿态仪 (ADI)、左右闭链矢状面 (`O-A-C-E-F-Q-K-W`) 与髋差动限位守卫。
+4. **`04 示波` (`OscilloscopeScreen`)**：25 Hz 采样、240 点 Tek 1-2-5 刻度网格示波器（IMU & ATT / 关节与轮力矩 / 运动学 / 策略耗时四组通道）、游标卡尺读数、冻结与快捷分享 CSV。
+5. **`05 策略` (`RlConsoleScreen`)**：起身策略模式选择 (`StandupMode`)、360° 自扶正触发/取消、底盘模式 (`Follow`/`Spin`/`Independent`/`Crouch`)、云台锁定、500 Hz DWT 推理负载条、安全力矩缩放与长按解锁试车。
+6. **`06 记录` (`RecordingsScreen` + `DiagnosticLogPanel`)**：
+   - **子视图 `01 无限 CSV 录制`**：无行数与时长上限的 134 列 CSV 后台直写（`RecordingForegroundService`），实时暴露耗时、总样本、MB 大小、写入速率 (`KB/s · Hz`)、剩余存储空间与低空间警示条；支持自动录制/仿真录制/精简日志开关、`+M1`..`+M4` 一键打点及带进度条的 SAF 导出。
+   - **子视图 `02 只读诊断日志`**：被动接收 `0x85` CAN 快照、`0x83` ACK 往返耗时与 `HH:mm:ss.SSS` 时间戳事件流，支持 `全部`/`终端`/`收发`/`异常` 过滤及暂停滚动冻结。
 
-- Wi-Fi 收到有效帧或 BLE GATT 就绪后自动录制。不必等检查通过，故障发生前的帧也会保存。断连结档，重连新建会话。断网判断依据是 Pico 链路，不是单个传感器状态。
-- 示波器仅显示最近 240 个采样点；CSV 每个收到的有效遥测帧一行，附最近的 Pico 状态。LOG 另存逐帧数据、请求、应答与终端事件。冻结、清屏、切页和导出不停止写入。录制中导出为当时的快照，断开后可在「记录」中导出最终文件。
-- 不限记录行数、时长或文件大小，不自动清理。需保留足够手机空间，长测前确认录制计数递增；进程被系统终止时无法继续采集，未刷盘的数据可能丢失。卸载或清除应用数据前请导出。
-- 总线页面自动读取 MC02 已上报的 `0x82`：BMI088 在线位和六路电机反馈掩码。没有检查按钮、不发送 `PING_SENSORS`、不锁存绿灯。遥测超过 500 ms 未更新或任一路缺有效反馈时显示 `WAIT`，阻止 App 发解锁/定时试车，不拦截锁定与急停。电机侧若不主动上报，纯监听无法得到反馈；不能把这种情况当作在线。
-
-### 编译方式
-- **Android APK（GitHub Actions 云端自动构建）**：推送分支或手动触发 `.github/workflows/android-app.yml`，云端自动运行协议/轴向解算/CAD 运动学单元测试、使用 `apksigner` 校验 v1/v2/v3 签名，并同时产出已签名 R8 优化版 `MC02-Balance-Companion-Release-APK`（推荐实车手机安装）与 `MC02-Balance-Companion-Debug-APK`（推送 `v*` 标签或勾选 `publish_release` 时还会自动发布至 GitHub Releases）。
+### 编译与测试方式
+- **Android APK（GitHub Actions 云端自动构建）**：推送分支或手动触发 `.github/workflows/android-app.yml`，云端自动运行单元/协议/运动学/键位/录制测试、校验 `apksigner` v1/v2/v3 签名，并产出 `MC02-Balance-Companion-Release-APK` 与 `MC02-Balance-Companion-Debug-APK`。
 - **Pico 2 W 桥接固件 (`.uf2`)**：
   ```bash
   PICO_SDK_PATH=~/.local/opt/pico-sdk \
@@ -97,12 +105,14 @@ Android 配套应用位于 `android_app/`（Kotlin + Jetpack Compose Material 3�
 
 ---
 
-## 五、目录结构
+## 六、目录结构
 
 ```text
 .github/workflows/android-app.yml                   Android 应用云端单元测试与 APK 打包流水线
+docs/UI_DESIGN_SYSTEM_V3.md                         Calm Precision v3 设计系统规范
+docs/ui_preview_v3.html                             v3 交互式六模块浏览器预览原型
 protocol/include/ds5_remote/protocol.h              Pico (C11)、MC02 (C++20) 与 Android 共用协议定义
-firmware/pico_bridge/                               Pico 2 W (Classic BT DS5 + Wi-Fi SoftAP + BLE GATT) 固件
-firmware/mc02_adapter/include/ds5_remote/           MC02 端无硬件依赖多帧滑动重同步解包器与看门狗
-android_app/                                        Android 配套首次装车校准、3D 姿态与示波器应用
+firmware/pico_bridge/                               Pico 2 W (DS5 经典蓝牙 + 动态键位 Flash + Wi-Fi + BLE) 固件
+firmware/mc02_adapter/include/ds5_remote/           MC02 端滑动重同步解包器与看门狗适配器
+android_app/                                        Android Calm Precision v3 控制台应用与 3D CAD 资产
 ```

@@ -16,6 +16,7 @@
 
 #include "ble_gatt_bridge.h"
 #include "ds5_remote/protocol.h"
+#include "keymap.h"
 #include "sdkconfig.h"
 #include "wifi_udp_bridge.h"
 
@@ -26,7 +27,21 @@
 #define BRIDGE_WIFI_PASSWORD "mc02balance"
 #define UART_IRQ_RING_SIZE 1024u
 
+typedef struct {
+  bool bt_connected;
+  int16_t lx;
+  int16_t ly;
+  int16_t rx;
+  int16_t ry;
+  uint16_t l2;
+  uint16_t r2;
+  uint16_t buttons;
+  uint8_t battery;
+} ds5_raw_input_t;
+
 static uni_hid_device_t* g_active_dev = NULL;
+static ds5_raw_input_t g_raw_status;
+static ds5_keymap_frame_t g_active_keymap;
 static ds5_cmd_frame_t g_latest_cmd;
 static uint8_t g_tx_seq = 0;
 static uint8_t g_bridge_seq = 0;
@@ -44,7 +59,7 @@ static volatile uint8_t g_uart_rx_ring[UART_IRQ_RING_SIZE];
 static volatile uint16_t g_uart_rx_head = 0;
 static volatile uint16_t g_uart_rx_tail = 0;
 
-// MC02 下行多帧流式解析缓冲（支持 0x81 Feedback 12B / 0x82 Telemetry 84B / 0x83 ACK 24B）
+// MC02 下行多帧流式解析缓冲（支持 0x81 Feedback / 0x82 Telemetry / 0x83 ACK / 0x85 CLI / 0x86 TelemetryExt）
 static uint8_t g_mc02_stream[DS5_MAX_FRAME_SIZE];
 static size_t g_mc02_len = 0;
 
@@ -61,6 +76,8 @@ static uint8_t clamp_u8(int32_t v) {
   if (v > 255) return 255u;
   return (uint8_t)v;
 }
+
+static void reset_raw_input(void) { memset(&g_raw_status, 0, sizeof(g_raw_status)); }
 
 static void reset_cmd_neutral(ds5_cmd_frame_t* f) {
   memset(f, 0, sizeof(*f));
@@ -103,6 +120,12 @@ static void send_local_ack(uint8_t seq, uint8_t cmd_id, uint8_t status, const in
   forward_to_wireless_clients((const uint8_t*)&ack, sizeof(ack), now_ms);
 }
 
+static void emit_active_keymap(uint8_t seq, uint32_t now_ms) {
+  ds5_keymap_frame_t echo = g_active_keymap;
+  ds5_keymap_finalize(&echo, DS5_MSG_KEYMAP_CFG_DOWN, seq);
+  forward_to_wireless_clients((const uint8_t*)&echo, sizeof(echo), now_ms);
+}
+
 static void broadcast_bridge_status(uint32_t now_ms) {
   ds5_bridge_status_frame_t st;
   memset(&st, 0, sizeof(st));
@@ -119,14 +142,14 @@ static void broadcast_bridge_status(uint32_t now_ms) {
       flags |= DS5_BRIDGE_FLAG_DEADMAN_L1;
     }
     memcpy(st.ds5_mac, g_active_dev->conn.btaddr, 6u);
-    st.ds5_battery = g_latest_cmd.battery;
-    st.lx = g_latest_cmd.lx;
-    st.ly = g_latest_cmd.ly;
-    st.rx = g_latest_cmd.rx;
-    st.ry = g_latest_cmd.ry;
-    st.l2 = g_latest_cmd.l2;
-    st.r2 = g_latest_cmd.r2;
-    st.buttons = g_latest_cmd.buttons;
+    st.ds5_battery = g_raw_status.battery;
+    st.lx = g_raw_status.lx;
+    st.ly = g_raw_status.ly;
+    st.rx = g_raw_status.rx;
+    st.ry = g_raw_status.ry;
+    st.l2 = g_raw_status.l2;
+    st.r2 = g_raw_status.r2;
+    st.buttons = g_raw_status.buttons;
   } else if (uni_bt_allowlist_is_enabled()) {
     const bd_addr_t* addrs = NULL;
     int total = 0;
@@ -158,6 +181,42 @@ static void broadcast_bridge_status(uint32_t now_ms) {
 }
 
 static void on_wireless_hello(void) { broadcast_bridge_status(now_ms_u32()); }
+
+static void on_wireless_keymap_cfg(const ds5_keymap_frame_t* cfg) {
+  const uint32_t now_ms = now_ms_u32();
+  if (cfg == NULL || cfg->sof0 != DS5_REMOTE_SOF0 || cfg->sof1 != DS5_REMOTE_SOF1 ||
+      cfg->msg_type != DS5_MSG_KEYMAP_CFG_UP) {
+    send_local_ack(cfg != NULL ? cfg->seq : 0u, DS5_ACT_PICO_GET_KEYMAP, DS5_ACK_ERR_INVALID_ARG,
+                   NULL, 0u, now_ms);
+    return;
+  }
+  const uint16_t calc_crc =
+      ds5_crc16_ccitt((const uint8_t*)cfg, sizeof(*cfg) - sizeof(uint16_t));
+  if (calc_crc != cfg->crc16) {
+    send_local_ack(cfg->seq, DS5_ACT_PICO_GET_KEYMAP, DS5_ACK_ERR_INVALID_ARG, NULL, 0u, now_ms);
+    return;
+  }
+
+  g_active_keymap = *cfg;
+  ds5_keymap_finalize(&g_active_keymap, DS5_MSG_KEYMAP_CFG_DOWN, cfg->seq);
+
+  uint32_t persisted = 0u;
+  if ((g_active_keymap.profile_flags & DS5_KEYMAP_FLAG_PERSIST_FLASH) != 0u) {
+    persisted = ds5_keymap_save_flash(&g_active_keymap) ? 1u : 0u;
+  }
+
+  if (g_active_dev != NULL && g_raw_status.bt_connected) {
+    ds5_keymap_apply(&g_active_keymap, g_raw_status.lx, g_raw_status.ly, g_raw_status.rx,
+                     g_raw_status.ry, g_raw_status.l2, g_raw_status.r2, g_raw_status.buttons,
+                     true, g_raw_status.battery, &g_latest_cmd);
+  }
+
+  emit_active_keymap(cfg->seq, now_ms);
+  const int16_t res[4] = {(int16_t)g_active_keymap.preset_id,
+                          (int16_t)g_active_keymap.keymap_hash, (int16_t)persisted, 0};
+  send_local_ack(cfg->seq, DS5_ACT_PICO_GET_KEYMAP, DS5_ACK_OK, res,
+                 g_active_keymap.keymap_hash, now_ms);
+}
 
 static void on_wireless_app_cmd(const ds5_app_cmd_frame_t* cmd) {
   if (cmd == NULL) return;
@@ -212,6 +271,14 @@ static void on_wireless_app_cmd(const ds5_app_cmd_frame_t* cmd) {
     uni_bt_start_scanning_and_autoconnect_unsafe();
     send_local_ack(cmd->seq, cmd->cmd_id, DS5_ACK_OK, NULL, 0, now_ms);
     broadcast_bridge_status(now_ms);
+    return;
+  }
+
+  if (cmd->cmd_id == DS5_ACT_PICO_GET_KEYMAP) {
+    emit_active_keymap(cmd->seq, now_ms);
+    const int16_t res[4] = {(int16_t)g_active_keymap.preset_id,
+                            (int16_t)g_active_keymap.keymap_hash, 0, 0};
+    send_local_ack(cmd->seq, cmd->cmd_id, DS5_ACK_OK, res, g_active_keymap.keymap_hash, now_ms);
     return;
   }
 
@@ -273,7 +340,9 @@ static void poll_mc02_uart_stream(uint32_t now_ms) {
       const size_t expected = ds5_expected_frame_size(msg_type);
       const bool valid_down_type = (msg_type == DS5_MSG_FEEDBACK_DOWN) ||
                                    (msg_type == DS5_MSG_TELEMETRY_DOWN) ||
-                                   (msg_type == DS5_MSG_ACK_DOWN);
+                                   (msg_type == DS5_MSG_ACK_DOWN) ||
+                                   (msg_type == DS5_MSG_CLI_RX_DOWN) ||
+                                   (msg_type == DS5_MSG_TELEMETRY_EXT_DOWN);
       if (!valid_down_type || expected == 0u || expected > sizeof(g_mc02_stream)) {
         mc02_resync_from(1u);
         continue;
@@ -306,7 +375,8 @@ static void poll_mc02_uart_stream(uint32_t now_ms) {
                                                          fb.rumble_strong);
           }
         }
-      } else if (msg_type == DS5_MSG_TELEMETRY_DOWN || msg_type == DS5_MSG_ACK_DOWN) {
+      } else if (msg_type == DS5_MSG_TELEMETRY_DOWN || msg_type == DS5_MSG_ACK_DOWN ||
+                 msg_type == DS5_MSG_CLI_RX_DOWN || msg_type == DS5_MSG_TELEMETRY_EXT_DOWN) {
         forward_to_wireless_clients(g_mc02_stream, expected, now_ms);
       }
 
@@ -357,11 +427,13 @@ static void bridge_timer_handler(btstack_timer_source_t* ts) {
 static void bridge_init(int argc, const char** argv) {
   (void)argc;
   (void)argv;
+  reset_raw_input();
   reset_cmd_neutral(&g_latest_cmd);
+  ds5_keymap_load_or_default(&g_active_keymap);
 }
 
 static void bridge_on_init_complete(void) {
-  ble_gatt_bridge_init(g_node_name, &on_wireless_app_cmd);
+  ble_gatt_bridge_init(g_node_name, &on_wireless_app_cmd, &on_wireless_keymap_cfg);
   uni_bt_start_scanning_and_autoconnect_unsafe();
   cyw43_arch_gpio_put(CYW43_WL_GPIO_LED_PIN, 0);
 
@@ -390,7 +462,8 @@ static void bridge_on_device_connected(uni_hid_device_t* d) {
 static void bridge_on_device_disconnected(uni_hid_device_t* d) {
   if (g_active_dev == d) {
     g_active_dev = NULL;
-    reset_cmd_neutral(&g_latest_cmd);
+    reset_raw_input();
+    ds5_keymap_apply(&g_active_keymap, 0, 0, 0, 0, 0, 0, 0, false, 0, &g_latest_cmd);
     cyw43_arch_gpio_put(CYW43_WL_GPIO_LED_PIN, 0);
     broadcast_bridge_status(now_ms_u32());
   }
@@ -426,15 +499,19 @@ static void bridge_on_controller_data(uni_hid_device_t* d, uni_controller_t* ctl
   if (gp->misc_buttons & MISC_BUTTON_SELECT) btns |= DS5_BTN_CREATE;
   if (gp->misc_buttons & MISC_BUTTON_START) btns |= DS5_BTN_OPTIONS;
 
-  g_latest_cmd.lx = clamp_i16(gp->axis_x, -512, 512);
-  g_latest_cmd.ly = clamp_i16(-gp->axis_y, -512, 512);  // Bluepad32 推前为负，反转为推前为正
-  g_latest_cmd.rx = clamp_i16(gp->axis_rx, -512, 512);
-  g_latest_cmd.ry = clamp_i16(-gp->axis_ry, -512, 512);
-  g_latest_cmd.l2 = (uint16_t)clamp_i16(gp->brake, 0, 1023);
-  g_latest_cmd.r2 = (uint16_t)clamp_i16(gp->throttle, 0, 1023);
-  g_latest_cmd.buttons = btns;
-  g_latest_cmd.battery = ctl->battery;
-  g_latest_cmd.flags = DS5_FLAG_BT_CONNECTED | ((btns & DS5_BTN_L1) ? DS5_FLAG_DEADMAN_EN : 0u);
+  g_raw_status.bt_connected = true;
+  g_raw_status.lx = clamp_i16(gp->axis_x, -512, 512);
+  g_raw_status.ly = clamp_i16(-gp->axis_y, -512, 512);  // Bluepad32 推前为负，反转为推前为正
+  g_raw_status.rx = clamp_i16(gp->axis_rx, -512, 512);
+  g_raw_status.ry = clamp_i16(-gp->axis_ry, -512, 512);
+  g_raw_status.l2 = (uint16_t)clamp_i16(gp->brake, 0, 1023);
+  g_raw_status.r2 = (uint16_t)clamp_i16(gp->throttle, 0, 1023);
+  g_raw_status.buttons = btns;
+  g_raw_status.battery = ctl->battery;
+
+  ds5_keymap_apply(&g_active_keymap, g_raw_status.lx, g_raw_status.ly, g_raw_status.rx,
+                   g_raw_status.ry, g_raw_status.l2, g_raw_status.r2, g_raw_status.buttons, true,
+                   g_raw_status.battery, &g_latest_cmd);
 }
 
 static const uni_property_t* bridge_get_property(uni_property_idx_t idx) {
@@ -491,7 +568,7 @@ int main(void) {
   cyw43_arch_gpio_put(CYW43_WL_GPIO_LED_PIN, 1);
 
   wifi_udp_bridge_init(g_node_name, BRIDGE_WIFI_PASSWORD, &on_wireless_app_cmd,
-                       &on_wireless_hello);
+                       &on_wireless_hello, &on_wireless_keymap_cfg);
 
   uni_platform_set_custom(get_bridge_platform());
   uni_init(0, NULL);

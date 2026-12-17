@@ -50,7 +50,10 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.core.content.ContextCompat
+import com.mc02.balance.keymap.GamepadProfile
 import com.mc02.balance.protocol.BridgeProtocol
+import com.mc02.balance.protocol.StandupPhase
+import com.mc02.balance.recording.RecorderState
 import com.mc02.balance.transport.BleDiscoveredDevice
 import com.mc02.balance.transport.LinkMode
 import com.mc02.balance.ui.canvas.StickRadarViewport
@@ -90,6 +93,8 @@ fun LinkAndDs5Screen(
     val bleDevices by viewModel.bleDevices.collectAsState()
     val bleScanning by viewModel.bleScanning.collectAsState()
     val themeMode by viewModel.themeMode.collectAsState()
+    val activeProfile by viewModel.activeKeymapProfile.collectAsState()
+    val recorderState by viewModel.diagnostics.recorder.state.collectAsState()
 
     var blePermDenied by remember { mutableStateOf(false) }
     var scanSecondsLeft by remember { mutableIntStateOf(0) }
@@ -167,8 +172,14 @@ fun LinkAndDs5Screen(
                     },
                     onConnectBle = viewModel::connectBle
                 )
-                Ds5HudPanel(state = state, viewModel = viewModel)
+                Ds5HudPanel(state = state, activeProfile = activeProfile, viewModel = viewModel)
                 DisplayThemePanel(themeMode = themeMode, onSelectTheme = viewModel::setThemeMode)
+                LiveOverviewPanel(
+                    state = state,
+                    activeProfile = activeProfile,
+                    recorderState = recorderState,
+                    compactCols = true
+                )
             }
         } else {
             Row(
@@ -204,8 +215,20 @@ fun LinkAndDs5Screen(
                     modifier = Modifier.weight(1f),
                     verticalArrangement = Arrangement.spacedBy(Mc02Dimens.PanelGap)
                 ) {
-                    Ds5HudPanel(state = state, viewModel = viewModel)
+                    Ds5HudPanel(state = state, activeProfile = activeProfile, viewModel = viewModel)
                 }
+            }
+            Box(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = Mc02Dimens.ContentInset)
+            ) {
+                LiveOverviewPanel(
+                    state = state,
+                    activeProfile = activeProfile,
+                    recorderState = recorderState,
+                    compactCols = false
+                )
             }
         }
 
@@ -596,6 +619,7 @@ private fun BleDeviceRow(
 @Composable
 private fun Ds5HudPanel(
     state: BalanceUiState,
+    activeProfile: GamepadProfile,
     viewModel: BalanceViewModel
 ) {
     val p = Mc02Theme.palette
@@ -603,6 +627,7 @@ private fun Ds5HudPanel(
     val t = state.telemetry
     val l2Digital = (bs.buttons and BridgeProtocol.BTN_L2_DIG) != 0
     val r2Digital = (bs.buttons and BridgeProtocol.BTN_R2_DIG) != 0
+    val activeHash = remember(activeProfile) { activeProfile.computeHash() }
 
     Panel(
         index = 3,
@@ -810,6 +835,74 @@ private fun Ds5HudPanel(
         // 16-Key Tactile DS5 Button Matrix (2x8 including L2D and R2D)
         Ds5ButtonMatrix(buttonsMask = bs.buttons)
 
+        // Quick Keymap Sync Strip linking active keymap hash (0x%04X) & Pico readback [0x23]
+        val picoHash = state.lastPicoKeymapHash
+        val picoSynced = picoHash != null && picoHash == activeHash
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .background(p.surfaceRaised)
+                .border(1.dp, p.matrixLine)
+                .padding(horizontal = 10.dp, vertical = 8.dp),
+            verticalArrangement = Arrangement.spacedBy(6.dp)
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Column(
+                    modifier = Modifier.weight(1f),
+                    verticalArrangement = Arrangement.spacedBy(2.dp)
+                ) {
+                    Text(
+                        text = "ACTIVE KEYMAP // 生效键位哈希",
+                        color = p.ink3,
+                        style = Mc02TextStyles.microLabel
+                    )
+                    Text(
+                        text = activeProfile.name,
+                        color = p.ink,
+                        style = Mc02TextStyles.labelUi,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                    Text(
+                        text = state.keymapSyncStatus,
+                        color = if (picoSynced) p.mintInk else p.ink2,
+                        style = Mc02TextStyles.codeTag,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                }
+                Row(
+                    horizontalArrangement = Arrangement.spacedBy(4.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    StatusBlock(
+                        text = "0x%04X".format(activeHash),
+                        fillColor = p.cobalt,
+                        textColor = Color.White
+                    )
+                    if (picoHash != null) {
+                        StatusBlock(
+                            text = if (picoSynced) "SYNC" else "PICO 0x%04X".format(picoHash),
+                            fillColor = if (picoSynced) p.mint else p.amber,
+                            textColor = Color.Black
+                        )
+                    }
+                }
+            }
+            SecondaryKey(
+                text = "回读 Pico 当前键位 [0x23]",
+                sublabel = "APP HASH 0x%04X".format(activeHash),
+                accent = p.cobaltInk,
+                ledColor = p.cobalt,
+                onClick = { viewModel.requestPicoKeymap() },
+                modifier = Modifier.fillMaxWidth()
+            )
+        }
+
         // Three-vehicle LED & dual rumble test keys
         Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
             Text(
@@ -824,21 +917,21 @@ private fun Ds5HudPanel(
                 SecondaryKey(
                     text = "轮腿青",
                     sublabel = "LED+震动",
-                    ledColor = Color(0xFF00B4FF),
+                    ledColor = p.cobaltInk,
                     onClick = { viewModel.testPicoDs5RumbleAndLed(0, 180, 255, 170) },
                     modifier = Modifier.weight(1f)
                 )
                 SecondaryKey(
                     text = "折叠橙",
                     sublabel = "LED+震动",
-                    ledColor = Color(0xFFFF6E00),
+                    ledColor = p.amber,
                     onClick = { viewModel.testPicoDs5RumbleAndLed(255, 110, 0, 170) },
                     modifier = Modifier.weight(1f)
                 )
                 SecondaryKey(
                     text = "重装紫",
                     sublabel = "LED+震动",
-                    ledColor = Color(0xFFB450FF),
+                    ledColor = p.violet,
                     onClick = { viewModel.testPicoDs5RumbleAndLed(180, 80, 255, 170) },
                     modifier = Modifier.weight(1f)
                 )
@@ -903,6 +996,121 @@ private fun DisplayThemePanel(
                 accent = p.cobalt,
                 modifier = Modifier.weight(1f)
             )
+        }
+    }
+}
+
+@Composable
+private fun LiveOverviewPanel(
+    state: BalanceUiState,
+    activeProfile: GamepadProfile,
+    recorderState: RecorderState,
+    compactCols: Boolean
+) {
+    val p = Mc02Theme.palette
+    val t = state.telemetry
+    val ext = state.telemetryExt
+    val activeHash = remember(activeProfile) { activeProfile.computeHash() }
+
+    Panel(
+        index = 5,
+        title = "整车实时运行概览",
+        tag = "LIVE OVERVIEW // 50HZ",
+        subtitle = "汇总电源功率、热约束、起身状态机、DWT 推理耗时、当前键位与 CSV 录制流。"
+    ) {
+        if (!state.linkConnected) {
+            Box(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .background(p.surfaceRaised)
+                    .border(1.dp, p.matrixLine)
+                    .padding(horizontal = 10.dp, vertical = 12.dp)
+            ) {
+                Text(
+                    text = "> 链路未连接 — 建立 Wi-Fi / BLE / 仿真连接后显示 50Hz 整车实时概览_",
+                    color = p.ink3,
+                    style = Mc02TextStyles.codeTag
+                )
+            }
+            return@Panel
+        }
+
+        val voltStr = if (state.hasTelemetryExt) "%.2f V".format(ext.batteryV) else "--"
+        val voltColor = when {
+            !state.hasTelemetryExt -> p.ink3
+            ext.batteryV < 21.5f -> p.danger
+            ext.batteryV < 22.5f -> p.amberInk
+            else -> p.mintInk
+        }
+        val currStr = if (state.hasTelemetryExt) "%.1f A".format(ext.busCurrentA) else "--"
+        val powerStr = if (state.hasTelemetryExt) "%.0f W".format(state.busPowerW) else "--"
+        val tempStr = "${t.maxMotorTempC} °C"
+        val tempColor = when {
+            t.maxMotorTempC >= 65 -> p.danger
+            t.maxMotorTempC >= 50 -> p.amberInk
+            else -> p.mintInk
+        }
+        val phase = state.activeStandupPhase
+        val phaseColor = when (phase) {
+            StandupPhase.FAULT -> p.danger
+            StandupPhase.RL_ACTIVE -> p.mintInk
+            StandupPhase.IDLE -> p.ink2
+            else -> p.amberInk
+        }
+        val dwtStr = "${t.inferLastUs} µs"
+        val dwtColor = when {
+            t.inferLastUs >= 1200 -> p.danger
+            t.inferLastUs >= 500 -> p.amberInk
+            else -> p.mintInk
+        }
+        val keymapStr = "${activeProfile.name} (0x%04X)".format(activeHash)
+        val recStr = if (recorderState.active != null) "REC ${recorderState.samples}行" else "待机"
+        val recColor = if (recorderState.active != null) p.mintInk else p.ink2
+
+        if (compactCols) {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .background(p.surfaceRaised)
+                    .exposedMatrix(cols = 2, rows = 4, lineColor = p.matrixLine, drawOuterBorder = true)
+            ) {
+                Row(modifier = Modifier.fillMaxWidth()) {
+                    MatrixCell("电池电压", voltStr, valueColor = voltColor, valueStyle = Mc02TextStyles.metricCompact, modifier = Modifier.weight(1f))
+                    MatrixCell("母线电流", currStr, valueColor = p.ink, valueStyle = Mc02TextStyles.metricCompact, modifier = Modifier.weight(1f))
+                }
+                Row(modifier = Modifier.fillMaxWidth()) {
+                    MatrixCell("实时功率", powerStr, valueColor = p.cobaltInk, valueStyle = Mc02TextStyles.metricCompact, modifier = Modifier.weight(1f))
+                    MatrixCell("最高电机温", tempStr, valueColor = tempColor, valueStyle = Mc02TextStyles.metricCompact, modifier = Modifier.weight(1f))
+                }
+                Row(modifier = Modifier.fillMaxWidth()) {
+                    MatrixCell("起身相位", phase.label, valueColor = phaseColor, valueStyle = Mc02TextStyles.metricCompact, modifier = Modifier.weight(1f))
+                    MatrixCell("DWT 推理", dwtStr, valueColor = dwtColor, valueStyle = Mc02TextStyles.metricCompact, modifier = Modifier.weight(1f))
+                }
+                Row(modifier = Modifier.fillMaxWidth()) {
+                    MatrixCell("生效键位", keymapStr, valueColor = p.cobaltInk, valueStyle = Mc02TextStyles.metricCompact, modifier = Modifier.weight(1f))
+                    MatrixCell("CSV 录制", recStr, valueColor = recColor, valueStyle = Mc02TextStyles.metricCompact, modifier = Modifier.weight(1f))
+                }
+            }
+        } else {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .background(p.surfaceRaised)
+                    .exposedMatrix(cols = 4, rows = 2, lineColor = p.matrixLine, drawOuterBorder = true)
+            ) {
+                Row(modifier = Modifier.fillMaxWidth()) {
+                    MatrixCell("电池电压", voltStr, valueColor = voltColor, valueStyle = Mc02TextStyles.metricCompact, modifier = Modifier.weight(1f))
+                    MatrixCell("母线电流", currStr, valueColor = p.ink, valueStyle = Mc02TextStyles.metricCompact, modifier = Modifier.weight(1f))
+                    MatrixCell("实时功率", powerStr, valueColor = p.cobaltInk, valueStyle = Mc02TextStyles.metricCompact, modifier = Modifier.weight(1f))
+                    MatrixCell("最高电机温", tempStr, valueColor = tempColor, valueStyle = Mc02TextStyles.metricCompact, modifier = Modifier.weight(1f))
+                }
+                Row(modifier = Modifier.fillMaxWidth()) {
+                    MatrixCell("起身相位", phase.label, valueColor = phaseColor, valueStyle = Mc02TextStyles.metricCompact, modifier = Modifier.weight(1f))
+                    MatrixCell("DWT 推理", dwtStr, valueColor = dwtColor, valueStyle = Mc02TextStyles.metricCompact, modifier = Modifier.weight(1f))
+                    MatrixCell("生效键位", keymapStr, valueColor = p.cobaltInk, valueStyle = Mc02TextStyles.metricCompact, modifier = Modifier.weight(1f))
+                    MatrixCell("CSV 录制", recStr, valueColor = recColor, valueStyle = Mc02TextStyles.metricCompact, modifier = Modifier.weight(1f))
+                }
+            }
         }
     }
 }

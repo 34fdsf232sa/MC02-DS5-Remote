@@ -10,6 +10,7 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.material3.HorizontalDivider
@@ -30,8 +31,8 @@ import com.mc02.balance.ui.theme.Mc02Theme
 
 /**
  * Pin 2 inspired asymmetric 2-zone top index band per screen:
- * Left 2/8 columns = solid cobalt fill with oversized 5x7 lime PixelNumeral ("01".."05");
- * Right 6/8 columns = surface knockout with CJK module title + uppercase Latin/protocol code tag.
+ * Left 20% = solid cobalt fill with oversized 5x7 white PixelNumeral ("01".."05");
+ * Right 80% = surface knockout with CJK module title + uppercase Latin/protocol code tag.
  */
 @Composable
 fun ModuleIndexBand(
@@ -50,7 +51,7 @@ fun ModuleIndexBand(
         ) {
             Box(
                 modifier = Modifier
-                    .weight(0.25f)
+                    .weight(0.20f)
                     .fillMaxHeight()
                     .background(p.cobalt)
                     .padding(vertical = 10.dp),
@@ -59,7 +60,7 @@ fun ModuleIndexBand(
                 PixelNumeral(
                     text = index,
                     cell = 6.dp,
-                    color = p.lime
+                    color = Color.White
                 )
             }
             Box(
@@ -70,7 +71,7 @@ fun ModuleIndexBand(
             )
             Column(
                 modifier = Modifier
-                    .weight(0.75f)
+                    .weight(0.80f)
                     .fillMaxHeight()
                     .background(p.surface)
                     .padding(horizontal = Mc02Dimens.ContentInset, vertical = 10.dp),
@@ -134,7 +135,7 @@ fun Panel(
             modifier = Modifier
                 .fillMaxWidth()
                 .padding(Mc02Dimens.ContentInset),
-            verticalArrangement = Arrangement.spacedBy(10.dp)
+            verticalArrangement = Arrangement.spacedBy(12.dp)
         ) {
             if (!subtitle.isNullOrBlank()) {
                 Text(
@@ -162,7 +163,7 @@ fun PanelHeader(
     Row(
         modifier = modifier
             .fillMaxWidth()
-            .height(34.dp)
+            .heightIn(min = 34.dp)
             .drawBehind {
                 if (accentShardColor != null) {
                     val shardW = 28.dp.toPx()

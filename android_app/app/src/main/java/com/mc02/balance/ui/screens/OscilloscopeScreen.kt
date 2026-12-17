@@ -4,6 +4,7 @@ import android.content.ClipData
 import android.content.Intent
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -162,21 +163,60 @@ fun OscilloscopeScreen(
                 fillColor = if (scopePaused) p.magenta else p.cobalt
             )
 
-            // 4-group SegmentedKeyChip strip
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(4.dp)
-            ) {
-                SCOPE_GROUP_LABELS.forEachIndexed { idx, name ->
-                    SegmentedKeyChip(
-                        label = name,
-                        selected = idx == groupIdx,
-                        onClick = {
-                            groupIdx = idx
-                            mutedMask = 0
-                        },
-                        modifier = Modifier.weight(1f)
-                    )
+            // 5-group SegmentedKeyChip strip (2-row grid on COMPACT, single row on MEDIUM/EXPANDED)
+            if (widthClass == Mc02WidthClass.COMPACT) {
+                Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(4.dp)
+                    ) {
+                        for (idx in 0 until 3) {
+                            if (idx < SCOPE_GROUP_LABELS.size) {
+                                SegmentedKeyChip(
+                                    label = SCOPE_GROUP_LABELS[idx],
+                                    selected = idx == groupIdx,
+                                    onClick = {
+                                        groupIdx = idx
+                                        mutedMask = 0
+                                    },
+                                    modifier = Modifier.weight(1f)
+                                )
+                            }
+                        }
+                    }
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(4.dp)
+                    ) {
+                        for (idx in 3 until SCOPE_GROUP_LABELS.size) {
+                            SegmentedKeyChip(
+                                label = SCOPE_GROUP_LABELS[idx],
+                                selected = idx == groupIdx,
+                                onClick = {
+                                    groupIdx = idx
+                                    mutedMask = 0
+                                },
+                                modifier = Modifier.weight(1f)
+                            )
+                        }
+                    }
+                }
+            } else {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(4.dp)
+                ) {
+                    SCOPE_GROUP_LABELS.forEachIndexed { idx, name ->
+                        SegmentedKeyChip(
+                            label = name,
+                            selected = idx == groupIdx,
+                            onClick = {
+                                groupIdx = idx
+                                mutedMask = 0
+                            },
+                            modifier = Modifier.weight(1f)
+                        )
+                    }
                 }
             }
 
@@ -255,6 +295,14 @@ fun OscilloscopeScreen(
                         viewModel.resetScope()
                     },
                     onExportCsv = onExport
+                )
+            }
+
+            if (records.active != null) {
+                ScopeMarkerStrip(
+                    records = records,
+                    compact = widthClass == Mc02WidthClass.COMPACT,
+                    onAddMarker = viewModel::addRecordingMarker
                 )
             }
         }
@@ -484,5 +532,105 @@ private fun ScopeTransportKeys(
             onClick = onExportCsv,
             modifier = Modifier.fillMaxWidth()
         )
+    }
+}
+
+@Composable
+private fun ScopeMarkerStrip(
+    records: com.mc02.balance.recording.RecorderState,
+    compact: Boolean,
+    onAddMarker: (String) -> Unit
+) {
+    val p = Mc02Theme.palette
+    val rateKbPerSec = records.writeBytesPerSec / 1024f
+    val markers = listOf(
+        "+M1 标称" to "M1 标称",
+        "+M2 阶跃" to "M2 阶跃",
+        "+M3 打滑" to "M3 打滑",
+        "+M4 异常" to "M4 异常"
+    )
+
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .background(p.surfaceRaised)
+            .border(1.dp, p.matrixLine)
+            .padding(10.dp),
+        verticalArrangement = Arrangement.spacedBy(8.dp)
+    ) {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(6.dp)
+            ) {
+                StatusBlock(
+                    text = "REC",
+                    fillColor = p.danger,
+                    textColor = Color.Black,
+                    showDot = true
+                )
+                Text(
+                    text = "MARKER // 事件标记",
+                    color = p.ink,
+                    style = Mc02TextStyles.microLabel.copy(fontWeight = FontWeight.Bold)
+                )
+            }
+            Text(
+                text = "${records.samples} rows · %.1f KB/s".format(rateKbPerSec),
+                color = p.mintInk,
+                style = Mc02TextStyles.metricCompact,
+                maxLines = 1,
+                softWrap = false
+            )
+        }
+
+        if (records.lastMarker.isNotBlank()) {
+            Text(
+                text = "LAST MARKER: ${records.lastMarker}",
+                color = p.amberInk,
+                style = Mc02TextStyles.codeTag,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis
+            )
+        }
+
+        if (compact) {
+            Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                for (rowIdx in 0..1) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        for (colIdx in 0..1) {
+                            val (btnLabel, markerValue) = markers[rowIdx * 2 + colIdx]
+                            SecondaryKey(
+                                text = btnLabel,
+                                onClick = { onAddMarker(markerValue) },
+                                minHeight = Mc02Dimens.MinTouch,
+                                modifier = Modifier.weight(1f)
+                            )
+                        }
+                    }
+                }
+            }
+        } else {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(6.dp)
+            ) {
+                markers.forEach { (btnLabel, markerValue) ->
+                    SecondaryKey(
+                        text = btnLabel,
+                        onClick = { onAddMarker(markerValue) },
+                        minHeight = Mc02Dimens.MinTouch,
+                        modifier = Modifier.weight(1f)
+                    )
+                }
+            }
+        }
     }
 }

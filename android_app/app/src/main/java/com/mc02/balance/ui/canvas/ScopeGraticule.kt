@@ -77,15 +77,21 @@ fun scopeValue(s: ScopeSample, group: Int, ch: Int): Float = when (group) {
         2 -> s.tauHipRf * 0.1f
         else -> s.tauHipRr * 0.1f
     }
-    else -> when (ch) {
+    3 -> when (ch) {
         0 -> s.dqWheelL
         1 -> s.dqWheelR
         2 -> s.tauWheelL * 5f
         else -> s.tauWheelR * 5f
     }
+    else -> when (ch) {
+        0 -> s.gimbalYawDeg
+        1 -> s.gimbalPitchDeg
+        2 -> s.vEstMps
+        else -> s.inferLastUs * 0.01f
+    }
 }
 
-val SCOPE_GROUP_LABELS = listOf("01 姿态", "02 左腿", "03 右腿", "04 双轮")
+val SCOPE_GROUP_LABELS = listOf("01 姿态", "02 左腿", "03 右腿", "04 双轮", "05 云台策略")
 
 val SCOPE_TRACE_SETS: List<List<ScopeTraceSpec>> = listOf(
     listOf(
@@ -111,6 +117,12 @@ val SCOPE_TRACE_SETS: List<List<ScopeTraceSpec>> = listOf(
         ScopeTraceSpec("CH2", "dq_R", "rad/s", 3, 1),
         ScopeTraceSpec("CH3", "τ_WL×5", "0.2Nm", 3, 2),
         ScopeTraceSpec("CH4", "τ_WR×5", "0.2Nm", 3, 3)
+    ),
+    listOf(
+        ScopeTraceSpec("CH1", "GimbalYaw", "deg", 4, 0),
+        ScopeTraceSpec("CH2", "GimbalPitch", "deg", 4, 1),
+        ScopeTraceSpec("CH3", "vEst", "m/s", 4, 2),
+        ScopeTraceSpec("CH4", "DWT/100", "100us", 4, 3)
     )
 )
 
@@ -193,7 +205,8 @@ fun ScopeGraticule(
             val s = samples[i]
             for (c in traces.indices) {
                 if ((mutedMask and (1 shl c)) == 0) {
-                    peak = max(peak, abs(scopeValue(s, traces[c].group, traces[c].ch)))
+                    val v = scopeValue(s, traces[c].group, traces[c].ch)
+                    if (v.isFinite()) peak = max(peak, abs(v))
                 }
             }
         }
@@ -352,7 +365,8 @@ fun ScopeGraticule(
                     path.reset()
                     for (idx in 0 until n) {
                         val x = pxL + (startIdxOffset + idx) * stepX
-                        val norm = (scopeValue(samples[idx], tr.group, tr.ch) * invMax).coerceIn(-1f, 1f)
+                        val raw = scopeValue(samples[idx], tr.group, tr.ch)
+                        val norm = (if (raw.isFinite()) raw * invMax else 0f).coerceIn(-1f, 1f)
                         val y = midY - norm * amp
                         if (idx == 0) path.moveTo(x, y) else path.lineTo(x, y)
                     }
@@ -372,7 +386,8 @@ fun ScopeGraticule(
                 for (chIdx in traces.indices) {
                     if ((mutedMask and (1 shl chIdx)) != 0) continue
                     val tr = traces[chIdx]
-                    val norm = (scopeValue(lastS, tr.group, tr.ch) * invMax).coerceIn(-1f, 1f)
+                    val raw = scopeValue(lastS, tr.group, tr.ch)
+                    val norm = (if (raw.isFinite()) raw * invMax else 0f).coerceIn(-1f, 1f)
                     val cy = midY - norm * amp
                     drawRect(
                         color = scopeTraceColor(p, chIdx),
@@ -395,7 +410,8 @@ fun ScopeGraticule(
                 for (chIdx in traces.indices) {
                     if ((mutedMask and (1 shl chIdx)) != 0) continue
                     val tr = traces[chIdx]
-                    val norm = (scopeValue(curS, tr.group, tr.ch) * invMax).coerceIn(-1f, 1f)
+                    val raw = scopeValue(curS, tr.group, tr.ch)
+                    val norm = (if (raw.isFinite()) raw * invMax else 0f).coerceIn(-1f, 1f)
                     val cy = midY - norm * amp
                     drawRect(
                         color = scopeTraceColor(p, chIdx),
