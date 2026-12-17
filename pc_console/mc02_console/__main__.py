@@ -80,12 +80,24 @@ def build_parser() -> argparse.ArgumentParser:
     return p
 
 
+def resolve_assets_dir(pc_console_dir: Path) -> Optional[Path]:
+    """Locate 3D chassis assets, preferring standalone bundled assets over repo Android assets."""
+    bundled = Path(pc_console_dir) / "assets" / "chassis"
+    if bundled.is_dir():
+        return bundled
+    repo_assets = (
+        Path(pc_console_dir).parent / "android_app" / "app" / "src" / "main" / "assets" / "chassis"
+    )
+    if repo_assets.is_dir():
+        return repo_assets
+    return None
+
+
 async def _run(args: argparse.Namespace) -> int:
     pkg_dir = Path(__file__).resolve().parent
     pc_console_dir = pkg_dir.parent
-    repo_root = pc_console_dir.parent
     web_dir = pc_console_dir / "web"
-    assets_dir = repo_root / "android_app" / "app" / "src" / "main" / "assets" / "chassis"
+    assets_dir = resolve_assets_dir(pc_console_dir)
     data_dir = Path(args.data_dir) if args.data_dir else pc_console_dir
 
     mode = "demo" if args.demo else args.mode
@@ -93,7 +105,7 @@ async def _run(args: argparse.Namespace) -> int:
 
     app = Mc02ConsoleApp(
         web_dir=web_dir,
-        assets_dir=assets_dir if assets_dir.is_dir() else None,
+        assets_dir=assets_dir,
         data_dir=data_dir,
         bind_host=args.host,
         http_port=args.port,

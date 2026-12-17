@@ -3,6 +3,7 @@ import json
 import socket
 import struct
 import sys
+import tempfile
 import unittest
 from pathlib import Path
 
@@ -10,6 +11,7 @@ PC_CONSOLE_DIR = Path(__file__).resolve().parents[1]
 if str(PC_CONSOLE_DIR) not in sys.path:
     sys.path.insert(0, str(PC_CONSOLE_DIR))
 
+from mc02_console import __main__ as cli_main
 from mc02_console import protocol as proto
 from mc02_console.bridges import (
     JUSTFLOAT_TAIL,
@@ -232,6 +234,21 @@ class CliAndBridgesTest(unittest.TestCase):
         self.assertEqual(snap["profile_default_s"], 6)
         self.assertTrue(snap["stop_incomplete"])
         self.assertEqual(snap["disable_tx_fails"], 2)
+
+    def test_resolve_assets_dir_prefers_bundled_over_repo(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            pc_dir = root / "pc_console"
+            pc_dir.mkdir()
+            self.assertIsNone(cli_main.resolve_assets_dir(pc_dir))
+
+            repo_assets = root / "android_app" / "app" / "src" / "main" / "assets" / "chassis"
+            repo_assets.mkdir(parents=True)
+            self.assertEqual(cli_main.resolve_assets_dir(pc_dir), repo_assets)
+
+            bundled = pc_dir / "assets" / "chassis"
+            bundled.mkdir(parents=True)
+            self.assertEqual(cli_main.resolve_assets_dir(pc_dir), bundled)
 
 
 if __name__ == "__main__":
