@@ -2,6 +2,9 @@ package com.mc02.balance
 
 import com.mc02.balance.protocol.*
 import com.mc02.balance.viewmodel.DiagnosticLog
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withTimeout
 import org.junit.Assert.*
 import org.junit.Rule
 import org.junit.Test
@@ -72,14 +75,18 @@ class DiagnosticLogTest {
         log.close()
     }
 
-    @Test fun handlesExtTelemetryKeymapAndAutoManualRecordingControls() {
+    @Test fun handlesExtTelemetryKeymapAndAutoManualRecordingControls() = runBlocking {
         val log = DiagnosticLog(tmp.root)
+        suspend fun awaitRecording(expected: Boolean) {
+            withTimeout(5_000) { log.recorder.state.first { (it.active != null) == expected } }
+        }
         try {
             log.setAutoRecord(false)
             log.connection("WIFI_UDP", true)
             assertNull(log.recorder.state.value.active)
 
             log.startManualRecording()
+            awaitRecording(true)
             log.receive(TelemetryExtFrame(seq = 12, batteryV = 24.5f, standupMode = 1, standupPhase = 4))
             log.receive(KeymapWirePayload(seq = 33, payload64 = ByteArray(64)))
             assertTrue(log.snapshot().lines.any { "KEYMAP seq=33 bytes=64" in it })
@@ -87,8 +94,10 @@ class DiagnosticLogTest {
 
             // Manual recording stays active across transient disconnect
             log.connection("WIFI_UDP", false)
+            awaitRecording(true)
             assertTrue(log.snapshot().recording)
             log.stopManualRecording()
+            awaitRecording(false)
             assertFalse(log.snapshot().recording)
 
             // Enabling recordSim allows DEMO_SIM auto-recording when autoRecordEnabled is true
@@ -96,8 +105,10 @@ class DiagnosticLogTest {
             log.setRecordSim(true)
             log.connection("DEMO_SIM", true)
             log.receive(TelemetryFrame(seq = 1))
+            awaitRecording(true)
             assertTrue(log.snapshot().recording)
             log.connection("DEMO_SIM", false)
+            awaitRecording(false)
             assertFalse(log.snapshot().recording)
         } finally {
             log.close()
