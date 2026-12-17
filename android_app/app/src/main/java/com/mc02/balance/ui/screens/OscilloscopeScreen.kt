@@ -163,15 +163,15 @@ fun OscilloscopeScreen(
                 fillColor = if (scopePaused) p.magenta else p.cobalt
             )
 
-            // 5-group SegmentedKeyChip strip (2-row grid on COMPACT, single row on MEDIUM/EXPANDED)
-            if (widthClass == Mc02WidthClass.COMPACT) {
+            // 6-group SegmentedKeyChip strip (2x3 grid on COMPACT/MEDIUM, single row on EXPANDED)
+            if (widthClass != Mc02WidthClass.EXPANDED) {
                 Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.spacedBy(4.dp)
-                    ) {
-                        for (idx in 0 until 3) {
-                            if (idx < SCOPE_GROUP_LABELS.size) {
+                    SCOPE_GROUP_LABELS.indices.chunked(3).forEach { rowIndices ->
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(4.dp)
+                        ) {
+                            rowIndices.forEach { idx ->
                                 SegmentedKeyChip(
                                     label = SCOPE_GROUP_LABELS[idx],
                                     selected = idx == groupIdx,
@@ -182,22 +182,9 @@ fun OscilloscopeScreen(
                                     modifier = Modifier.weight(1f)
                                 )
                             }
-                        }
-                    }
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.spacedBy(4.dp)
-                    ) {
-                        for (idx in 3 until SCOPE_GROUP_LABELS.size) {
-                            SegmentedKeyChip(
-                                label = SCOPE_GROUP_LABELS[idx],
-                                selected = idx == groupIdx,
-                                onClick = {
-                                    groupIdx = idx
-                                    mutedMask = 0
-                                },
-                                modifier = Modifier.weight(1f)
-                            )
+                            repeat(3 - rowIndices.size) {
+                                Spacer(modifier = Modifier.weight(1f))
+                            }
                         }
                     }
                 }

@@ -3,6 +3,10 @@ package com.mc02.balance.viewmodel
 import com.mc02.balance.kinematics.ClosedChainLegPose
 import com.mc02.balance.protocol.*
 import com.mc02.balance.recording.SessionRecorder
+import com.mc02.balance.transport.WpmPowerTelemetry
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
 import java.io.ByteArrayOutputStream
 import java.io.File
 import java.io.OutputStream
@@ -10,10 +14,31 @@ import java.time.LocalDateTime
 import java.time.format.DateTimeFormatter
 import java.util.Locale
 
+data class Mc02CliStatus(
+    val profile: String = "",
+    val profileDefaultS: Int = 0,
+    val standupMode: String = "",
+    val rlMode: String = "",
+    val rlFault: String = "",
+    val lastFault: String = "",
+    val stopIncomplete: Boolean = false,
+    val disableTxFails: Long = 0L,
+    val updatedTime: String = ""
+)
+
 class DiagnosticLog(dir: File) {
-    data class Snapshot(val lines: List<String>, val buses: List<String>, val ack: String,
-                        val recording: Boolean, val notice: String, val invalid: Long)
+    data class Snapshot(
+        val lines: List<String>,
+        val buses: List<String>,
+        val ack: String,
+        val recording: Boolean,
+        val notice: String,
+        val invalid: Long,
+        val cliStatus: Mc02CliStatus? = null
+    )
     val recorder = SessionRecorder(dir)
+    private val _cliStatus = MutableStateFlow<Mc02CliStatus?>(null)
+    val cliStatus: StateFlow<Mc02CliStatus?> = _cliStatus.asStateFlow()
     private var connectedMode: String? = null
     private val lines = ArrayDeque<String>()
     private val buses = sortedMapOf<String, String>()
@@ -28,6 +53,10 @@ class DiagnosticLog(dir: File) {
     private var lastFeedback: List<String>? = null
     private var lastSample = 0L
     private var lastAck = ""
+    private var lastWpmOnline = false
+    private var lastWpmProtectFlags = 0
+    private var lastWpmSagWarn = false
+    private var lastWpmLogNs = 0L
     private var recording = false
     private var manualRecording = false
     private var closed = false
@@ -49,7 +78,7 @@ class DiagnosticLog(dir: File) {
     @Synchronized fun snapshot(): Snapshot {
         val status = recorder.state.value
         return Snapshot(lines.reversed(), buses.values.toList(), lastAck,
-            status.active != null, status.error.ifEmpty { status.notice }, invalid)
+            status.active != null, status.error.ifEmpty { status.notice }, invalid, _cliStatus.value)
     }
 
     @Synchronized fun retryRecording() {
@@ -140,6 +169,7 @@ class DiagnosticLog(dir: File) {
             partial.reset(); skipLine = false; cliSeq = null; tlmSeq = null
             requests.clear(); invalid = 0L
             buses.clear(); lastStatus = ""; lastAck = ""; lastFeedback = null
+            _cliStatus.value = null
         }
     }
 
@@ -205,13 +235,132 @@ class DiagnosticLog(dir: File) {
             }
         }
     }
+    @Synchronized fun receiveWpmPower(power: WpmPowerTelemetry) {
+        if (closed) return
+        recorder.updateWpmPower(power)
+
+        if (power.online && !lastWpmOnline) {
+            event(
+                "WPM ONLINE host=${power.host} V=${"%.2f".format(Locale.US, power.voltageV)}V " +
+                    "out=${if (power.outputOn) 1 else 0} wifi=${power.wifiMode.ifBlank { "-" }}"
+            )
+        } else if (!power.online && lastWpmOnline) {
+            event("WPM OFFLINE host=${power.host}")
+        }
+        lastWpmOnline = power.online
+
+        val protectFlags = (if (power.protectOtp) 1 else 0) or
+            (if (power.protectOvp) 2 else 0) or
+            (if (power.protectUvp) 4 else 0) or
+            (if (power.protectOcp) 8 else 0)
+        if (power.online && power.hasAnyProtectTrip && protectFlags != lastWpmProtectFlags) {
+            val trips = buildList {
+                if (power.protectOtp) add("OTP")
+                if (power.protectOvp) add("OVP")
+                if (power.protectUvp) add("UVP")
+                if (power.protectOcp) add("OCP")
+            }.joinToString("+")
+            event(
+                "WPM PROTECT TRIP host=${power.host} flags=$trips " +
+                    "V=${"%.2f".format(Locale.US, power.voltageV)}V I=${"%.2f".format(Locale.US, power.currentA)}A"
+            )
+        }
+        lastWpmProtectFlags = if (power.online) protectFlags else 0
+
+        val sagWarn = power.online && power.busSagPct >= 10f
+        if (sagWarn && !lastWpmSagWarn) {
+            event(
+                "WPM BUS SAG >= 10% (${"%.1f".format(Locale.US, power.busSagPct)}%) " +
+                    "V=${"%.2f".format(Locale.US, power.voltageV)}V base=${"%.2f".format(Locale.US, power.baselineVoltageV)}V"
+            )
+        }
+        lastWpmSagWarn = sagWarn
+
+        if (power.online && !recorder.state.value.slimLogOnly) {
+            val now = System.nanoTime()
+            if (now - lastWpmLogNs >= 1_000_000_000L) {
+                lastWpmLogNs = now
+                event(
+                    "WPM ${"%.2f".format(Locale.US, power.voltageV)}V " +
+                        "${"%.2f".format(Locale.US, power.currentA)}A " +
+                        "${"%.1f".format(Locale.US, power.powerW)}W " +
+                        "sag=${"%.1f".format(Locale.US, power.busSagPct)}% " +
+                        "T=${"%.1f".format(Locale.US, power.boardTempC)}C"
+                )
+            }
+        }
+    }
+
     private fun parseLine(raw: String) {
         val line = raw.filterNot { it.isISOControl() }
         if (secret.containsMatchIn(line)) return
         event("CLI $line")
+        tryParseCliStatusJson(line)?.let { parsed ->
+            _cliStatus.value = parsed
+        }
         val g = busPattern.find(line)?.groupValues ?: return
         val lec = listOf("无错误", "填充错误", "格式错误", "ACK 错误", "Bit1 错误", "Bit0 错误", "CRC 错误", "无新变化").getOrNull(g[4].toIntOrNull() ?: -1) ?: "未知"
         val flags = if (g[5].isEmpty()) "BO/EP/EW 未上报" else "BO=${g[5]} EP=${g[6]} EW=${g[7]}"
         buses[g[1]] = "${LocalDateTime.now().toLocalTime().withNano(0)} FDCAN${g[1]}  TEC=${g[2]} REC=${g[3]} LEC=${g[4]} ($lec) $flags"
+    }
+
+    private fun tryParseCliStatusJson(line: String): Mc02CliStatus? {
+        val start = line.indexOf('{')
+        val end = line.lastIndexOf('}')
+        if (start < 0 || end <= start) return null
+        val json = line.substring(start, end + 1)
+        if (!json.contains("\"profile\"") && !json.contains("\"rl_mode\"")) return null
+
+        val profile = jsonStringField(json, "profile") ?: ""
+        val profileDefaultS = jsonIntField(json, "profile_default_s") ?: 0
+        val standupMode = jsonStringField(json, "standup_mode")
+            ?: jsonIntField(json, "standup_mode")?.let { StandupMode.fromId(it).code }
+            ?: ""
+        val rlMode = jsonStringField(json, "rl_mode")
+            ?: jsonIntField(json, "rl_mode_id")?.let { BridgeProtocol.rlModeName(it) }
+            ?: ""
+        val rlFault = jsonStringField(json, "rl_fault") ?: ""
+        val lastFault = jsonStringField(json, "last_fault") ?: ""
+        val stopIncomplete = jsonBoolOrIntField(json, "stop_incomplete") ?: false
+        val disableTxFails = jsonLongField(json, "disable_tx_fails") ?: 0L
+        val updatedTime = LocalDateTime.now().toLocalTime().withNano(0).toString()
+
+        return Mc02CliStatus(
+            profile = profile,
+            profileDefaultS = profileDefaultS,
+            standupMode = standupMode,
+            rlMode = rlMode,
+            rlFault = rlFault,
+            lastFault = lastFault,
+            stopIncomplete = stopIncomplete,
+            disableTxFails = disableTxFails,
+            updatedTime = updatedTime
+        )
+    }
+
+    private fun jsonStringField(json: String, key: String): String? {
+        val q = '"'
+        val regex = Regex("""$q${Regex.escape(key)}$q\s*:\s*$q((?:\\.|[^"\\])*)$q""")
+        return regex.find(json)?.groupValues?.get(1)
+    }
+
+    private fun jsonIntField(json: String, key: String): Int? =
+        jsonLongField(json, key)?.toInt()
+
+    private fun jsonLongField(json: String, key: String): Long? {
+        val q = '"'
+        val regex = Regex("""$q${Regex.escape(key)}$q\s*:\s*(-?\d+)""")
+        return regex.find(json)?.groupValues?.get(1)?.toLongOrNull()
+    }
+
+    private fun jsonBoolOrIntField(json: String, key: String): Boolean? {
+        val q = '"'
+        val regex = Regex("""$q${Regex.escape(key)}$q\s*:\s*(true|false|-?\d+)""")
+        val raw = regex.find(json)?.groupValues?.get(1) ?: return null
+        return when (raw) {
+            "true" -> true
+            "false" -> false
+            else -> (raw.toLongOrNull() ?: 0L) != 0L
+        }
     }
 }

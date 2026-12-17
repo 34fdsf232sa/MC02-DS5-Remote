@@ -7,6 +7,7 @@ import com.mc02.balance.protocol.BridgeStatusFrame
 import com.mc02.balance.protocol.TelemetryExtFrame
 import com.mc02.balance.protocol.TelemetryFrame
 import com.mc02.balance.recording.SensorColumns
+import com.mc02.balance.transport.WpmPowerTelemetry
 import com.mc02.balance.viewmodel.DiagnosticLog
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.runBlocking
@@ -194,9 +195,11 @@ class SessionRecorderTest {
 
     @Test fun fullSensorExtAndMarkersStreamToCsvWithZeroCap() {
         assertEquals("\"坡道, \"\"test\"\"\"", SensorColumns.escapeCsv("坡道, \"test\""))
-        assertEquals(134, SensorColumns.columns.size)
+        assertEquals(153, SensorColumns.columns.size)
         assertEquals(47, SensorColumns.extValues(null).size)
         assertTrue(SensorColumns.extValues(null).all { it == null })
+        assertEquals(19, SensorColumns.wpmValues(null, 0L).size)
+        assertTrue(SensorColumns.wpmValues(null, 0L).all { it == null })
 
         val log = DiagnosticLog(tmp.root)
         try {
@@ -204,6 +207,34 @@ class SessionRecorderTest {
             val leftPose = WheelLegKinematics.solveLeft(0.50f, -0.20f)
             val rightPose = WheelLegKinematics.solveRight(0.45f, -0.25f)
             log.updateKinematics(leftPose, rightPose)
+            log.receiveWpmPower(
+                WpmPowerTelemetry(
+                    online = true,
+                    host = "192.168.4.100",
+                    voltageV = 24.0f,
+                    currentA = 6.5f,
+                    powerW = 156.0f,
+                    boardTempC = 31.5f,
+                    chipTempC = 42.0f,
+                    energyMwh = 123.4f,
+                    chargeMah = 5.1f,
+                    meterTimeMs = 98765L,
+                    outputOn = true,
+                    protectBypassed = false,
+                    protectOtp = true,
+                    protectOvp = false,
+                    protectUvp = false,
+                    protectOcp = false,
+                    wifiMode = "sta",
+                    uptimeMs = 98765L,
+                    sampleCount = 12L,
+                    baselineVoltageV = 25.0f,
+                    minVoltageV = 23.8f,
+                    peakCurrentA = 8.2f,
+                    peakPowerW = 198.0f,
+                    lastUpdateMs = 1000L
+                )
+            )
 
             val extFrame = TelemetryExtFrame(
                 seq = 9,
@@ -251,13 +282,14 @@ class SessionRecorderTest {
             val lines = export(log, true).readLines()
             assertEquals(3, lines.size)
             val columns = lines.first().split(',')
-            assertEquals(134, columns.size)
+            assertEquals(153, columns.size)
             assertEquals(columns.size, columns.distinct().size)
+            assertTrue(log.recorder.state.value.wpmSamples >= 1L)
 
             val row1Fields = lines[1].split(',')
             val row2Fields = lines[2].split(',')
-            assertEquals(134, row1Fields.size)
-            assertEquals(134, row2Fields.size)
+            assertEquals(153, row1Fields.size)
+            assertEquals(153, row2Fields.size)
 
             val row1 = columns.zip(row1Fields).toMap()
             val row2 = columns.zip(row2Fields).toMap()
@@ -268,6 +300,25 @@ class SessionRecorderTest {
             assertEquals("12.5", row1["stagger_mm"])
             assertEquals("25.4", row1["battery_v"])
             assertEquals("4", row1["standup_mode"])
+            assertTrue(row1["wpm_epoch_ms"].orEmpty().isNotEmpty())
+            assertEquals("24.0", row1["wpm_voltage_v"])
+            assertEquals("6.5", row1["wpm_current_a"])
+            assertEquals("156.0", row1["wpm_power_w"])
+            assertEquals("31.5", row1["wpm_board_temp_c"])
+            assertEquals("42.0", row1["wpm_chip_temp_c"])
+            assertEquals("123.4", row1["wpm_energy_mwh"])
+            assertEquals("5.1", row1["wpm_charge_mah"])
+            assertEquals("98765", row1["wpm_meter_time_ms"])
+            assertEquals("1", row1["wpm_output_on"])
+            assertEquals("0", row1["wpm_protect_bypassed"])
+            assertEquals("1", row1["wpm_protect_otp"])
+            assertEquals("0", row1["wpm_protect_ovp"])
+            assertEquals("0", row1["wpm_protect_uvp"])
+            assertEquals("0", row1["wpm_protect_ocp"])
+            assertEquals("23.8", row1["wpm_min_voltage_v"])
+            assertEquals("8.2", row1["wpm_peak_current_a"])
+            assertEquals("198.0", row1["wpm_peak_power_w"])
+            assertEquals("4.0", row1["wpm_bus_sag_pct"])
             assertEquals("台阶起步", row1["event_marker"])
             assertEquals(leftPose.virtualLengthM.toString(), row1["l0_left_m"])
             assertEquals("5.0", row1["acc_norm_mps2"])

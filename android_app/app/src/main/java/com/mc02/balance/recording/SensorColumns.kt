@@ -5,6 +5,7 @@ import com.mc02.balance.protocol.AckFrame
 import com.mc02.balance.protocol.BridgeStatusFrame
 import com.mc02.balance.protocol.TelemetryExtFrame
 import com.mc02.balance.protocol.TelemetryFrame
+import com.mc02.balance.transport.WpmPowerTelemetry
 
 /** The first 77 columns retain the legacy telemetry + bridge CSV order. Numeric conversions are locale independent. */
 internal object SensorColumns {
@@ -37,21 +38,29 @@ internal object SensorColumns {
         "l0_mcu_l_m,l0_mcu_r_m,v_est_mps,stagger_mm,battery_v,bus_current_a,handoff_dwell_ms," +
         "standup_mode,standup_phase,chassis_mode,blend_weight_pct,guard_flags,active_keymap_id,active_keymap_hash"
     ).split(',')
+    private val wpm = (
+        "wpm_epoch_ms,wpm_voltage_v,wpm_current_a,wpm_power_w,wpm_board_temp_c,wpm_chip_temp_c," +
+        "wpm_energy_mwh,wpm_charge_mah,wpm_meter_time_ms,wpm_output_on,wpm_protect_bypassed," +
+        "wpm_protect_otp,wpm_protect_ovp,wpm_protect_uvp,wpm_protect_ocp," +
+        "wpm_min_voltage_v,wpm_peak_current_a,wpm_peak_power_w,wpm_bus_sag_pct"
+    ).split(',')
     private val marker = listOf("event_marker")
 
-    val columns = telemetry + bridge + kinematics + ext + marker
+    val columns = telemetry + bridge + kinematics + ext + wpm + marker
     val header = columns.joinToString(",")
     val emptyBridge = ",".repeat(bridge.size - 1)
     val emptyExt = ",".repeat(ext.size - 1)
+    val emptyWpm = ",".repeat(wpm.size - 1)
 
     init {
         check(telemetry.size == 63)
         check(bridge.size == 14)
         check(kinematics.size == 9)
         check(ext.size == 47)
+        check(wpm.size == 19)
         check(marker.size == 1)
-        check(columns.size == 134)
-        check(columns.distinct().size == 134)
+        check(columns.size == 153)
+        check(columns.distinct().size == 153)
     }
 
     fun picoValues(f: BridgeStatusFrame, epochMs: Long) = with(f) {
@@ -130,6 +139,31 @@ internal object SensorColumns {
             add(frame.activeKeymapId)
             add(frame.activeKeymapHash)
         }.also { check(it.size == ext.size) }
+    }
+
+    fun wpmValues(f: WpmPowerTelemetry?, epochMs: Long): List<Number?> {
+        if (f == null || !f.online) return List(wpm.size) { null }
+        return listOf<Number?>(
+            epochMs,
+            f.voltageV,
+            f.currentA,
+            f.powerW,
+            f.boardTempC,
+            f.chipTempC,
+            f.energyMwh,
+            f.chargeMah,
+            f.meterTimeMs,
+            if (f.outputOn) 1 else 0,
+            if (f.protectBypassed) 1 else 0,
+            if (f.protectOtp) 1 else 0,
+            if (f.protectOvp) 1 else 0,
+            if (f.protectUvp) 1 else 0,
+            if (f.protectOcp) 1 else 0,
+            f.minVoltageV,
+            f.peakCurrentA,
+            f.peakPowerW,
+            f.busSagPct
+        ).also { check(it.size == wpm.size) }
     }
 
     /** RFC-4180 CSV field escaping. */

@@ -1,6 +1,7 @@
 package com.mc02.balance
 
 import com.mc02.balance.protocol.*
+import com.mc02.balance.transport.WpmPowerTelemetry
 import com.mc02.balance.viewmodel.DiagnosticLog
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.runBlocking
@@ -110,6 +111,96 @@ class DiagnosticLogTest {
             log.connection("DEMO_SIM", false)
             awaitRecording(false)
             assertFalse(log.snapshot().recording)
+        } finally {
+            log.close()
+        }
+    }
+
+    @Test fun parsesMc02CliRlDumpJsonAndResetsOnDisconnect() {
+        val log = DiagnosticLog(tmp.root)
+        val parser = StreamFrameParser()
+        try {
+            log.connection("WIFI_UDP", true)
+            val rlDumpJson =
+                """{"uptime_ms":123456,"standup_mode":"rl_unified_headless","profile":"p2_stand6_safe","profile_default_s":6,"rl_mode_id":0,"rl_mode":"Disabled","rl_fault_id":0,"rl_fault":"None","last_fault":"None","armed":0,"hw_enabled":0,"imu_online":1,"hips_online":1,"wheels_online":1,"full_model":0,"mit_pure_torque":1,"stop_incomplete":0,"disable_tx_fails":0}""" + "\r\n"
+            val bytes = rlDumpJson.toByteArray()
+            val frames = bytes.toList().chunked(50).flatMapIndexed { idx, chunk ->
+                parser.feed(packet(idx and 0xFF, chunk.toByteArray()))
+            }
+            frames.forEach(log::receive)
+
+            val parsed = requireNotNull(log.cliStatus.value)
+            assertEquals("p2_stand6_safe", parsed.profile)
+            assertEquals(6, parsed.profileDefaultS)
+            assertEquals("rl_unified_headless", parsed.standupMode)
+            assertEquals("Disabled", parsed.rlMode)
+            assertEquals("None", parsed.rlFault)
+            assertEquals("None", parsed.lastFault)
+            assertFalse(parsed.stopIncomplete)
+            assertEquals(0L, parsed.disableTxFails)
+            assertTrue(parsed.updatedTime.isNotBlank())
+            assertEquals(parsed, log.snapshot().cliStatus)
+
+            val intModeLine =
+                """{"profile":"p5_lqr8_safe","profile_default_s":8,"standup_mode":1,"rl_mode":"Active","rl_fault":"None","last_fault":"CanTxFailed","stop_incomplete":1,"disable_tx_fails":3}""" + "\n"
+            val nextSeq = (bytes.toList().chunked(50).size) and 0xFF
+            intModeLine.toByteArray().toList().chunked(50).forEachIndexed { offset, chunk ->
+                parser.feed(packet((nextSeq + offset) and 0xFF, chunk.toByteArray())).forEach(log::receive)
+            }
+            val updated = requireNotNull(log.cliStatus.value)
+            assertEquals("p5_lqr8_safe", updated.profile)
+            assertEquals(8, updated.profileDefaultS)
+            assertEquals("lqr_headless", updated.standupMode)
+            assertEquals("CanTxFailed", updated.lastFault)
+            assertTrue(updated.stopIncomplete)
+            assertEquals(3L, updated.disableTxFails)
+
+            log.connection("WIFI_UDP", false)
+            assertNull(log.cliStatus.value)
+            assertNull(log.snapshot().cliStatus)
+        } finally {
+            log.close()
+        }
+    }
+
+    @Test fun receiveWpmPowerLogsTransitionsAndPowerTelemetry() {
+        val log = DiagnosticLog(tmp.root)
+        try {
+            log.receiveWpmPower(
+                WpmPowerTelemetry(
+                    online = true,
+                    host = "192.168.4.100",
+                    voltageV = 25.0f,
+                    currentA = 2.0f,
+                    powerW = 50.0f,
+                    boardTempC = 28.0f,
+                    outputOn = true,
+                    wifiMode = "sta",
+                    baselineVoltageV = 25.0f
+                )
+            )
+            log.receiveWpmPower(
+                WpmPowerTelemetry(
+                    online = true,
+                    host = "192.168.4.100",
+                    voltageV = 22.0f,
+                    currentA = 12.0f,
+                    powerW = 264.0f,
+                    boardTempC = 45.0f,
+                    outputOn = true,
+                    protectOcp = true,
+                    wifiMode = "sta",
+                    baselineVoltageV = 25.0f
+                )
+            )
+            log.receiveWpmPower(WpmPowerTelemetry(online = false, host = "192.168.4.100"))
+
+            val lines = log.snapshot().lines
+            assertTrue(lines.any { "WPM ONLINE" in it && "192.168.4.100" in it })
+            assertTrue(lines.any { "WPM 25.00V" in it })
+            assertTrue(lines.any { "WPM PROTECT TRIP" in it && "OCP" in it })
+            assertTrue(lines.any { "WPM BUS SAG >= 10%" in it })
+            assertTrue(lines.any { "WPM OFFLINE" in it })
         } finally {
             log.close()
         }

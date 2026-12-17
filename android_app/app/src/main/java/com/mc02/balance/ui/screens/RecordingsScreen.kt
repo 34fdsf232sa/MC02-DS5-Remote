@@ -165,7 +165,7 @@ fun RecordingsScreen(
         ModuleIndexBand(
             index = "06",
             title = "全量记录与诊断",
-            tag = "UNLIMITED CSV // 134-COL // DIAGNOSTICS"
+            tag = "UNLIMITED CSV // 153-COL // DIAGNOSTICS"
         )
 
         Row(
@@ -301,7 +301,7 @@ private fun StreamRecorderPanel(
             verticalArrangement = Arrangement.spacedBy(6.dp)
         ) {
             StatusBlock(
-                text = "134-COL SCHEMA",
+                text = "153-COL SCHEMA",
                 fillColor = p.knockout,
                 textColor = p.onKnockout
             )
@@ -467,7 +467,7 @@ private fun StreamRecorderPanel(
             verticalAlignment = Alignment.CenterVertically
         ) {
             Text(
-                text = "0x86 EXT ${rec.extFrames} · PICO ${rec.picoFrames}",
+                text = "0x86 EXT ${rec.extFrames} · PICO ${rec.picoFrames} · WPM ${rec.wpmSamples}",
                 style = Mc02TextStyles.codeTag,
                 color = p.ink,
                 maxLines = 1,
@@ -493,7 +493,7 @@ private fun StreamRecorderPanel(
             } else {
                 PrimaryKey(
                     text = "开始无限录制 (START STREAM)",
-                    sublabel = "134-COL CSV // FOREGROUND SERVICE",
+                    sublabel = "153-COL (0x82+0x86+WPM) // FOREGROUND SERVICE",
                     onClick = onStartStream,
                     modifier = Modifier.fillMaxWidth()
                 )

@@ -16,6 +16,8 @@ import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
@@ -56,6 +58,7 @@ import com.mc02.balance.protocol.StandupPhase
 import com.mc02.balance.recording.RecorderState
 import com.mc02.balance.transport.BleDiscoveredDevice
 import com.mc02.balance.transport.LinkMode
+import com.mc02.balance.transport.WpmPowerTelemetry
 import com.mc02.balance.ui.canvas.StickRadarViewport
 import com.mc02.balance.ui.components.DangerKey
 import com.mc02.balance.ui.components.HoldToConfirmKey
@@ -180,6 +183,11 @@ fun LinkAndDs5Screen(
                     recorderState = recorderState,
                     compactCols = true
                 )
+                WpmPowerPanel(
+                    state = state,
+                    viewModel = viewModel,
+                    compactCols = true
+                )
             }
         } else {
             Row(
@@ -227,6 +235,17 @@ fun LinkAndDs5Screen(
                     state = state,
                     activeProfile = activeProfile,
                     recorderState = recorderState,
+                    compactCols = false
+                )
+            }
+            Box(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = Mc02Dimens.ContentInset)
+            ) {
+                WpmPowerPanel(
+                    state = state,
+                    viewModel = viewModel,
                     compactCols = false
                 )
             }
@@ -1010,15 +1029,17 @@ private fun LiveOverviewPanel(
     val p = Mc02Theme.palette
     val t = state.telemetry
     val ext = state.telemetryExt
+    val wpm = state.wpmPower
     val activeHash = remember(activeProfile) { activeProfile.computeHash() }
+    val hasPowerSource = wpm.online || state.hasTelemetryExt
 
     Panel(
         index = 5,
         title = "整车实时运行概览",
-        tag = "LIVE OVERVIEW // 50HZ",
-        subtitle = "汇总电源功率、热约束、起身状态机、DWT 推理耗时、当前键位与 CSV 录制流。"
+        tag = if (wpm.online) "LIVE OVERVIEW // WPM-PRO + 50HZ" else "LIVE OVERVIEW // 50HZ",
+        subtitle = "汇总电源功率（优先 WPM-PRO，离线回退 0x86）、热约束、起身状态机、DWT 推理、当前键位与 CSV 录制流。"
     ) {
-        if (!state.linkConnected) {
+        if (!state.linkConnected && !wpm.online) {
             Box(
                 modifier = Modifier
                     .fillMaxWidth()
@@ -1027,7 +1048,7 @@ private fun LiveOverviewPanel(
                     .padding(horizontal = 10.dp, vertical = 12.dp)
             ) {
                 Text(
-                    text = "> 链路未连接 — 建立 Wi-Fi / BLE / 仿真连接后显示 50Hz 整车实时概览_",
+                    text = "> 链路未连接 — 建立 Wi-Fi / BLE / WPM-PRO / 仿真连接后显示实时整车概览_",
                     color = p.ink3,
                     style = Mc02TextStyles.codeTag
                 )
@@ -1035,30 +1056,39 @@ private fun LiveOverviewPanel(
             return@Panel
         }
 
-        val voltStr = if (state.hasTelemetryExt) "%.2f V".format(ext.batteryV) else "--"
+        val liveVolt = if (wpm.online) wpm.voltageV else ext.batteryV
+        val liveCurr = if (wpm.online) wpm.currentA else ext.busCurrentA
+        val voltStr = if (hasPowerSource) "%.2f V".format(liveVolt) else "--"
         val voltColor = when {
-            !state.hasTelemetryExt -> p.ink3
-            ext.batteryV < 21.5f -> p.danger
-            ext.batteryV < 22.5f -> p.amberInk
+            !hasPowerSource -> p.ink3
+            liveVolt < 21.5f -> p.danger
+            liveVolt < 22.5f -> p.amberInk
             else -> p.mintInk
         }
-        val currStr = if (state.hasTelemetryExt) "%.1f A".format(ext.busCurrentA) else "--"
-        val powerStr = if (state.hasTelemetryExt) "%.0f W".format(state.busPowerW) else "--"
-        val tempStr = "${t.maxMotorTempC} °C"
+        val currStr = if (hasPowerSource) "%.2f A".format(liveCurr) else "--"
+        val powerStr = if (hasPowerSource) "%.1f W".format(state.busPowerW) else "--"
+        val voltLabel = if (wpm.online) "WPM 母线电压" else "电池电压 (0x86)"
+        val currLabel = if (wpm.online) "WPM 电流" else "母线电流"
+        val powerLabel = if (wpm.online) "WPM 功率" else "实时功率"
+
+        val tempStr = if (state.linkConnected) "${t.maxMotorTempC} °C" else "--"
         val tempColor = when {
+            !state.linkConnected -> p.ink3
             t.maxMotorTempC >= 65 -> p.danger
             t.maxMotorTempC >= 50 -> p.amberInk
             else -> p.mintInk
         }
         val phase = state.activeStandupPhase
-        val phaseColor = when (phase) {
-            StandupPhase.FAULT -> p.danger
-            StandupPhase.RL_ACTIVE -> p.mintInk
-            StandupPhase.IDLE -> p.ink2
+        val phaseColor = when {
+            !state.linkConnected -> p.ink3
+            phase == StandupPhase.FAULT -> p.danger
+            phase == StandupPhase.RL_ACTIVE -> p.mintInk
+            phase == StandupPhase.IDLE -> p.ink2
             else -> p.amberInk
         }
-        val dwtStr = "${t.inferLastUs} µs"
+        val dwtStr = if (state.linkConnected) "${t.inferLastUs} µs" else "--"
         val dwtColor = when {
+            !state.linkConnected -> p.ink3
             t.inferLastUs >= 1200 -> p.danger
             t.inferLastUs >= 500 -> p.amberInk
             else -> p.mintInk
@@ -1075,15 +1105,15 @@ private fun LiveOverviewPanel(
                     .exposedMatrix(cols = 2, rows = 4, lineColor = p.matrixLine, drawOuterBorder = true)
             ) {
                 Row(modifier = Modifier.fillMaxWidth()) {
-                    MatrixCell("电池电压", voltStr, valueColor = voltColor, valueStyle = Mc02TextStyles.metricCompact, modifier = Modifier.weight(1f))
-                    MatrixCell("母线电流", currStr, valueColor = p.ink, valueStyle = Mc02TextStyles.metricCompact, modifier = Modifier.weight(1f))
+                    MatrixCell(voltLabel, voltStr, valueColor = voltColor, valueStyle = Mc02TextStyles.metricCompact, modifier = Modifier.weight(1f))
+                    MatrixCell(currLabel, currStr, valueColor = p.ink, valueStyle = Mc02TextStyles.metricCompact, modifier = Modifier.weight(1f))
                 }
                 Row(modifier = Modifier.fillMaxWidth()) {
-                    MatrixCell("实时功率", powerStr, valueColor = p.cobaltInk, valueStyle = Mc02TextStyles.metricCompact, modifier = Modifier.weight(1f))
+                    MatrixCell(powerLabel, powerStr, valueColor = p.cobaltInk, valueStyle = Mc02TextStyles.metricCompact, modifier = Modifier.weight(1f))
                     MatrixCell("最高电机温", tempStr, valueColor = tempColor, valueStyle = Mc02TextStyles.metricCompact, modifier = Modifier.weight(1f))
                 }
                 Row(modifier = Modifier.fillMaxWidth()) {
-                    MatrixCell("起身相位", phase.label, valueColor = phaseColor, valueStyle = Mc02TextStyles.metricCompact, modifier = Modifier.weight(1f))
+                    MatrixCell("起身相位", if (state.linkConnected) phase.label else "--", valueColor = phaseColor, valueStyle = Mc02TextStyles.metricCompact, modifier = Modifier.weight(1f))
                     MatrixCell("DWT 推理", dwtStr, valueColor = dwtColor, valueStyle = Mc02TextStyles.metricCompact, modifier = Modifier.weight(1f))
                 }
                 Row(modifier = Modifier.fillMaxWidth()) {
@@ -1099,18 +1129,231 @@ private fun LiveOverviewPanel(
                     .exposedMatrix(cols = 4, rows = 2, lineColor = p.matrixLine, drawOuterBorder = true)
             ) {
                 Row(modifier = Modifier.fillMaxWidth()) {
-                    MatrixCell("电池电压", voltStr, valueColor = voltColor, valueStyle = Mc02TextStyles.metricCompact, modifier = Modifier.weight(1f))
-                    MatrixCell("母线电流", currStr, valueColor = p.ink, valueStyle = Mc02TextStyles.metricCompact, modifier = Modifier.weight(1f))
-                    MatrixCell("实时功率", powerStr, valueColor = p.cobaltInk, valueStyle = Mc02TextStyles.metricCompact, modifier = Modifier.weight(1f))
+                    MatrixCell(voltLabel, voltStr, valueColor = voltColor, valueStyle = Mc02TextStyles.metricCompact, modifier = Modifier.weight(1f))
+                    MatrixCell(currLabel, currStr, valueColor = p.ink, valueStyle = Mc02TextStyles.metricCompact, modifier = Modifier.weight(1f))
+                    MatrixCell(powerLabel, powerStr, valueColor = p.cobaltInk, valueStyle = Mc02TextStyles.metricCompact, modifier = Modifier.weight(1f))
                     MatrixCell("最高电机温", tempStr, valueColor = tempColor, valueStyle = Mc02TextStyles.metricCompact, modifier = Modifier.weight(1f))
                 }
                 Row(modifier = Modifier.fillMaxWidth()) {
-                    MatrixCell("起身相位", phase.label, valueColor = phaseColor, valueStyle = Mc02TextStyles.metricCompact, modifier = Modifier.weight(1f))
+                    MatrixCell("起身相位", if (state.linkConnected) phase.label else "--", valueColor = phaseColor, valueStyle = Mc02TextStyles.metricCompact, modifier = Modifier.weight(1f))
                     MatrixCell("DWT 推理", dwtStr, valueColor = dwtColor, valueStyle = Mc02TextStyles.metricCompact, modifier = Modifier.weight(1f))
                     MatrixCell("生效键位", keymapStr, valueColor = p.cobaltInk, valueStyle = Mc02TextStyles.metricCompact, modifier = Modifier.weight(1f))
                     MatrixCell("CSV 录制", recStr, valueColor = recColor, valueStyle = Mc02TextStyles.metricCompact, modifier = Modifier.weight(1f))
                 }
             }
+        }
+    }
+}
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+private fun WpmPowerPanel(
+    state: BalanceUiState,
+    viewModel: BalanceViewModel,
+    compactCols: Boolean
+) {
+    val p = Mc02Theme.palette
+    val wpm = state.wpmPower
+    val hasWpm = wpm.online || wpm.sampleCount > 0L
+
+    Panel(
+        index = 6,
+        title = "WPM-PRO 无线功率计 (HTTP READ-ONLY)",
+        tag = "GET /api/state // READ-ONLY",
+        subtitle = "严格只读 HTTP GET /api/state（自动扫描 Pico SoftAP 192.168.4.100..107），记录母线电压跌落与峰值功率。",
+        accentShardColor = when {
+            wpm.hasAnyProtectTrip -> p.danger
+            wpm.online -> p.mint
+            else -> null
+        }
+    ) {
+        FlowRow(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(5.dp),
+            verticalArrangement = Arrangement.spacedBy(5.dp)
+        ) {
+            StatusBlock(
+                text = when {
+                    wpm.online -> "ONLINE"
+                    state.wpmPollingActive -> "POLLING"
+                    else -> "OFFLINE"
+                },
+                fillColor = when {
+                    wpm.online -> p.mint
+                    state.wpmPollingActive -> p.amber
+                    else -> p.surfaceRaised
+                },
+                textColor = if (wpm.online || state.wpmPollingActive) Color.Black else p.ink3,
+                borderColor = if (wpm.online || state.wpmPollingActive) null else p.matrixLine,
+                showDot = wpm.online || state.wpmPollingActive
+            )
+            StatusBlock(
+                text = if (wpm.online && wpm.outputOn) "OUTPUT ON" else "OUTPUT OFF",
+                fillColor = if (wpm.online && wpm.outputOn) p.cobalt else p.surfaceRaised,
+                textColor = if (wpm.online && wpm.outputOn) Color.White else p.ink3,
+                borderColor = if (wpm.online && wpm.outputOn) null else p.matrixLine
+            )
+            if (wpm.protectBypassed) {
+                StatusBlock(
+                    text = "BYPASS",
+                    fillColor = p.amber,
+                    textColor = Color.Black
+                )
+            }
+            listOf(
+                "OTP" to wpm.protectOtp,
+                "OVP" to wpm.protectOvp,
+                "UVP" to wpm.protectUvp,
+                "OCP" to wpm.protectOcp
+            ).forEach { (label, tripped) ->
+                StatusBlock(
+                    text = label,
+                    fillColor = if (tripped) p.danger else p.surfaceRaised,
+                    textColor = if (tripped) Color.Black else p.ink3,
+                    borderColor = if (tripped) null else p.matrixLine,
+                    showDot = tripped
+                )
+            }
+        }
+
+        MatrixTextField(
+            label = "WPM-PRO 主机 IP 或域名 (仅 HTTP GET /api/state)",
+            value = state.wpmHostInput,
+            onValueChange = viewModel::updateWpmHostInput
+        )
+
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
+            PrimaryKey(
+                text = "自动扫描 192.168.4.x",
+                sublabel = "AUTO DISCOVER",
+                onClick = viewModel::startWpmAutoDiscover,
+                modifier = Modifier.weight(1f)
+            )
+            if (state.wpmPollingActive) {
+                DangerKey(
+                    text = "断开",
+                    sublabel = "STOP WPM",
+                    onClick = viewModel::disconnectWpm,
+                    modifier = Modifier.weight(0.65f)
+                )
+            } else {
+                SecondaryKey(
+                    text = "连接",
+                    sublabel = "CONNECT IP",
+                    accent = p.cobaltInk,
+                    ledColor = p.cobalt,
+                    minHeight = Mc02Dimens.PrimaryKey,
+                    onClick = { viewModel.connectWpmHost() },
+                    modifier = Modifier.weight(0.65f)
+                )
+            }
+            SecondaryKey(
+                text = "清零极值",
+                sublabel = "RESET PEAKS",
+                accent = p.amberInk,
+                minHeight = Mc02Dimens.PrimaryKey,
+                enabled = hasWpm,
+                onClick = viewModel::resetWpmExtrema,
+                modifier = Modifier.weight(0.65f)
+            )
+        }
+
+        val voltColor = when {
+            !hasWpm -> p.ink3
+            wpm.voltageV < 21.5f -> p.danger
+            wpm.voltageV < 22.5f -> p.amberInk
+            else -> p.mintInk
+        }
+        val sagColor = when {
+            !hasWpm -> p.ink3
+            wpm.busSagPct >= 10f -> p.danger
+            wpm.busSagPct >= 8f -> p.amberInk
+            else -> p.mintInk
+        }
+        val voltCell = if (hasWpm) "%.3f V".format(wpm.voltageV) else "--"
+        val minVCell = if (hasWpm) "%.3f V".format(wpm.minVoltageV) else "--"
+        val currCell = if (hasWpm) "%.2f A".format(wpm.currentA) else "--"
+        val peakACell = if (hasWpm) "%.2f A".format(wpm.peakCurrentA) else "--"
+        val powerCell = if (hasWpm) "%.1f W".format(wpm.powerW) else "--"
+        val peakWCell = if (hasWpm) "%.1f W".format(wpm.peakPowerW) else "--"
+        val sagCell = if (hasWpm) "%.2f %%".format(wpm.busSagPct) else "--"
+        val energyCell = if (hasWpm) "%.0f mWh / %.0f mAh".format(wpm.energyMwh, wpm.chargeMah) else "--"
+        val tempCell = if (hasWpm) "%.1f / %.1f °C".format(wpm.boardTempC, wpm.chipTempC) else "--"
+        val wifiCell = if (hasWpm) "${wpm.wifiMode.ifBlank { "--" }} · #${wpm.sampleCount}" else "--"
+
+        if (compactCols) {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .background(p.surfaceRaised)
+                    .exposedMatrix(cols = 2, rows = 5, lineColor = p.matrixLine, drawOuterBorder = true)
+            ) {
+                Row(modifier = Modifier.fillMaxWidth()) {
+                    MatrixCell("母线电压", voltCell, valueColor = voltColor, valueStyle = Mc02TextStyles.metricCompact, modifier = Modifier.weight(1f))
+                    MatrixCell("最低跌落 MinV", minVCell, valueColor = p.ink, valueStyle = Mc02TextStyles.metricCompact, modifier = Modifier.weight(1f))
+                }
+                Row(modifier = Modifier.fillMaxWidth()) {
+                    MatrixCell("实时电流", currCell, valueColor = p.ink, valueStyle = Mc02TextStyles.metricCompact, modifier = Modifier.weight(1f))
+                    MatrixCell("峰值电流 PeakA", peakACell, valueColor = p.amberInk, valueStyle = Mc02TextStyles.metricCompact, modifier = Modifier.weight(1f))
+                }
+                Row(modifier = Modifier.fillMaxWidth()) {
+                    MatrixCell("实时功率", powerCell, valueColor = p.cobaltInk, valueStyle = Mc02TextStyles.metricCompact, modifier = Modifier.weight(1f))
+                    MatrixCell("峰值功率 PeakW", peakWCell, valueColor = p.amberInk, valueStyle = Mc02TextStyles.metricCompact, modifier = Modifier.weight(1f))
+                }
+                Row(modifier = Modifier.fillMaxWidth()) {
+                    MatrixCell("压降 Sag", sagCell, valueColor = sagColor, valueStyle = Mc02TextStyles.metricCompact, modifier = Modifier.weight(1f))
+                    MatrixCell("累积能耗 / 电荷", energyCell, valueColor = p.ink2, valueStyle = Mc02TextStyles.metricCompact, modifier = Modifier.weight(1f))
+                }
+                Row(modifier = Modifier.fillMaxWidth()) {
+                    MatrixCell("功率计温度", tempCell, valueColor = p.ink2, valueStyle = Mc02TextStyles.metricCompact, modifier = Modifier.weight(1f))
+                    MatrixCell("Wi-Fi / 采样数", wifiCell, valueColor = p.ink, valueStyle = Mc02TextStyles.metricCompact, modifier = Modifier.weight(1f))
+                }
+            }
+        } else {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .background(p.surfaceRaised)
+                    .exposedMatrix(cols = 4, rows = 3, lineColor = p.matrixLine, drawOuterBorder = true)
+            ) {
+                Row(modifier = Modifier.fillMaxWidth()) {
+                    MatrixCell("母线电压", voltCell, valueColor = voltColor, valueStyle = Mc02TextStyles.metricCompact, modifier = Modifier.weight(1f))
+                    MatrixCell("最低跌落 MinV", minVCell, valueColor = p.ink, valueStyle = Mc02TextStyles.metricCompact, modifier = Modifier.weight(1f))
+                    MatrixCell("实时电流", currCell, valueColor = p.ink, valueStyle = Mc02TextStyles.metricCompact, modifier = Modifier.weight(1f))
+                    MatrixCell("峰值电流 PeakA", peakACell, valueColor = p.amberInk, valueStyle = Mc02TextStyles.metricCompact, modifier = Modifier.weight(1f))
+                }
+                Row(modifier = Modifier.fillMaxWidth()) {
+                    MatrixCell("实时功率", powerCell, valueColor = p.cobaltInk, valueStyle = Mc02TextStyles.metricCompact, modifier = Modifier.weight(1f))
+                    MatrixCell("峰值功率 PeakW", peakWCell, valueColor = p.amberInk, valueStyle = Mc02TextStyles.metricCompact, modifier = Modifier.weight(1f))
+                    MatrixCell("压降 Sag", sagCell, valueColor = sagColor, valueStyle = Mc02TextStyles.metricCompact, modifier = Modifier.weight(1f))
+                    MatrixCell("累积能耗 / 电荷", energyCell, valueColor = p.ink2, valueStyle = Mc02TextStyles.metricCompact, modifier = Modifier.weight(1f))
+                }
+                Row(modifier = Modifier.fillMaxWidth()) {
+                    MatrixCell("功率计温度", tempCell, valueColor = p.ink2, valueStyle = Mc02TextStyles.metricCompact, modifier = Modifier.weight(1f))
+                    MatrixCell("Wi-Fi / 采样数", wifiCell, valueColor = p.ink, valueStyle = Mc02TextStyles.metricCompact, modifier = Modifier.weight(1f))
+                    Spacer(modifier = Modifier.weight(1f))
+                    Spacer(modifier = Modifier.weight(1f))
+                }
+            }
+        }
+
+        Box(
+            modifier = Modifier
+                .fillMaxWidth()
+                .background(p.surfaceRaised)
+                .border(1.dp, p.matrixLine)
+                .padding(horizontal = 10.dp, vertical = 7.dp)
+        ) {
+            Text(
+                text = state.wpmStatusMessage,
+                color = if (wpm.hasAnyProtectTrip) p.danger else if (wpm.online) p.mintInk else p.ink2,
+                style = Mc02TextStyles.codeTag,
+                maxLines = 2,
+                overflow = TextOverflow.Ellipsis
+            )
         }
     }
 }

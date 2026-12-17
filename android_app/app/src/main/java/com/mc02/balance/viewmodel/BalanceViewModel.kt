@@ -15,6 +15,7 @@ import com.mc02.balance.protocol.AckFrame
 import com.mc02.balance.protocol.BridgeProtocol
 import com.mc02.balance.protocol.BridgeStatusFrame
 import com.mc02.balance.protocol.ChassisMode
+import com.mc02.balance.protocol.GroundSafeProfile
 import com.mc02.balance.protocol.KeymapWirePayload
 import com.mc02.balance.protocol.ParsedDownlinkFrame
 import com.mc02.balance.protocol.StandupMode
@@ -29,6 +30,9 @@ import com.mc02.balance.transport.DemoSimulatorTransport
 import com.mc02.balance.transport.LinkMode
 import com.mc02.balance.transport.TransportListener
 import com.mc02.balance.transport.WifiUdpTransport
+import com.mc02.balance.transport.WpmListener
+import com.mc02.balance.transport.WpmPowerTelemetry
+import com.mc02.balance.transport.WpmPowerTransport
 import com.mc02.balance.ui.theme.Mc02ThemeMode
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
@@ -62,7 +66,11 @@ data class ScopeSample(
     val gimbalYawDeg: Float = 0f,
     val gimbalPitchDeg: Float = 0f,
     val vEstMps: Float = 0f,
-    val inferLastUs: Float = 0f
+    val inferLastUs: Float = 0f,
+    val wpmVoltageV: Float = 0f,
+    val wpmCurrentA: Float = 0f,
+    val wpmPowerW: Float = 0f,
+    val wpmSagPct: Float = 0f
 )
 
 data class BenchmarkResultUi(
@@ -103,7 +111,13 @@ data class BalanceUiState(
     val gimbalHoldEnabled: Boolean = true,
     val selectedChassisMode: ChassisMode = ChassisMode.FOLLOW,
     val keymapSyncStatus: String = "未同步",
-    val lastPicoKeymapHash: Int? = null
+    val lastPicoKeymapHash: Int? = null,
+    val wpmPower: WpmPowerTelemetry = WpmPowerTelemetry(),
+    val wpmHostInput: String = "192.168.4.100",
+    val wpmPollingActive: Boolean = false,
+    val wpmStatusMessage: String = "未连接（支持 WPM-PRO 只读 HTTP GET /api/state）",
+    val mc02CliStatus: Mc02CliStatus? = null,
+    val selectedGroundProfile: GroundSafeProfile = GroundSafeProfile.P2_STAND6_SAFE
 ) {
     val hasFreshTelemetry get() = linkConnected && lastTelemetryRxMs != null && !isTelemetryStale
     val feedbackWait get() = BusMonitor.waitingFor(hasFreshTelemetry, telemetry)
@@ -115,10 +129,10 @@ data class BalanceUiState(
         get() = StandupPhase.fromId(telemetryExt.standupPhase)
     val activeChassisMode: ChassisMode
         get() = if (hasTelemetryExt) ChassisMode.fromId(telemetryExt.chassisMode) else selectedChassisMode
-    val busPowerW: Float get() = telemetryExt.batteryV * telemetryExt.busCurrentA
+    val busPowerW: Float get() = if (wpmPower.online) wpmPower.powerW else telemetryExt.batteryV * telemetryExt.busCurrentA
 }
 
-class BalanceViewModel(application: Application) : AndroidViewModel(application), TransportListener {
+class BalanceViewModel(application: Application) : AndroidViewModel(application), TransportListener, WpmListener {
     companion object {
         const val MAX_SCOPE_SAMPLES = 240
         private const val PREFS_NAME = "mc02_prefs"
@@ -140,6 +154,7 @@ class BalanceViewModel(application: Application) : AndroidViewModel(application)
     private val wifiTransport = WifiUdpTransport(application, this)
     private val bleTransport = BleGattTransport(application, this)
     private val simTransport = DemoSimulatorTransport(this)
+    private val wpmTransport = WpmPowerTransport(application, this)
 
     val bleDevices: StateFlow<List<BleDiscoveredDevice>> = bleTransport.discoveredDevices
     val bleScanning: StateFlow<Boolean> = bleTransport.isScanning
@@ -150,6 +165,11 @@ class BalanceViewModel(application: Application) : AndroidViewModel(application)
     private val scopeRing = ArrayDeque<ScopeSample>(MAX_SCOPE_SAMPLES)
     private var scopeStartMs = System.currentTimeMillis()
     private var scopeDecimator = 0
+    private var demoWpmDecimator = 0
+    private var demoWpmLastMs = 0L
+    private var demoWpmEnergyMwh = 0f
+    private var demoWpmChargeMah = 0f
+    private var demoWpmState = WpmPowerTelemetry()
 
     init {
         diagnostics.recorder.onSessionStateChanged = { sessionId ->
@@ -157,6 +177,11 @@ class BalanceViewModel(application: Application) : AndroidViewModel(application)
                 RecordingForegroundService.start(application, sessionId)
             } else {
                 RecordingForegroundService.stop(application)
+            }
+        }
+        viewModelScope.launch {
+            diagnostics.cliStatus.collect { status ->
+                _uiState.update { it.copy(mc02CliStatus = status) }
             }
         }
         // Measure live incoming 0x82 telemetry Hz once per second & monitor 500 ms link staleness
@@ -230,7 +255,9 @@ class BalanceViewModel(application: Application) : AndroidViewModel(application)
                     scopeDecimator++
                     if ((scopeDecimator and 1) == 0) {
                         val tSec = (nowMs - scopeStartMs) * 0.001f
-                        val ext = _uiState.value.telemetryExt
+                        val stateSnap = _uiState.value
+                        val ext = stateSnap.telemetryExt
+                        val wpm = stateSnap.wpmPower
                         val sample = ScopeSample(
                             timeSec = tSec,
                             rollDeg = frame.rollDeg,
@@ -252,7 +279,11 @@ class BalanceViewModel(application: Application) : AndroidViewModel(application)
                             gimbalYawDeg = Math.toDegrees(ext.gimbalYawRad.toDouble()).toFloat(),
                             gimbalPitchDeg = Math.toDegrees(ext.gimbalPitchRad.toDouble()).toFloat(),
                             vEstMps = ext.vEstMps,
-                            inferLastUs = frame.inferLastUs.toFloat()
+                            inferLastUs = frame.inferLastUs.toFloat(),
+                            wpmVoltageV = if (wpm.online) wpm.voltageV else 0f,
+                            wpmCurrentA = if (wpm.online) wpm.currentA else 0f,
+                            wpmPowerW = if (wpm.online) wpm.powerW else 0f,
+                            wpmSagPct = if (wpm.online) wpm.busSagPct else 0f
                         )
                         synchronized(scopeLock) {
                             if (scopeRing.size >= MAX_SCOPE_SAMPLES) {
@@ -280,6 +311,55 @@ class BalanceViewModel(application: Application) : AndroidViewModel(application)
             }
 
             is TelemetryExtFrame -> {
+                var demoWpmToApply: WpmPowerTelemetry? = null
+                if (_uiState.value.linkMode == LinkMode.DEMO_SIM && !_uiState.value.wpmPollingActive) {
+                    demoWpmDecimator++
+                    if (demoWpmDecimator % 10 == 0) {
+                        val nowMs = System.currentTimeMillis()
+                        val dtHours = if (demoWpmLastMs > 0L) {
+                            ((nowMs - demoWpmLastMs).coerceIn(0L, 2000L) / 3_600_000f)
+                        } else 0f
+                        demoWpmLastMs = nowMs
+                        val simCurrentA = frame.busCurrentA.coerceAtLeast(0f)
+                        val simVoltageV = (25.2f - simCurrentA * 0.12f).coerceIn(21.0f, 25.5f)
+                        val simPowerW = simVoltageV * simCurrentA
+                        demoWpmEnergyMwh += simPowerW * dtHours * 1000f
+                        demoWpmChargeMah += simCurrentA * dtHours * 1000f
+                        val prevDemo = demoWpmState
+                        val nextBaseline = if (prevDemo.baselineVoltageV > 1f) prevDemo.baselineVoltageV else 25.2f
+                        val nextMinV = if (prevDemo.sampleCount == 0L || prevDemo.minVoltageV <= 0f) {
+                            simVoltageV
+                        } else {
+                            minOf(prevDemo.minVoltageV, simVoltageV)
+                        }
+                        val nextPeakA = if (prevDemo.sampleCount == 0L) simCurrentA else maxOf(prevDemo.peakCurrentA, simCurrentA)
+                        val nextPeakW = if (prevDemo.sampleCount == 0L) simPowerW else maxOf(prevDemo.peakPowerW, simPowerW)
+                        val simWpm = WpmPowerTelemetry(
+                            online = true,
+                            host = "192.168.4.100",
+                            voltageV = simVoltageV,
+                            currentA = simCurrentA,
+                            powerW = simPowerW,
+                            boardTempC = 28.5f,
+                            chipTempC = 36.2f,
+                            energyMwh = demoWpmEnergyMwh,
+                            chargeMah = demoWpmChargeMah,
+                            meterTimeMs = frame.uptimeMs,
+                            outputOn = frame.standupPhase != 0,
+                            wifiMode = "demo_sim",
+                            uptimeMs = frame.uptimeMs,
+                            sampleCount = prevDemo.sampleCount + 1L,
+                            baselineVoltageV = nextBaseline,
+                            minVoltageV = nextMinV,
+                            peakCurrentA = nextPeakA,
+                            peakPowerW = nextPeakW,
+                            lastUpdateMs = nowMs
+                        )
+                        demoWpmState = simWpm
+                        diagnostics.receiveWpmPower(simWpm)
+                        demoWpmToApply = simWpm
+                    }
+                }
                 _uiState.update { prev ->
                     prev.copy(
                         linkConnected = true,
@@ -288,7 +368,9 @@ class BalanceViewModel(application: Application) : AndroidViewModel(application)
                         selectedStandupMode = StandupMode.fromId(frame.standupMode),
                         selectedChassisMode = ChassisMode.fromId(frame.chassisMode),
                         gimbalHoldEnabled = frame.isGimbalHoldActive,
-                        lastPicoKeymapHash = frame.activeKeymapHash
+                        lastPicoKeymapHash = frame.activeKeymapHash,
+                        wpmPower = demoWpmToApply ?: prev.wpmPower,
+                        wpmStatusMessage = if (demoWpmToApply != null) "离线仿真 WPM 5 Hz (仅演示)" else prev.wpmStatusMessage
                     )
                 }
             }
@@ -437,6 +519,11 @@ class BalanceViewModel(application: Application) : AndroidViewModel(application)
     fun startDemoSimulator() {
         disconnectAllInternal()
         resetScope()
+        demoWpmDecimator = 0
+        demoWpmLastMs = 0L
+        demoWpmEnergyMwh = 0f
+        demoWpmChargeMah = 0f
+        demoWpmState = WpmPowerTelemetry()
         _uiState.update {
             it.copy(
                 linkMode = LinkMode.DEMO_SIM,
@@ -462,7 +549,24 @@ class BalanceViewModel(application: Application) : AndroidViewModel(application)
     }
 
     @Synchronized private fun disconnectAllInternal() {
-        _uiState.update { it.copy(linkConnected = false, lastTelemetryRxMs = null) }
+        val wasDemoWpm = _uiState.value.linkMode == LinkMode.DEMO_SIM && !_uiState.value.wpmPollingActive
+        _uiState.update {
+            it.copy(
+                linkConnected = false,
+                lastTelemetryRxMs = null,
+                wpmPower = if (wasDemoWpm) WpmPowerTelemetry(host = it.wpmHostInput) else it.wpmPower,
+                wpmStatusMessage = if (wasDemoWpm) "未连接（支持 WPM-PRO 只读 HTTP GET /api/state）" else it.wpmStatusMessage
+            )
+        }
+        if (wasDemoWpm) {
+            if (demoWpmState.online) {
+                diagnostics.receiveWpmPower(WpmPowerTelemetry(online = false, host = demoWpmState.host))
+            }
+            demoWpmState = WpmPowerTelemetry()
+            demoWpmLastMs = 0L
+            demoWpmEnergyMwh = 0f
+            demoWpmChargeMah = 0f
+        }
         diagnostics.connection(_uiState.value.linkMode.name, false)
         wifiTransport.stop()
         bleTransport.disconnect()
@@ -471,9 +575,73 @@ class BalanceViewModel(application: Application) : AndroidViewModel(application)
 
     override fun onCleared() {
         RecordingForegroundService.stop(getApplication())
+        wpmTransport.stop()
         disconnectAllInternal()
         diagnostics.close()
         super.onCleared()
+    }
+
+    // ---- WPM-PRO Read-Only HTTP Power Telemetry ----
+
+    override fun onWpmTelemetry(telemetry: WpmPowerTelemetry) {
+        diagnostics.receiveWpmPower(telemetry)
+        _uiState.update { prev ->
+            prev.copy(
+                wpmPower = telemetry,
+                wpmHostInput = if (telemetry.online && telemetry.host.isNotBlank()) telemetry.host else prev.wpmHostInput
+            )
+        }
+    }
+
+    override fun onWpmStatusChanged(pollingActive: Boolean, message: String) {
+        _uiState.update {
+            it.copy(
+                wpmPollingActive = pollingActive,
+                wpmStatusMessage = message
+            )
+        }
+    }
+
+    fun updateWpmHostInput(host: String) {
+        _uiState.update { it.copy(wpmHostInput = host.trim()) }
+    }
+
+    fun startWpmAutoDiscover() {
+        wpmTransport.startAutoDiscover()
+    }
+
+    fun connectWpmHost(host: String = _uiState.value.wpmHostInput) {
+        val target = host.trim().ifBlank { "192.168.4.100" }
+        _uiState.update { it.copy(wpmHostInput = target) }
+        wpmTransport.startHost(target)
+    }
+
+    fun disconnectWpm() {
+        wpmTransport.stop()
+        _uiState.update {
+            it.copy(
+                wpmPollingActive = false,
+                wpmPower = WpmPowerTelemetry(host = it.wpmHostInput),
+                wpmStatusMessage = "WPM-PRO 已断开"
+            )
+        }
+    }
+
+    fun resetWpmExtrema() {
+        wpmTransport.resetExtrema()
+        if (_uiState.value.linkMode == LinkMode.DEMO_SIM && !_uiState.value.wpmPollingActive) {
+            val cur = demoWpmState
+            if (cur.online) {
+                val reset = cur.copy(
+                    baselineVoltageV = if (cur.voltageV > 1f) cur.voltageV else 0f,
+                    minVoltageV = cur.voltageV,
+                    peakCurrentA = cur.currentA.coerceAtLeast(0f),
+                    peakPowerW = cur.powerW.coerceAtLeast(0f)
+                )
+                demoWpmState = reset
+                _uiState.update { it.copy(wpmPower = reset) }
+            }
+        }
     }
 
     // ---- Command Dispatch ----
@@ -562,6 +730,21 @@ class BalanceViewModel(application: Application) : AndroidViewModel(application)
             cmdId = BridgeProtocol.ACT_SET_CHASSIS_MODE,
             argU8 = mode.id.coerceIn(0, 3)
         )
+    }
+
+    fun applyGroundProfilePreset(profile: GroundSafeProfile) {
+        val gimbalHold = _uiState.value.gimbalHoldEnabled
+        _uiState.update { it.copy(selectedGroundProfile = profile) }
+        applyStandupMode(profile.standupMode, gimbalHold)
+        applyTorqueScale(profile.torqueScalePct)
+        _uiState.update {
+            it.copy(
+                lastAckBanner = "[地面安全档 ${profile.code}] 已下发 ${profile.standupMode.label} 与力矩 ${profile.torqueScalePct}%（未自动解锁；如需覆盖 MCU 倾角/力矩上限，请在 USB CLI 执行 rl profile ${profile.code}）",
+                lastAckSuccess = true,
+                lastAckTimestamp = nowHms(),
+                ackBannerVisible = true
+            )
+        }
     }
 
     // ---- Keymap Mapping & Sync ----

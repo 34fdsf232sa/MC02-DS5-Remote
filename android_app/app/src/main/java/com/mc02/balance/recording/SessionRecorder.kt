@@ -6,6 +6,7 @@ import com.mc02.balance.protocol.BridgeStatusFrame
 import com.mc02.balance.protocol.ParsedDownlinkFrame
 import com.mc02.balance.protocol.TelemetryExtFrame
 import com.mc02.balance.protocol.TelemetryFrame
+import com.mc02.balance.transport.WpmPowerTelemetry
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
@@ -51,7 +52,8 @@ data class RecorderState(
     val notice: String = "",
     val error: String = "",
     val exporting: Boolean = false,
-    val exportProgress: Float? = null
+    val exportProgress: Float? = null,
+    val wpmSamples: Long = 0L
 )
 
 /**
@@ -97,6 +99,7 @@ class SessionRecorder(private val root: File) {
                             samples = session.samples,
                             extFrames = session.extFrames,
                             picoFrames = session.picoFrames,
+                            wpmSamples = session.wpmSamples,
                             bytesWritten = currentBytes,
                             elapsedMs = elapsedMs,
                             writeHz = writeHz,
@@ -118,8 +121,10 @@ class SessionRecorder(private val root: File) {
         var samples = 0L
         var extFrames = 0L
         var picoFrames = 0L
+        var wpmSamples = 0L
         var bridgeRow = SensorColumns.emptyBridge
         var extRow = SensorColumns.emptyExt
+        var wpmRow = SensorColumns.emptyWpm
         var lastLeftPose: ClosedChainLegPose? = null
         var lastRightPose: ClosedChainLegPose? = null
         var lastRequest: Pair<Int, Int>? = null
@@ -262,6 +267,7 @@ class SessionRecorder(private val root: File) {
                         samples = 0L,
                         extFrames = 0L,
                         picoFrames = 0L,
+                        wpmSamples = 0L,
                         bytesWritten = 0L,
                         elapsedMs = 0L,
                         writeHz = 0,
@@ -302,6 +308,7 @@ class SessionRecorder(private val root: File) {
                         samples = session.samples,
                         extFrames = session.extFrames,
                         picoFrames = session.picoFrames,
+                        wpmSamples = session.wpmSamples,
                         bytesWritten = finalBytes,
                         elapsedMs = finalElapsed,
                         writeHz = 0,
@@ -355,6 +362,21 @@ class SessionRecorder(private val root: File) {
         }
     }
 
+    @Synchronized fun updateWpmPower(power: WpmPowerTelemetry) {
+        if (closed) return
+        val epoch = System.currentTimeMillis()
+        io.execute {
+            val session = writer ?: return@execute
+            if (power.online) {
+                val values = SensorColumns.wpmValues(power, epoch)
+                session.wpmRow = values.joinToString(",") { it?.toString().orEmpty() }
+                session.wpmSamples++
+            } else {
+                session.wpmRow = SensorColumns.emptyWpm
+            }
+        }
+    }
+
     private fun appendCsvValues(out: BufferedWriter, values: List<Number?>) {
         for (i in values.indices) {
             if (i > 0) out.append(',')
@@ -381,7 +403,7 @@ class SessionRecorder(private val root: File) {
                         appendCsvValues(csv, values)
                         csv.append(',').append(session.bridgeRow).append(',')
                         appendCsvValues(csv, kinValues)
-                        csv.append(',').append(session.extRow).append(',').appendLine(markerText)
+                        csv.append(',').append(session.extRow).append(',').append(session.wpmRow).append(',').appendLine(markerText)
                         session.samples++
                         if (!slimLogOnly) {
                             val log = checkNotNull(session.log)

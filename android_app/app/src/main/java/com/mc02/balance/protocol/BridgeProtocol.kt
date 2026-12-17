@@ -597,6 +597,34 @@ enum class ChassisMode(val id: Int, val label: String) {
     }
 }
 
+enum class GroundSafeProfile(
+    val code: String,
+    val nameTag: String,
+    val standupMode: StandupMode,
+    val torqueScalePct: Int,
+    val durationMs: Int,
+    val hipCapNm: Float,
+    val wheelCapNm: Float,
+    val startTiltDeg: Float,
+    val runTiltDeg: Float,
+    val summary: String
+) {
+    P0_DRY6("p0", "dry6", StandupMode.RL_UNIFIED_HEADLESS, 0, 6000, 0.0f, 0.0f, 15.0f, 30.0f, "6s 零力矩空跑/传感器干测"),
+    P1_PROBE6("p1", "probe6", StandupMode.RL_UNIFIED_HEADLESS, 35, 6000, 10.0f, 1.5f, 15.0f, 30.0f, "6s 低增益首轮动探针 (0.35×)"),
+    P2_STAND6_SAFE("p2", "stand6_safe", StandupMode.RL_UNIFIED_HEADLESS, 100, 6000, 12.5f, 3.0f, 20.0f, 37.0f, "6s 地面温和自起立 (Round 1 首选)"),
+    P3_STAND8_STD("p3", "stand8_std", StandupMode.RL_UNIFIED_HEADLESS, 100, 8000, 15.5f, 3.8f, 25.0f, 40.0f, "8s 标准自起立 + 平稳站姿维持"),
+    P4_STAND8_FULL("p4", "stand8_full", StandupMode.RL_UNIFIED_HEADLESS, 100, 8000, 18.0f, 4.1633f, 30.0f, 45.0f, "8s 全额定力矩开放行走上限"),
+    P5_LQR8_SAFE("p5", "lqr8_safe", StandupMode.LQR_HEADLESS, 100, 8000, 15.0f, 3.5f, 20.0f, 40.0f, "8s LQR+VMC Route 2 保守起身融合");
+
+    companion object {
+        fun fromCode(code: String): GroundSafeProfile? =
+            entries.firstOrNull {
+                it.code.equals(code.trim(), ignoreCase = true) ||
+                    it.nameTag.equals(code.trim(), ignoreCase = true)
+            }
+    }
+}
+
 sealed interface ParsedDownlinkFrame
 
 data class TerminalChunk(val seq: Int, val bytes: ByteArray) : ParsedDownlinkFrame

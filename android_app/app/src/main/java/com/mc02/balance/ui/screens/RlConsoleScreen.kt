@@ -42,6 +42,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.mc02.balance.protocol.BridgeProtocol
 import com.mc02.balance.protocol.ChassisMode
+import com.mc02.balance.protocol.GroundSafeProfile
 import com.mc02.balance.protocol.StandupMode
 import com.mc02.balance.protocol.StandupPhase
 import com.mc02.balance.ui.canvas.DwtBudgetGauge
@@ -122,6 +123,15 @@ fun RlConsoleScreen(
                     columns = 2,
                     viewModel = viewModel
                 )
+                GroundProfilesPanel(
+                    state = state,
+                    columns = 2,
+                    viewModel = viewModel
+                )
+                Round1ScreeningPanel(
+                    state = state,
+                    columns = 2
+                )
                 PassiveTelemetryAndActionPanel(state = state)
                 ChassisPolicyAndMitPanel(state = state, viewModel = viewModel)
                 TorqueAndLimitsPanel(
@@ -156,6 +166,15 @@ fun RlConsoleScreen(
                         state = state,
                         columns = 3,
                         viewModel = viewModel
+                    )
+                    GroundProfilesPanel(
+                        state = state,
+                        columns = 3,
+                        viewModel = viewModel
+                    )
+                    Round1ScreeningPanel(
+                        state = state,
+                        columns = 4
                     )
                     Row(
                         modifier = Modifier.fillMaxWidth(),
@@ -208,6 +227,15 @@ fun RlConsoleScreen(
                         state = state,
                         columns = 3,
                         viewModel = viewModel
+                    )
+                    GroundProfilesPanel(
+                        state = state,
+                        columns = 3,
+                        viewModel = viewModel
+                    )
+                    Round1ScreeningPanel(
+                        state = state,
+                        columns = 4
                     )
                     Row(
                         modifier = Modifier.fillMaxWidth(),
@@ -1016,10 +1044,10 @@ private fun TetheredDwtAndArmPanel(
         title = "吊架平衡试运行、DWT 监控与主控开关",
         tag = "0x0D // 0x0E // 0x0C"
     ) {
-        // Tethered Timed Bench Runs [0x0D]
+        // Timed Bench & Round 1 Ground Runs [0x0D]
         Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
             Text(
-                text = "TETHERED BENCH RUN // 吊架定时平衡试运行 [0x0D]",
+                text = "TIMED BENCH & GROUND RUN // 定时平衡与地面自起立 [0x0D]",
                 color = p.ink3,
                 style = Mc02TextStyles.microLabel
             )
@@ -1045,6 +1073,31 @@ private fun TetheredDwtAndArmPanel(
                     fillColor = p.cobalt,
                     fillInkColor = Color.White,
                     onConfirm = { viewModel.startTetheredTimedRun(4000) },
+                    modifier = Modifier.weight(1f)
+                )
+            }
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                HoldToConfirmKey(
+                    text = "地面自起立 6.0S",
+                    sublabel = "HOLD 1.2S · 6000MS",
+                    enabled = true,
+                    durationMs = 1200,
+                    fillColor = p.mint,
+                    fillInkColor = Color.Black,
+                    onConfirm = { viewModel.startTetheredTimedRun(6000) },
+                    modifier = Modifier.weight(1f)
+                )
+                HoldToConfirmKey(
+                    text = "地面自起立 8.0S",
+                    sublabel = "HOLD 1.2S · 8000MS",
+                    enabled = true,
+                    durationMs = 1200,
+                    fillColor = p.mint,
+                    fillInkColor = Color.Black,
+                    onConfirm = { viewModel.startTetheredTimedRun(8000) },
                     modifier = Modifier.weight(1f)
                 )
             }
@@ -1379,5 +1432,383 @@ private fun BenchmarkCol(
     ) {
         Text(text = label, color = p.ink3, style = Mc02TextStyles.microLabel)
         Text(text = value, color = color, style = Mc02TextStyles.metricCompact)
+    }
+}
+
+@Composable
+private fun GroundProfilesPanel(
+    state: BalanceUiState,
+    columns: Int,
+    viewModel: BalanceViewModel
+) {
+    val p = Mc02Theme.palette
+    val profiles = GroundSafeProfile.entries
+    val rows = (profiles.size + columns - 1) / columns
+    val cliActive = state.mc02CliStatus?.profile?.takeIf { it.isNotBlank() }
+
+    Panel(
+        index = 6,
+        title = "Round 1 地面自起立安全档位 (p0..p5)",
+        tag = if (cliActive != null) "MCU CLI: $cliActive" else "CURRENT_PARAMS // 6S & 8S",
+        subtitle = "对齐 MC02-Infantry f3aeb4b 地面安全调参预设；点击即下发对应起身路由与力矩总增益，绝不自动解锁（完整硬上限可由 USB CLI rl profile 执行）。",
+        accentShardColor = p.mint
+    ) {
+        Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            for (r in 0 until rows) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    for (c in 0 until columns) {
+                        val idx = r * columns + c
+                        if (idx < profiles.size) {
+                            val prof = profiles[idx]
+                            val selected = state.selectedGroundProfile == prof
+                            val isBaseline = prof == GroundSafeProfile.P2_STAND6_SAFE
+                            val bandFill = when {
+                                prof == GroundSafeProfile.P0_DRY6 -> p.ink2
+                                prof == GroundSafeProfile.P1_PROBE6 -> p.amber
+                                isBaseline -> p.mint
+                                prof.standupMode.isLqrRoute -> p.violet
+                                prof == GroundSafeProfile.P4_STAND8_FULL -> p.danger
+                                else -> p.cobalt
+                            }
+                            val bandInk = when {
+                                prof == GroundSafeProfile.P1_PROBE6 || isBaseline || prof == GroundSafeProfile.P4_STAND8_FULL -> Color.Black
+                                else -> Color.White
+                            }
+                            GroundProfileCard(
+                                profile = prof,
+                                selected = selected,
+                                isBaseline = isBaseline,
+                                bandFill = bandFill,
+                                bandInk = bandInk,
+                                onClick = { viewModel.applyGroundProfilePreset(prof) },
+                                modifier = Modifier.weight(1f)
+                            )
+                        } else {
+                            Spacer(modifier = Modifier.weight(1f))
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun GroundProfileCard(
+    profile: GroundSafeProfile,
+    selected: Boolean,
+    isBaseline: Boolean,
+    bandFill: Color,
+    bandInk: Color,
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier
+) {
+    val p = Mc02Theme.palette
+    val interactionSource = remember { MutableInteractionSource() }
+    val sec = profile.durationMs / 1000
+
+    Column(
+        modifier = modifier
+            .height(118.dp)
+            .background(if (selected) p.surface else p.surfaceRaised)
+            .border(if (selected) 1.5.dp else 1.dp, if (selected) bandFill else p.matrixLine)
+            .clickable(
+                interactionSource = interactionSource,
+                indication = PressInvertIndication(bandFill),
+                role = Role.RadioButton,
+                onClick = onClick
+            )
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .weight(0.62f)
+                .padding(horizontal = 9.dp, vertical = 7.dp),
+            verticalArrangement = Arrangement.spacedBy(3.dp)
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Text(
+                    text = "${profile.code} · ${profile.nameTag}",
+                    color = p.ink,
+                    style = Mc02TextStyles.labelUi.copy(fontSize = 12.sp, fontWeight = FontWeight.Bold),
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.weight(1f)
+                )
+                if (isBaseline) {
+                    StatusBlock(
+                        text = "R1首选",
+                        fillColor = p.mint,
+                        textColor = Color.Black
+                    )
+                }
+            }
+            Text(
+                text = profile.summary,
+                color = p.ink2,
+                style = Mc02TextStyles.bodyUi.copy(fontSize = 10.5.sp, lineHeight = 13.5.sp),
+                maxLines = 2,
+                overflow = TextOverflow.Ellipsis
+            )
+        }
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .weight(0.38f)
+                .background(if (selected) bandFill else p.matrixLine)
+                .padding(horizontal = 8.dp, vertical = 4.dp),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Text(
+                text = "${sec}s · H%.1f/W%.1fNm".format(profile.hipCapNm, profile.wheelCapNm),
+                color = if (selected) bandInk.copy(alpha = 0.88f) else p.ink2,
+                style = Mc02TextStyles.microLabel,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier.weight(1f)
+            )
+            Spacer(modifier = Modifier.width(4.dp))
+            Text(
+                text = if (selected) "ACTIVE" else "${profile.torqueScalePct}%",
+                color = if (selected) bandInk else p.ink,
+                style = Mc02TextStyles.metricCompact.copy(fontWeight = FontWeight.Bold),
+                maxLines = 1,
+                softWrap = false
+            )
+        }
+    }
+}
+
+private enum class ScreeningState { PASS, WARN, FAIL, WAIT }
+
+private data class ScreeningItem(
+    val label: String,
+    val valueText: String,
+    val unitRule: String,
+    val status: ScreeningState
+)
+
+@Composable
+private fun Round1ScreeningPanel(
+    state: BalanceUiState,
+    columns: Int
+) {
+    val p = Mc02Theme.palette
+    val t = state.telemetry
+    val wpm = state.wpmPower
+    val fresh = state.hasFreshTelemetry
+
+    val maxTiltDeg = max(abs(t.rollDeg), abs(t.pitchDeg))
+    val maxAbsHip = t.qHipRad.maxOf { abs(it) }
+    val leftDiff = state.hipDiffLeftRad
+    val rightDiff = state.hipDiffRightRad
+    val lrSym = max(abs(t.qHipRad[0] - t.qHipRad[2]), abs(t.qHipRad[1] - t.qHipRad[3]))
+
+    val items = listOf(
+        ScreeningItem(
+            label = "内环频率 Loop",
+            valueText = if (fresh) "${t.loopHz} Hz" else "-- Hz",
+            unitRule = if (fresh) "目标 490..510Hz" else "WAIT · 无遥测",
+            status = when {
+                !fresh -> ScreeningState.WAIT
+                t.loopHz in 490..510 -> ScreeningState.PASS
+                t.loopHz in 450..550 -> ScreeningState.WARN
+                else -> ScreeningState.FAIL
+            }
+        ),
+        ScreeningItem(
+            label = "推理耗时 Infer",
+            valueText = if (fresh) "${t.inferLastUs} µs" else "-- µs",
+            unitRule = "PASS <1500 / 2000",
+            status = when {
+                !fresh -> ScreeningState.WAIT
+                t.inferLastUs < 1500 -> ScreeningState.PASS
+                t.inferLastUs < 2000 -> ScreeningState.WARN
+                else -> ScreeningState.FAIL
+            }
+        ),
+        ScreeningItem(
+            label = "机身倾角 |R/P|",
+            valueText = if (fresh) "%.1f°".format(maxTiltDeg) else "--°",
+            unitRule = "R1 <14° / CAP 30°",
+            status = when {
+                !fresh -> ScreeningState.WAIT
+                maxTiltDeg < 14f -> ScreeningState.PASS
+                maxTiltDeg < 30f -> ScreeningState.WARN
+                else -> ScreeningState.FAIL
+            }
+        ),
+        ScreeningItem(
+            label = "最大单髋 |q|",
+            valueText = if (fresh) "%.3f".format(maxAbsHip) else "--",
+            unitRule = "rad · <0.78 / 0.80",
+            status = when {
+                !fresh -> ScreeningState.WAIT
+                maxAbsHip < 0.78f -> ScreeningState.PASS
+                maxAbsHip < 0.80f -> ScreeningState.WARN
+                else -> ScreeningState.FAIL
+            }
+        ),
+        ScreeningItem(
+            label = "同侧髋差 Diff",
+            valueText = if (fresh) "%+.2f/%+.2f".format(leftDiff, rightDiff) else "--",
+            unitRule = "(-1.14,+1.04)",
+            status = when {
+                !fresh -> ScreeningState.WAIT
+                leftDiff < -1.16f || leftDiff > 1.06f || rightDiff < -1.16f || rightDiff > 1.06f -> ScreeningState.FAIL
+                leftDiff <= -1.14f || leftDiff >= 1.04f || rightDiff <= -1.14f || rightDiff >= 1.04f -> ScreeningState.WARN
+                else -> ScreeningState.PASS
+            }
+        ),
+        ScreeningItem(
+            label = "左右对称 |L-R|",
+            valueText = if (fresh) "%.3f".format(lrSym) else "--",
+            unitRule = "rad · PASS <0.08",
+            status = when {
+                !fresh -> ScreeningState.WAIT
+                lrSym < 0.08f -> ScreeningState.PASS
+                else -> ScreeningState.WARN
+            }
+        ),
+        ScreeningItem(
+            label = "电机最高温 Temp",
+            valueText = if (fresh) "${t.maxMotorTempC} °C" else "-- °C",
+            unitRule = "PASS <50°C",
+            status = when {
+                !fresh -> ScreeningState.WAIT
+                t.maxMotorTempC < 50 -> ScreeningState.PASS
+                else -> ScreeningState.FAIL
+            }
+        ),
+        ScreeningItem(
+            label = "母线压降 WPM Sag",
+            valueText = if (wpm.online) "%.2f %%".format(wpm.busSagPct) else "N/A",
+            unitRule = "PASS <10% ABORT",
+            status = when {
+                !wpm.online -> ScreeningState.WAIT
+                wpm.busSagPct >= 10f -> ScreeningState.FAIL
+                wpm.busSagPct >= 8f -> ScreeningState.WARN
+                else -> ScreeningState.PASS
+            }
+        )
+    )
+
+    val rows = (items.size + columns - 1) / columns
+    val failCount = items.count { it.status == ScreeningState.FAIL }
+    val warnCount = items.count { it.status == ScreeningState.WARN }
+    val headerAccent = when {
+        failCount > 0 -> p.danger
+        warnCount > 0 -> p.amber
+        fresh -> p.mint
+        else -> p.cobalt
+    }
+
+    Panel(
+        index = 7,
+        title = "Round 1 过筛守卫与 CLI 状态 (rl dump)",
+        tag = "SCREENING // 0x85 JSON",
+        badgeColor = headerAccent,
+        accentShardColor = headerAccent
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .background(p.surfaceRaised)
+                .exposedMatrix(cols = columns, rows = rows, lineColor = p.matrixLine, drawOuterBorder = true)
+        ) {
+            for (r in 0 until rows) {
+                Row(modifier = Modifier.fillMaxWidth()) {
+                    for (c in 0 until columns) {
+                        val idx = r * columns + c
+                        if (idx < items.size) {
+                            val item = items[idx]
+                            val valColor = when (item.status) {
+                                ScreeningState.PASS -> p.mintInk
+                                ScreeningState.WARN -> p.amberInk
+                                ScreeningState.FAIL -> p.danger
+                                ScreeningState.WAIT -> p.ink3
+                            }
+                            val badge = when (item.status) {
+                                ScreeningState.PASS -> "PASS"
+                                ScreeningState.WARN -> "WARN"
+                                ScreeningState.FAIL -> "FAIL"
+                                ScreeningState.WAIT -> "IDLE"
+                            }
+                            MatrixCell(
+                                label = "${item.label} [$badge]",
+                                value = item.valueText,
+                                unit = item.unitRule,
+                                valueColor = valColor,
+                                valueStyle = Mc02TextStyles.metricCompact,
+                                modifier = Modifier.weight(1f)
+                            )
+                        } else {
+                            Spacer(modifier = Modifier.weight(1f))
+                        }
+                    }
+                }
+            }
+        }
+
+        val cli = state.mc02CliStatus
+        if (cli != null) {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .background(p.surfaceRaised)
+                    .border(1.dp, if (cli.stopIncomplete || cli.disableTxFails > 0L) p.amber else p.matrixLine)
+                    .padding(horizontal = 10.dp, vertical = 8.dp),
+                verticalArrangement = Arrangement.spacedBy(4.dp)
+            ) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text(
+                        text = "MC02 CLI SNAPSHOT // 0x85 rl dump",
+                        color = p.cobaltInk,
+                        style = Mc02TextStyles.microLabel.copy(fontWeight = FontWeight.Bold)
+                    )
+                    Text(
+                        text = cli.updatedTime.ifBlank { "LIVE" },
+                        color = p.ink3,
+                        style = Mc02TextStyles.microLabel
+                    )
+                }
+                Text(
+                    text = "profile=${cli.profile.ifBlank { "--" }} (${cli.profileDefaultS}s) · standup=${cli.standupMode.ifBlank { "--" }} · rl=${cli.rlMode.ifBlank { "--" }}",
+                    color = p.ink,
+                    style = Mc02TextStyles.codeTag
+                )
+                Text(
+                    text = "fault=${cli.rlFault.ifBlank { "None" }} · last=${cli.lastFault.ifBlank { "None" }} · stopInc=${cli.stopIncomplete} · txFail=${cli.disableTxFails}",
+                    color = if (cli.stopIncomplete || cli.disableTxFails > 0L) p.amberInk else p.ink2,
+                    style = Mc02TextStyles.codeTag
+                )
+            }
+        } else {
+            Box(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .background(p.surfaceRaised)
+                    .border(1.dp, p.matrixLine)
+                    .padding(horizontal = 10.dp, vertical = 8.dp)
+            ) {
+                Text(
+                    text = "> 被动等待 MC02 0x85 CLI 终端输出 rl dump JSON 状态快照_",
+                    color = p.ink3,
+                    style = Mc02TextStyles.codeTag
+                )
+            }
+        }
     }
 }

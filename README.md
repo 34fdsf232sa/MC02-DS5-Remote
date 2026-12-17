@@ -1,6 +1,6 @@
-# MC02-DS5-Remote (v3.0.1)
+# MC02-DS5-Remote (v3.1.0)
 
-基于 **Raspberry Pi Pico W / Pico 2 W (Bluepad32 + CYW43 Wi-Fi SoftAP + BLE GATT)**、**达妙 DM-MC02 (STM32H723VGT6)** 与 **Android Calm Precision v3 控制台应用 (`versionName 3.0.1`)** 的三模无线遥控、开放键位映射、全车 3D 数字孪生与无上限流式遥测系统。
+基于 **Raspberry Pi Pico W / Pico 2 W (Bluepad32 + CYW43 Wi-Fi SoftAP + BLE GATT)**、**达妙 DM-MC02 (STM32H723VGT6)** 与 **Android Calm Precision v3 控制台应用 (`versionName 3.1.0`)** 的三模无线遥控、开放键位映射、WPM-PRO 无线功率遥测、全车 3D 数字孪生与无上限 153 列流式遥测系统。
 
 适用车型（共用同一份 Pico 2 W 桥接固件，MC02 端按车型映射）：
 1. **串联/闭链轮腿步兵 (`MC02-Infantry`)**：500 Hz 平衡内环 + 50 Hz X-CUBE-AI 双模型推理 + `0x82`/`0x86` 全传感器扩展遥测 + 板上自校准 IMU 与控制器自起身/360° 自扶正状态机
@@ -9,13 +9,19 @@
 
 ---
 
-## 一、v3.0.0 核心演进
+## 一、v3.1.0 & v3.0.x 核心演进
 
+- **v3.1.0 适配 `MC02-Infantry @ f3aeb4b` 实车试验闭环**：
+  - **WPM-PRO-V2 无线功率计只读接入**：严格只读 HTTP `GET /api/state`（绑定 `TRANSPORT_WIFI`、`Proxy.NO_PROXY`，自动扫描 Pico SoftAP DHCP 网段 `192.168.4.100..107` 及自定义 IP，绝不发送任何写控制指令），实时统计母线电压/最低跌落 `MinV`/峰值电流功率/`busSagPct` 压降与 `OTP/OVP/UVP/OCP` 保护跳脱状态。
+  - **153 列融合无上限 CSV**：在原有 133 列车端全量遥测（`0x82` + `0x86` + 闭链运动学）后追加 19 列 `wpm_*` 实时功率遥测，总计 **153 列**同步流式写盘，并保留末列 `event_marker`。
+  - **被动 `0x85` CLI `rl dump` JSON 状态解析**：自动提取 MC02 上报的 `profile`、`profile_default_s`、`standup_mode`、`rl_mode`、`rl_fault`、`last_fault`、`stop_incomplete` 与 `disable_tx_fails`。
+  - **示波器第 6 组通道 `06 功率母线`**：在 25 Hz Tek 示波器新增 `Bus V`、`Curr A`、`Power/10` 与 `Sag %` 实时波形曲线。
+  - **Round 1 地面自起立 `6s / 8s` (`p0..p5`) 安全档位与过筛守卫**：策略控制台新增 `p0 dry6`..`p5 lqr8_safe` 预设（推荐 `p2 stand6_safe`，点击绝不自动解锁）、8 项 Round 1 实时过筛红线矩阵及 `6.0S` / `8.0S` 定时试运行开关。
 - **移除旧版五步装车校准向导**：彻底删除 `CalibrationWizardScreen` 与手机端 `ImuAxisSolver`（保留 `0x02..0x08` 为协议废弃占位 ID）。IMU 朝向标定与站立零点由 DM-MC02 板上固件及自起身状态机独立完成。
 - **Calm Precision v3 (`MATRIX // VOID` & `PAPER`) 六页工业控制台**：支持 `VOID`（夜场/实验室暗底）与 `PAPER`（强日光白底）双色板、1 物理像素矩阵网格、0px 直角控件、常驻顶部 `SafetyTopBar` 急停栏与响应式 Dock / NavRail 布局（`COMPACT` / `MEDIUM` / `EXPANDED`）。设计规范与交互预览见 [docs/UI_DESIGN_SYSTEM_V3.md](docs/UI_DESIGN_SYSTEM_V3.md) 与 [docs/ui_preview_v3.html](docs/ui_preview_v3.html)。
 - **38 连杆全车 3D CAD 实时渲染**：基于 `mc02_final_v6_cad_rollers_full.urdf`（`binding.json` + `cad.mesh`），在 OpenGL ES 2.0 视口中同步渲染机架底座、左右八销轴闭链轮腿 (`O-A-C-E-F-Q-K-W`)、实时云台 Yaw/Pitch、17mm 测速模块 (`speed_monitor_17mm`) 与 20 个滚轮 (`4× gw_fly_*`、`8× gw_belly_*`、`8× gw_low_*`)。
 - **开放式 DS5 动态键位映射与 Pico 片外 Flash 持久化**：支持 6 轴曲率（死区/Expo/倍率/反向）与 12 路数字按键在线抓包重绑、安全冲突拦截、JSON 导入导出，内置 5 套 RoboMaster 战队预设（`MC02 原厂标准`、`跃鹿 YueLu 风格`、`华南虎 SCUT-RL FPS 风格`、`交龙 SJTU 轮腿风格`、`港科大 ENTERPRIZE 越障`），经 `0x04` / `0x87` 帧双向同步并写入 Pico 2 W 片外 Flash。
-- **无上限 134 列全量 CSV 流式录制与前台保活服务**：引入 `0x86` (`96 B`, 50 Hz) 全传感器扩展遥测帧，由 `SessionRecorder` 以 `O(1)` 内存直写 134 列 CSV + `.log` 事件日志，并通过 `RecordingForegroundService` (`dataSync`) 在锁屏或切后台时持续写盘，支持一键打点 (`+M1`..`+M4`) 与 SAF 流式进度导出。
+- **无上限 153 列全量 CSV 流式录制与前台保活服务**：引入 `0x86` (`96 B`, 50 Hz) 全传感器扩展遥测帧与 WPM-PRO 功率融合，由 `SessionRecorder` 以 `O(1)` 内存直写 153 列 CSV + `.log` 事件日志，并通过 `RecordingForegroundService` (`dataSync`) 在锁屏或切后台时持续写盘，支持一键打点 (`+M1`..`+M4`) 与 SAF 流式进度导出。
 - **纯被动总线监控 (`BusMonitor`)**：Android 端仅被动解析 `0x82`/`0x86`/`0x85` 上报状态与 500 ms 链路新鲜度，不主动发送总线探测帧，也不在本地截断控制指令；全部解锁与安全互锁由 MC02 固件裁决。
 - **多强度触觉反馈 (`Mc02Haptics`)**：针对点按 (`tap`)、开关切换 (`toggle`)、长按确认逐格步进 (`holdStep`)、解锁确认波形 (`holdConfirm`) 与急停/危险操作 (`danger`) 提供分级 `VibrationEffect` 触觉反馈（无震动马达设备自动回退 `HapticFeedback`）。
 
@@ -28,8 +34,9 @@ DualSense (DS5) ──Classic BT (100Hz HID)──┐
                                           ▼
 Android v3 控制台 ◄─Wi-Fi SoftAP UDP 14550─► Pico 2 W (RP2350 + CYW43439 + Flash Keymap)
   (6-Tab UI /     ◄─BLE GATT NUS (MTU 247)─►   │  ▲
-   38-Link CAD /         UART0 921600 8N1      │  │ 50Hz 0x81 灯条/震动 + 50Hz 0x82/0x86 遥测
-   134-Col CSV)     (100Hz 0x01 + 0x02/0x04)   ▼  │ + 0x83 ACK + 0x85 CLI + 0x87 键位回传
+   38-Link CAD /   ◄─HTTP GET /api/state (只读)─┼──┴─► WPM-PRO-V2 无线功率计 (STA)
+   153-Col CSV)           UART0 921600 8N1      │  │ 50Hz 0x81 灯条/震动 + 50Hz 0x82/0x86 遥测
+   (100Hz 0x01 + 0x02/0x04)   ▼  │ + 0x83 ACK + 0x85 CLI + 0x87 键位回传
                                         达妙 DM-MC02 (UART7 / UART10)
                                                │
                                  FDCAN1 / FDCAN2 / FDCAN3 ──> 4×髋关节 + 2×驱动轮 + 云台
@@ -84,14 +91,14 @@ Android v3 控制台 ◄─Wi-Fi SoftAP UDP 14550─► Pico 2 W (RP2350 + CYW43
 
 Android 应用基于 Kotlin + Jetpack Compose Material 3（`minSdk 26`, `targetSdk 35`），顶部常驻 **`SafetyTopBar` 急停栏**（任意页面一键连发 3 帧 `0x01` 高优急停）：
 
-1. **`01 链路` (`LinkAndDs5Screen`)**：Wi-Fi SoftAP UDP、BLE GATT 扫描直连与离线 50 Hz 仿真模式切换；心跳刻度条、DS5 双摇杆雷达、灯条/震动测试、MAC 白名单锁定、`VOID` / `PAPER` 日夜主题切换。
+1. **`01 链路` (`LinkAndDs5Screen`)**：Wi-Fi SoftAP UDP、BLE GATT 扫描直连与离线 50 Hz 仿真模式切换；心跳刻度条、DS5 双摇杆雷达、灯条/震动测试、MAC 白名单锁定、`VOID` / `PAPER` 主题切换、整车实时概览（优先显示 WPM-PRO）与 **Panel 06 WPM-PRO 只读无线功率计面板**。
 2. **`02 键位` (`GamepadMappingScreen`)**：6 轴死区/Expo/倍率/极性曲线编辑器、12 路按键实时抓包绑定、冲突检测拦截、5 套 RoboMaster 战队预设（`MC02` / `跃鹿` / `华南虎` / `交龙` / `港科大`）、JSON 分享导入与 `0x04`/`0x87` Pico Flash 双向同步。
 3. **`03 姿态` (`Pose3dAndLegsScreen`)**：38 连杆 `mc02_final_v6_cad_rollers_full` 3D 线框与深度视口（含实时云台、17mm 测速与 20 滚轮）、航空姿态仪 (ADI)、左右闭链矢状面 (`O-A-C-E-F-Q-K-W`) 与髋差动限位守卫。
-4. **`04 示波` (`OscilloscopeScreen`)**：25 Hz 采样、240 点 Tek 1-2-5 刻度网格示波器（IMU & ATT / 关节与轮力矩 / 运动学 / 策略耗时四组通道）、游标卡尺读数、冻结与快捷分享 CSV。
-5. **`05 策略` (`RlConsoleScreen`)**：对齐 `MC02-Infantry rl-v6.3-deploy` 的 5 种起身路由 (`0..4` `StandupMode`)、`v6_headless / v6_full` (145D) 与 MIT 模式 (`0x09` bits `0..3`)、`RlFault 0..8` 诊断、500 Hz DWT 推理负载条、安全力矩缩放与扩展预留控制 (`0x10`/`0x11`)。
+4. **`04 示波` (`OscilloscopeScreen`)**：25 Hz 采样、240 点 Tek 1-2-5 刻度网格示波器（IMU & ATT / 左腿 / 右腿 / 双轮 / 云台策略 / **06 功率母线 WPM** 六组通道）、游标卡尺读数、冻结与快捷分享 CSV。
+5. **`05 策略` (`RlConsoleScreen`)**：对齐 `MC02-Infantry rl-v6.3-deploy` 的 5 种起身路由 (`0..4` `StandupMode`)、**Round 1 `p0..p5` 地面安全档位预设**、**8 项 Round 1 实时过筛守卫与 `0x85 rl dump` 状态卡**、`v6_headless / v6_full` (145D) 与 MIT 模式 (`0x09` bits `0..3`)、500 Hz DWT 推理负载条、安全力矩缩放及 `2s/4s/6s/8s` 定时试运行开关。
 6. **`06 记录` (`RecordingsScreen` + `DiagnosticLogPanel`)**：
-   - **子视图 `01 无限 CSV 录制`**：无行数与时长上限的 134 列 CSV 后台直写（`RecordingForegroundService`），实时暴露耗时、总样本、MB 大小、写入速率 (`KB/s · Hz`)、剩余存储空间与低空间警示条；支持自动录制/仿真录制/精简日志开关、`+M1`..`+M4` 一键打点及带进度条的 SAF 导出。
-   - **子视图 `02 只读诊断日志`**：被动接收 `0x85` CAN 快照、`0x83` ACK 往返耗时与 `HH:mm:ss.SSS` 时间戳事件流，支持 `全部`/`终端`/`收发`/`异常` 过滤及暂停滚动冻结。
+   - **子视图 `01 无限 CSV 录制`**：无行数与时长上限的 **153 列** (`0x82 + 0x86 + WPM-PRO`) CSV 后台直写（`RecordingForegroundService`），实时暴露耗时、总样本、MB 大小、写入速率 (`KB/s · Hz`)、剩余存储空间与低空间警示条；支持自动录制/仿真录制/精简日志开关、`+M1`..`+M4` 一键打点及带进度条的 SAF 导出。
+   - **子视图 `02 只读诊断日志`**：被动接收 `0x85` CAN/CLI `rl dump` JSON 快照、`0x83` ACK 往返耗时、WPM 状态事件与 `HH:mm:ss.SSS` 时间戳事件流，支持 `全部`/`终端`/`收发`/`异常` 过滤及暂停滚动冻结。
 
 ### 编译与测试方式
 - **Android APK（GitHub Actions 云端自动构建）**：推送分支或手动触发 `.github/workflows/android-app.yml`，云端自动运行单元/协议/运动学/键位/录制测试、校验 `apksigner` v1/v2/v3 签名，并产出 `MC02-Balance-Companion-Release-APK` 与 `MC02-Balance-Companion-Debug-APK`。
