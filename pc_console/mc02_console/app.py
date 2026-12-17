@@ -31,6 +31,7 @@ from .transports import (
     is_pyserial_available,
     list_serial_ports,
 )
+from .wpm_pro import WpmProPoller
 from .ws_server import HttpRequest, HttpResponse, HttpWsServer, WebSocketClient
 
 
@@ -56,6 +57,8 @@ class Mc02ConsoleApp:
         vofa_port: int = 14552,
         vofa_proto: str = "justfloat",
         plotjuggler_target: Optional[Tuple[str, int]] = None,
+        wpm_url: str = "",
+        wpm_hz: float = 2.0,
     ) -> None:
         self.web_dir = Path(web_dir)
         self.assets_dir = Path(assets_dir) if assets_dir else None
@@ -76,6 +79,8 @@ class Mc02ConsoleApp:
         self._init_vofa_port = int(vofa_port)
         self._init_vofa_proto = vofa_proto
         self._init_pj_target = plotjuggler_target
+        self._init_wpm_url = (wpm_url or "").strip()
+        self._init_wpm_hz = float(wpm_hz)
 
         self.parser = proto.StreamFrameParser()
         self.cli = CliStreamProcessor()
@@ -86,6 +91,7 @@ class Mc02ConsoleApp:
         self.pty_bridge = LinuxPtyBridge()
         self.vofa_bridge = VofaBridge()
         self.pj_bridge = PlotJugglerBridge()
+        self.wpm_poller = WpmProPoller(on_update=self._on_wpm_update)
 
         self.server = HttpWsServer(
             web_dir=self.web_dir,
@@ -103,6 +109,8 @@ class Mc02ConsoleApp:
         self.is_stale: bool = False
         self.telemetry_hz: int = 0
         self.rx_tlm_count: int = 0
+        self.rx_ext_count: int = 0
+        self.has_ext_stream: bool = False
         self.tx_cmd_count: int = 0
         self._rx_hz_window: int = 0
         self._last_tlm_rx_mono: Optional[float] = None
@@ -111,6 +119,7 @@ class Mc02ConsoleApp:
 
         self.last_tlm: Optional[proto.TelemetryFrame] = None
         self.last_ext: Optional[proto.TelemetryExtFrame] = None
+        self.last_standup_mode: int = proto.STANDUP_MODE_RL_UNIFIED_HEADLESS
         self.last_left_pose: Optional[kin.ClosedChainLegPose] = None
         self.last_right_pose: Optional[kin.ClosedChainLegPose] = None
         self.last_bridge: Optional[proto.BridgeStatusFrame] = None
@@ -141,6 +150,8 @@ class Mc02ConsoleApp:
             )
         if self._init_pj_target is not None:
             self.pj_bridge.start(self._init_pj_target[0], self._init_pj_target[1])
+        if self._init_wpm_url:
+            await self.wpm_poller.start(self._init_wpm_url, self._init_wpm_hz)
 
         self._bg_task = asyncio.create_task(self._maintenance_loop())
         self._cli_flush_task = asyncio.create_task(self._cli_batch_loop())
@@ -171,6 +182,7 @@ class Mc02ConsoleApp:
         self.pty_bridge.stop()
         await self.vofa_bridge.stop()
         self.pj_bridge.stop()
+        await self.wpm_poller.stop()
         await self.server.stop()
 
     async def connect(
@@ -195,6 +207,9 @@ class Mc02ConsoleApp:
         self.parser.reset()
         self.cli.reset(keep_events=True)
         self.rx_tlm_count = 0
+        self.rx_ext_count = 0
+        self.has_ext_stream = False
+        self.last_ext = None
         self._rx_hz_window = 0
         self._last_tlm_rx_mono = None
         self.is_stale = False
@@ -239,6 +254,9 @@ class Mc02ConsoleApp:
         self.link_connected = False
         self.is_stale = False
         self.telemetry_hz = 0
+        self.rx_ext_count = 0
+        self.has_ext_stream = False
+        self.last_ext = None
         self._rx_hz_window = 0
         self._last_tlm_rx_mono = None
         self.link_message = reason
@@ -292,10 +310,19 @@ class Mc02ConsoleApp:
                 has_tlm_update = True
 
                 self.vofa_bridge.publish(frame, self.last_ext, self.last_left_pose, self.last_right_pose)
-                self.pj_bridge.publish(frame, self.last_ext, self.last_left_pose, self.last_right_pose)
+                self.pj_bridge.publish(
+                    frame,
+                    self.last_ext,
+                    self.last_left_pose,
+                    self.last_right_pose,
+                    self.wpm_poller.sample,
+                )
 
             elif isinstance(frame, proto.TelemetryExtFrame):
                 self.last_ext = frame
+                self.rx_ext_count += 1
+                self.has_ext_stream = True
+                self.last_standup_mode = frame.standup_mode
                 self.recorder.append_frame(frame)
                 has_tlm_update = True
 
@@ -320,10 +347,16 @@ class Mc02ConsoleApp:
                 ack_dict["ts"] = datetime.now().strftime("%H:%M:%S.%f")[:-3]
                 self.last_ack = ack_dict
                 self.recorder.append_frame(frame)
+                if frame.is_ok and frame.cmd_id == proto.ACT_SET_STANDUP_MODE:
+                    self.last_standup_mode = int(frame.result_i16[0])
+                elif frame.is_ok and frame.cmd_id == proto.ACT_SET_MODEL_AND_MIT:
+                    self.last_standup_mode = int(frame.result_i16[2])
                 rtt_txt = f" ({rtt_ms} ms)" if rtt_ms is not None else ""
+                detail_txt = str(ack_dict.get("detail_message") or "")
+                detail_suffix = f" [{detail_txt}]" if detail_txt else ""
                 ev = self.cli.add_event(
                     "ACK",
-                    f"seq={frame.seq} {ack_dict['cmd_name']} -> {ack_dict['status_message']}{rtt_txt}",
+                    f"seq={frame.seq} {ack_dict['cmd_name']} -> {ack_dict['status_message']}{detail_suffix}{rtt_txt}",
                     level="INFO" if frame.is_ok else "FAULT",
                 )
                 self._cli_batch.append(ev.to_dict())
@@ -444,6 +477,9 @@ class Mc02ConsoleApp:
             "is_stale": self.is_stale,
             "telemetry_hz": self.telemetry_hz,
             "rx_tlm_count": self.rx_tlm_count,
+            "rx_ext_count": self.rx_ext_count,
+            "has_ext": self.has_ext_stream,
+            "last_standup_mode": self.last_standup_mode,
             "tx_cmd_count": self.tx_cmd_count,
             "crc_errors": self.parser.crc_errors,
             "valid_frames": self.parser.valid_frames,
@@ -467,7 +503,11 @@ class Mc02ConsoleApp:
                 "vofa": self.vofa_bridge.status_dict(),
                 "plotjuggler": self.pj_bridge.status_dict(),
             },
+            "wpm_pro": self.wpm_poller.status_dict(),
         }
+
+    def _on_wpm_update(self, snapshot: Dict[str, Any]) -> None:
+        self.server.broadcast_json({"type": "wpm", "data": snapshot}, droppable=True)
 
     def _broadcast_status(self) -> None:
         self.server.broadcast_json({"type": "status", "data": self.status_dict()}, droppable=False)
@@ -542,6 +582,17 @@ class Mc02ConsoleApp:
                 {"id": mid, "code": code, "label": lbl, "desc": desc}
                 for mid, code, lbl, desc in proto.STANDUP_MODES
             ],
+            "v63_specs": {
+                "obs_dim": proto.OBS_DIM_V63,
+                "obs_stack": proto.OBS_STACK_V63,
+                "obs_step_dim": proto.OBS_STEP_DIM_V63,
+                "hip_q_limit_rad": proto.HIP_Q_LIMIT_RAD,
+                "pair_diff_min_rad": proto.HIP_PAIR_DIFF_MIN_RAD,
+                "pair_diff_max_rad": proto.HIP_PAIR_DIFF_MAX_RAD,
+                "hip_torque_limit_nm": proto.HIP_TORQUE_LIMIT_NM,
+                "wheel_torque_limit_nm": proto.WHEEL_TORQUE_LIMIT_NM,
+            },
+            "wpm_pro": self.wpm_poller.status_dict(),
             "cli_events": self.cli.recent_events(250),
             "cli_buses": self.cli.snapshot_buses(),
             "serial_ports": list_serial_ports(),
@@ -654,6 +705,16 @@ class Mc02ConsoleApp:
             return
         if mtype == "bridge_config":
             await self._configure_bridge(msg)
+            self._broadcast_status()
+            return
+        if mtype == "wpm_config":
+            if bool(msg.get("enabled", False)):
+                await self.wpm_poller.start(
+                    str(msg.get("url", "")),
+                    float(msg.get("hz", 2.0) or 2.0),
+                )
+            else:
+                await self.wpm_poller.stop()
             self._broadcast_status()
 
     async def _configure_bridge(self, msg: Dict[str, Any]) -> None:

@@ -34,6 +34,11 @@
     presets: [],
     standupModes: [],
     serialPorts: [],
+    wpm: null,
+    wpmUrlInput: "",
+    wpmHzInput: 2,
+    pendingBootsel: false,
+    bootselTimer: null,
     uiLinkMode: "udp",
     picoHostInput: "192.168.4.1",
     picoPortInput: 14550,
@@ -50,6 +55,7 @@
     cadTare: "none",
     cadCam: "iso",
     uiStandupMode: 0,
+    uiRouteMode: "unified",
     uiGimbalHold: true,
     uiChassisMode: 0,
     recovery250N: false,
@@ -339,7 +345,10 @@
     }
 
     put("top-loop", tlm ? `${tlm.loop_hz}Hz / ${tlm.infer_last_us}us` : "-- / -- us");
-    const batV = ext ? `${ext.battery_v.toFixed(1)}V` : "--V";
+    const wpmSample = state.wpm?.sample || st.wpm_pro?.sample || null;
+    const batV = ext
+      ? `${ext.battery_v.toFixed(1)}V`
+      : (wpmSample && wpmSample.voltage_v != null ? `${Number(wpmSample.voltage_v).toFixed(2)}V(WPM)` : "--V");
     const tempC = tlm ? `${tlm.max_motor_temp_c}C` : "--C";
     put("top-bat", `${batV} / ${tempC}`);
 
@@ -383,6 +392,28 @@
       put("ds5-bat", br ? `${br.battery_percent}%` : "--%");
       put("ds5-mac", br ? `${br.ds5_mac}${br.is_mac_locked ? " [LOCKED]" : ""}` : "--");
       put("ds5-up", br ? `${(br.pico_uptime_ms / 1000).toFixed(1)}s / ${br.is_mc02_alive ? "ALIVE" : "WAIT"}` : "--");
+      const extBadge = $("lk-ext-badge");
+      if (extBadge) {
+        extBadge.textContent = ext ? "0x82 + 0x86 FULL" : "0x82 ONLY (v6.3)";
+        extBadge.className = "badge " + (ext ? "" : "warn");
+      }
+      const wpm = state.wpm || st.wpm_pro || {};
+      const ws = wpm.sample || {};
+      const fmtW = (v, u, d = 2) => (v !== null && v !== undefined && Number.isFinite(Number(v))) ? `${Number(v).toFixed(d)} ${u}` : `-- ${u}`;
+      put("wpm-v", fmtW(ws.voltage_v, "V", 2));
+      put("wpm-i", fmtW(ws.current_a, "A", 2));
+      put("wpm-p", fmtW(ws.power_w, "W", 1));
+      put("wpm-e", fmtW(ws.energy_mwh, "mWh", 1));
+      put("wpm-q", fmtW(ws.charge_mah, "mAh", 1));
+      put("wpm-tb", fmtW(ws.board_temp_c, "C", 1));
+      put("wpm-tc", fmtW(ws.chip_temp_c, "C", 1));
+      put("wpm-err", wpm.last_error || (wpm.connected ? "WPM-PRO GET /api/state 正常" : "待命 (僅支援 HTTP/HTTPS GET /api/state)"));
+      put("wpm-cnt", `RX ${wpm.rx_count || 0} / ERR ${wpm.error_count || 0}`);
+      const wBadge = $("wpm-badge");
+      if (wBadge) {
+        wBadge.textContent = wpm.connected ? "LIVE" : (wpm.enabled ? (wpm.stale ? "STALE" : "POLLING") : "STOPPED");
+        wBadge.className = "badge " + (wpm.connected ? "" : (wpm.enabled ? "warn" : "outline"));
+      }
     } else if (state.tab === 1) {
       window.MC02Keymap.drawDs5Radar($("ds5-radar"), br, state.palette);
       window.MC02Keymap.DS5_BUTTONS.forEach((b) => {
@@ -436,12 +467,37 @@
         }
       });
 
+      const maxQ = tlm ? Math.max(...tlm.q_hip_rad.map((v) => Math.abs(v))) : null;
+      const maxTauH = tlm ? Math.max(...tlm.tau_hip_nm.map((v) => Math.abs(v))) : null;
+      const maxTauW = tlm ? Math.max(...tlm.tau_wheel_nm.map((v) => Math.abs(v))) : null;
+      const maxQEl = $("pose-maxq");
+      if (maxQEl) {
+        maxQEl.textContent = maxQ !== null ? `${maxQ.toFixed(3)} rad` : "--";
+        maxQEl.className = maxQ === null ? "" : (maxQ >= 0.80 ? "failText" : maxQ >= 0.70 ? "warnText" : "passText");
+      }
+      const maxTauHEl = $("pose-tauhip");
+      if (maxTauHEl) {
+        maxTauHEl.textContent = maxTauH !== null ? `${maxTauH.toFixed(2)} Nm` : "--";
+        maxTauHEl.className = maxTauH === null ? "" : (maxTauH >= 18.0 ? "failText" : maxTauH >= 16.0 ? "warnText" : "passText");
+      }
+      const maxTauWEl = $("pose-tauwheel");
+      if (maxTauWEl) {
+        maxTauWEl.textContent = maxTauW !== null ? `${maxTauW.toFixed(3)} Nm` : "--";
+        maxTauWEl.className = maxTauW === null ? "" : (maxTauW >= 4.1633 ? "failText" : maxTauW >= 3.8 ? "warnText" : "passText");
+      }
+
       put("pose-pitch", tlm ? `${tlm.pitch_deg.toFixed(2)} deg` : "--");
       put("pose-roll", tlm ? `${tlm.roll_deg.toFixed(2)} deg` : "--");
       put("pose-yaw", tlm ? `${tlm.yaw_deg.toFixed(2)} deg` : "--");
       put("pose-gimbal", ext ? `${(ext.gimbal_yaw_rad * 57.3).toFixed(1)}° / ${(ext.gimbal_pitch_rad * 57.3).toFixed(1)}°` : "--");
       put("pose-vest", ext ? `${ext.v_est_mps.toFixed(2)} m/s | ${ext.stagger_mm.toFixed(1)} mm` : "--");
-      put("pose-pwr", ext ? `${ext.battery_v.toFixed(2)}V / ${ext.bus_current_a.toFixed(1)}A / ${ext.power_w.toFixed(0)}W` : "--");
+      const wpmS = state.wpm?.sample || st.wpm_pro?.sample || null;
+      const pwrTxt = ext
+        ? `${ext.battery_v.toFixed(2)}V / ${ext.bus_current_a.toFixed(1)}A / ${ext.power_w.toFixed(0)}W`
+        : (wpmS && wpmS.voltage_v != null
+          ? `WPM ${Number(wpmS.voltage_v).toFixed(2)}V / ${wpmS.current_a != null ? Number(wpmS.current_a).toFixed(2) : "--"}A / ${wpmS.power_w != null ? Number(wpmS.power_w).toFixed(1) : "--"}W`
+          : "--");
+      put("pose-pwr", pwrTxt);
     } else if (state.tab === 3) {
       const res = state.scope.render($("scope-canvas"), state.palette);
       if (res) {
@@ -462,6 +518,11 @@
         });
       }
     } else if (state.tab === 4) {
+      const pe = $("pol-ext-badge");
+      if (pe) {
+        pe.textContent = ext ? "0x82 + 0x86 LIVE" : "僅 0x82 模式 (0x86 選配)";
+        pe.className = "badge " + (ext ? "" : "warn");
+      }
       const pb = $("pol-phase-badge");
       if (pb) {
         const ph = ext ? ext.standup_phase_label : "IDLE";
@@ -567,6 +628,13 @@
       state.presets = msg.presets || [];
       state.standupModes = msg.standup_modes || [];
       state.serialPorts = msg.serial_ports || [];
+      state.wpm = msg.wpm_pro || state.status.wpm_pro || null;
+      if (state.wpm?.url && !state.wpmUrlInput) state.wpmUrlInput = state.wpm.url;
+      if (state.wpm?.poll_hz) state.wpmHzInput = state.wpm.poll_hz;
+      if (typeof state.status.last_standup_mode === "number") {
+        state.uiStandupMode = state.status.last_standup_mode;
+        state.uiRouteMode = state.uiStandupMode === 4 ? "legacy" : (state.uiStandupMode === 1 || state.uiStandupMode === 3 ? "lqr" : "unified");
+      }
       if (!state.keymapDraft && msg.keymap) state.keymapDraft = structuredClone(msg.keymap);
       if (state.status.pico_host) state.picoHostInput = state.status.pico_host;
       if (state.status.pico_port) state.picoPortInput = state.status.pico_port;
@@ -578,17 +646,25 @@
       state.cliBuses = msg.cli_buses || [];
       renderActiveTab(true);
     } else if (type === "tlm") {
+      const hadExt = Boolean(state.ext);
       state.tlm = msg.tlm;
       state.ext = msg.ext;
       state.leftLeg = msg.left_leg;
       state.rightLeg = msg.right_leg;
       state.packetSeq = (state.packetSeq + 1) & 0xFFFF;
       state.scope.pushSample(msg.tlm, msg.ext);
+      if (hadExt !== Boolean(msg.ext) && (state.tab === 0 || state.tab === 4)) {
+        renderActiveTab(true);
+      }
       if (msg.ext && state.tab !== 4) {
         state.uiStandupMode = msg.ext.standup_mode;
+        state.uiRouteMode = msg.ext.standup_mode === 4 ? "legacy" : (msg.ext.standup_mode === 1 || msg.ext.standup_mode === 3 ? "lqr" : "unified");
         state.uiGimbalHold = msg.ext.is_gimbal_hold_active;
         state.uiChassisMode = msg.ext.chassis_mode;
       }
+    } else if (type === "wpm") {
+      state.wpm = msg.data || null;
+      if (state.wpm && state.status) state.status.wpm_pro = state.wpm;
     } else if (type === "bridge") {
       state.bridge = msg.data;
       if (state.captureActionIdx >= 0 && msg.data && msg.data.buttons) {
@@ -614,10 +690,19 @@
     } else if (type === "ack") {
       const a = msg.data || {};
       const rtt = a.rtt_ms != null ? ` (${a.rtt_ms} ms)` : "";
-      showAckBanner(`[${a.cmd_name || "CMD"}] ${a.status_message || ""}${rtt}`, Boolean(a.ok));
+      const detail = a.detail_message ? ` // ${a.detail_message}` : "";
+      showAckBanner(`[${a.cmd_name || "CMD"}] ${a.status_message || ""}${detail}${rtt}`, Boolean(a.ok));
       if (a.ok && a.cmd_id === 0x0E && Array.isArray(a.result_i16)) {
         state.benchText = `${a.result_i16[0]}/${a.result_i16[1]}/${a.result_i16[2]} us`;
         if (state.tab === 4) put("dwt-bench", state.benchText);
+      } else if (a.ok && a.cmd_id === 0x0F && Array.isArray(a.result_i16)) {
+        state.uiStandupMode = Number(a.result_i16[0] || 0);
+        state.uiRouteMode = state.uiStandupMode === 4 ? "legacy" : (state.uiStandupMode === 1 || state.uiStandupMode === 3 ? "lqr" : "unified");
+        if (state.tab === 4) renderActiveTab(true);
+      } else if (a.ok && a.cmd_id === 0x09 && Array.isArray(a.result_i16)) {
+        state.uiStandupMode = Number(a.result_i16[2] || 0);
+        state.uiRouteMode = state.uiStandupMode === 4 ? "legacy" : (state.uiStandupMode === 1 || state.uiStandupMode === 3 ? "lqr" : "unified");
+        if (state.tab === 4) renderActiveTab(true);
       }
     } else if (type === "keymap") {
       if (msg.data) {
@@ -636,8 +721,11 @@
       const prevMode = prev.link_mode;
       const prevConn = prev.link_connected;
       state.status = next;
-      if (state.tab === 0 && (prevMode !== next.link_mode || prevConn !== next.link_connected || prev.link_message !== next.link_message)) {
-        renderActiveTab(true);
+      if (state.tab === 0 && (prevMode !== next.link_mode || prevConn !== next.link_connected || prev.link_message !== next.link_message || Boolean(prev.wpm_pro?.enabled) !== Boolean(next.wpm_pro?.enabled))) {
+        const activeTag = document.activeElement?.tagName;
+        if (activeTag !== "INPUT" && activeTag !== "SELECT") {
+          renderActiveTab(true);
+        }
       } else if (state.tab === 5 && (prevRec !== next.recorder?.active || prevSessLen !== (next.recorder?.sessions || []).length || prevBr !== nextBr)) {
         const activeTag = document.activeElement?.tagName;
         if (activeTag !== "INPUT" && activeTag !== "SELECT") {
@@ -737,6 +825,35 @@
           ],
         });
         return;
+      case "pico-bootsel":
+        if (!state.pendingBootsel) {
+          state.pendingBootsel = true;
+          clearTimeout(state.bootselTimer);
+          state.bootselTimer = setTimeout(() => {
+            state.pendingBootsel = false;
+            if (state.tab === 0) renderActiveTab(true);
+          }, 5000);
+          showAckBanner("請在 5 秒內再次點擊確認，讓 Pico 2 W 進入 BOOTSEL USB 刷機模式 (0x23/0xB0)", false);
+          renderActiveTab(true);
+        } else {
+          clearTimeout(state.bootselTimer);
+          state.pendingBootsel = false;
+          sendWs({ type: "cmd", cmd_id: 0x23, arg_u8: 0xB0 });
+          renderActiveTab(true);
+        }
+        return;
+      case "wpm-toggle": {
+        const cur = Boolean(state.wpm?.enabled || state.status?.wpm_pro?.enabled);
+        state.wpmUrlInput = ($("inp-wpm-url")?.value || state.wpmUrlInput || "").trim();
+        state.wpmHzInput = Number($("inp-wpm-hz")?.value || state.wpmHzInput || 2);
+        sendWs({
+          type: "wpm_config",
+          enabled: !cur,
+          url: state.wpmUrlInput,
+          hz: state.wpmHzInput,
+        });
+        return;
+      }
       case "km-preset": {
         const found = state.presets.find((p) => p.presetId === Number(arg));
         if (found) {
@@ -860,16 +977,19 @@
         state.scope.mutedMask ^= (1 << Number(arg));
         renderActiveTab(true);
         return;
-      case "pol-standup":
-        state.uiStandupMode = Number(arg);
+      case "pol-standup": {
+        const sm = Number(arg);
+        state.uiStandupMode = sm;
+        state.uiRouteMode = sm === 4 ? "legacy" : (sm === 1 || sm === 3 ? "lqr" : "unified");
         sendWs({
           type: "cmd",
           cmd_id: 0x0F,
-          arg_u8: state.uiStandupMode,
+          arg_u8: sm,
           arg_i16: [state.uiGimbalHold ? 1 : 0, 0, 0, 0],
         });
         renderActiveTab(true);
         return;
+      }
       case "pol-gimbal-hold":
         state.uiGimbalHold = !state.uiGimbalHold;
         sendWs({
@@ -895,13 +1015,32 @@
       case "pol-model": {
         const full = Number(arg) === 1;
         const mit = Boolean(state.tlm?.is_pure_torque_mit);
-        sendWs({ type: "cmd", cmd_id: 0x09, arg_u8: (full ? 1 : 0) | (mit ? 2 : 0) });
+        const route = state.uiRouteMode || "unified";
+        const u8 = (full ? 1 : 0) | (mit ? 2 : 0) | (route === "lqr" ? 4 : 0) | (route === "legacy" ? 8 : 0);
+        sendWs({ type: "cmd", cmd_id: 0x09, arg_u8: u8 });
         return;
       }
       case "pol-mit": {
         const full = Boolean(state.tlm?.is_full_model);
         const mit = Number(arg) === 1;
-        sendWs({ type: "cmd", cmd_id: 0x09, arg_u8: (full ? 1 : 0) | (mit ? 2 : 0) });
+        const route = state.uiRouteMode || "unified";
+        const u8 = (full ? 1 : 0) | (mit ? 2 : 0) | (route === "lqr" ? 4 : 0) | (route === "legacy" ? 8 : 0);
+        sendWs({ type: "cmd", cmd_id: 0x09, arg_u8: u8 });
+        return;
+      }
+      case "pol-route": {
+        state.uiRouteMode = arg || "unified";
+        const full = Boolean(state.tlm?.is_full_model);
+        const mit = Boolean(state.tlm?.is_pure_torque_mit);
+        const u8 = (full ? 1 : 0) | (mit ? 2 : 0) | (state.uiRouteMode === "lqr" ? 4 : 0) | (state.uiRouteMode === "legacy" ? 8 : 0);
+        sendWs({ type: "cmd", cmd_id: 0x09, arg_u8: u8 });
+        renderActiveTab(true);
+        return;
+      }
+      case "tr-preset": {
+        const durEl = $("tr-dur");
+        if (durEl) durEl.value = String(Number(arg) || 3000);
+        showAckBanner(`已填入定時試運行時長 ${Number(arg) || 3000} ms`, true);
         return;
       }
       case "pol-arm":
@@ -940,6 +1079,16 @@
         return;
       case "cli-demo-inj":
         sendWs({ type: "cli_inject_demo", kind: arg });
+        return;
+      case "cli-copy":
+        if (navigator.clipboard && navigator.clipboard.writeText) {
+          navigator.clipboard.writeText(arg).then(
+            () => showAckBanner(`已複製 CLI 指令: ${arg}`, true),
+            () => showAckBanner(`CLI 指令: ${arg}`, true)
+          );
+        } else {
+          showAckBanner(`CLI 指令: ${arg}`, true);
+        }
         return;
       case "br-tcp-toggle": {
         const cur = Boolean(state.status?.bridges?.tcp_cli?.enabled);
@@ -1035,6 +1184,8 @@
     else if (el.id === "inp-pico-port") state.picoPortInput = Number(el.value);
     else if (el.id === "inp-serial-port") state.serialPortInput = el.value;
     else if (el.id === "inp-serial-baud") state.serialBaudInput = Number(el.value);
+    else if (el.id === "inp-wpm-url") state.wpmUrlInput = el.value;
+    else if (el.id === "inp-wpm-hz") state.wpmHzInput = Number(el.value);
     else if (el.id === "pol-torque") {
       state.uiTorquePct = Number(el.value);
       put("pol-torque-v", `${state.uiTorquePct}%`);

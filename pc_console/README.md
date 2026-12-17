@@ -8,11 +8,12 @@
 
 1. **零強制依賴、一步啟動**：
    - 核心僅依賴 Python 3.8+ 標準庫；`pyserial` 為可選依賴（僅有線 USB-UART 模式需要，缺省時 UDP 與 Demo 物理模擬器仍完整可用）。
-2. **完整對齊 Pico 2 W + MC02 協議 (`protocol.h`)**：
+2. **完整對齊 Pico 2 W + MC02 v6.3 共享協議 (`protocol.h` / `MC02-Infantry`)**：
    - Wi-Fi SoftAP UDP `192.168.4.1:14550` 主動 `0x03` AppHello 訂閱（2 Hz 保活，支援多客戶端同連）。
-   - 解析 `0x82` (84B, 50 Hz)、`0x86` (96B, 50 Hz)、`0x84` (36B Bridge Status)、`0x83` (24B ACK + 往返 RTT)、`0x85` (64B 無線串口終端流)、`0x87` (64B 鍵位回傳)。
+   - 核心幀：`0x82` (84B, 50 Hz)、`0x83` (24B ACK + `detail_u32` 解碼 + RTT)、`0x84` (36B Bridge Status)、`0x85` (64B 無線串口終端流)、`0x87` (64B Pico 鍵位回傳)；`0x86` (96B TelemetryExt) 作為可選擴展幀自動兼容（在僅輸出 `0x81..0x85` 的 `MC02-Infantry v6.3` 下無縫運作，不依賴 `0x86`）。
    - 純被動總線監控（不主動發輪詢幀、不在前端設置安全閘攔截），剔除 `0x02..0x08` 已棄用舊校準指令。
-   - 支援全部策略與橋接快捷控制：`0x01` 急停（全域 `Space` 快捷鍵 3 連發）、`0x09` 模型/MIT、`0x0A` 力矩縮放、`0x0B` 遙控限幅、`0x0C` 解鎖/上鎖、`0x0D` 定時試運行、`0x0E` M7 推論基準測試、`0x0F` 起身模式與雲台保持、`0x10` 360° 自扶正、`0x11` 底盤模態、`0x20..0x23` Pico 燈條震動/MAC 白名單/鍵位讀取。
+   - 支援策略與橋接快捷控制：`0x01` 急停（全域 `Space` 快捷鍵 3 連發）、`0x09` 模型 (`kChassisOnly`/`kFullVehicle` 均為 145D 5×29D) / MIT / 路徑 bits `0..3`、`0x0A` 力矩縮放、`0x0B` 遙控限幅、`0x0C` 解鎖/上鎖（含 `0x100` IMU 離線 / `0x200` 停機未完成解碼）、`0x0D` 定時試運行（含 `3s`/`6s`/`8s` 檔位與 `detail_u32` 診斷）、`0x0E` M7 推論基準測試、`0x0F` 起身模式 `0..4` (`RlUnifiedHeadless`/`LqrHeadless`/`RlUnifiedFull`/`LqrToRlFull`/`LegacyDirect`) 與雲台保持、`0x10`/`0x11` (v6.3 MCU 保留)、`0x20..0x22` Pico 燈條震動/MAC 白名單、`0x23` (`arg_u8=0xB0`) Pico BOOTSEL 刷機模式、`0x24` Pico 本地鍵位讀取。
+   - 選配 **WPM-PRO 無線功率計主機側只讀遙測**：透過 `--wpm-url` 或頁面 `01 LINK` 輪詢 `HTTP GET /api/state` 取得 `voltage_v` / `current_a` / `power_w` / `energy_mwh` / `charge_mah` / `board_temp_c` / `chip_temp_c`（亦可同步轉發至 PlotJuggler）。
 3. **無線串口中心 (`0x85`) 與外部生態橋接**：
    - 即時終端機、ANSI 剝離、UTF-8 跨分片拼接、`seq` 斷片重同步追蹤、關鍵字搜尋與等級高亮、`FDCAN1/2/3` (`TEC/REC/LEC/BO/EP/EW`) 卡片即時解析、純文字日誌匯出。
    - **TCP 原始串口透傳**（預設 `:14551`）
@@ -112,4 +113,6 @@ python -m mc02_console [選項]
   --enable-vofa             啟用 VOFA+ TCP 伺服器 (:14552)
   --vofa-proto justfloat|firewater
   --plotjuggler host:port   啟用 PlotJuggler UDP JSON 推流
+  --wpm-url URL             選配 WPM-PRO 功率計 HTTP /api/state 位址
+  --wpm-hz 2.0              WPM-PRO 輪詢頻率 Hz (預設 2.0)
 ```

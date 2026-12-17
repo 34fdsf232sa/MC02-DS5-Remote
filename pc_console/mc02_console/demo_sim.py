@@ -25,9 +25,10 @@ def _euler_to_quat(roll: float, pitch: float, yaw: float) -> tuple:
 class DemoSimulator:
     """Generates raw binary 0x82 / 0x86 / 0x84 / 0x85 / 0x83 / 0x87 frames identical to Pico+MC02."""
 
-    def __init__(self, on_wire_bytes: Callable[[bytes], None]) -> None:
+    def __init__(self, on_wire_bytes: Callable[[bytes], None], emit_ext: bool = True) -> None:
         self._on_wire = on_wire_bytes
-        self.scenario = "nominal"  # "nominal" | "step" | "limit"
+        self.emit_ext = bool(emit_ext)
+        self.scenario = "nominal"  # "nominal" | "step" | "limit" | "v63_mcu"
         self.armed = False
         self.full_model = False
         self.pure_torque_mit = False
@@ -41,7 +42,7 @@ class DemoSimulator:
         self.timed_vx = 0.0
         self.timed_wz = 0.0
         self.timed_dz = 0.0
-        self.standup_mode = proto.STANDUP_MODE_LQR_TO_RL_WALK
+        self.standup_mode = proto.STANDUP_MODE_RL_UNIFIED_HEADLESS
         self.chassis_mode = proto.CHASSIS_MODE_FOLLOW
         self.gimbal_hold_enabled = True
         self.recovery_active = False
@@ -63,7 +64,7 @@ class DemoSimulator:
         self.timed_run_end_s = 0.0
 
     def set_scenario(self, scenario: str) -> None:
-        if scenario in ("nominal", "step", "limit"):
+        if scenario in ("nominal", "step", "limit", "v63_mcu"):
             self.scenario = scenario
             self.emit_cli_line(f"[SIM] scenario -> {scenario}\r\n")
 
@@ -84,6 +85,9 @@ class DemoSimulator:
         elif kind == "utf8_split":
             long_cn = "MC02 無線終端跨分片測試：底盤閉鏈運動學 [O-A-C-E-F-Q-K-W] 正常運行中，PWM/FOC 電機溫度與母線電流穩態監測完畢。\r\n"
             self.emit_cli_line(long_cn)
+        elif kind == "rl_profile":
+            self.emit_cli_line("[MC02] rl profile p2 -> standup=RlUnifiedFull model=kFullVehicle(145D) torque=60%\r\n")
+            self.emit_cli_line("[MC02] rl status -> mode=0 fault=0 imu=1 hips=0x0F wheels=0x03 q_lim=0.80 tau=18.0/4.1633Nm\r\n")
         else:
             self.emit_cli_line("[FAULT] IMU gyro variance exceeded guard threshold during bench disturbance\r\n")
 
@@ -118,7 +122,11 @@ class DemoSimulator:
             blend_weight_pct = 0
         else:
             elapsed_ms = int((now - self.active_start_s) * 1000.0)
-            if self.standup_mode in (proto.STANDUP_MODE_RL_UNIFIED, proto.STANDUP_MODE_RL_UNIFIED_HEADLESS):
+            if self.standup_mode in (
+                proto.STANDUP_MODE_RL_UNIFIED_HEADLESS,
+                proto.STANDUP_MODE_RL_UNIFIED_FULL,
+                proto.STANDUP_MODE_LEGACY_DIRECT,
+            ):
                 if elapsed_ms < 300:
                     standup_phase = proto.STANDUP_PHASE_RAMP
                     handoff_dwell_ms = 0
@@ -325,36 +333,37 @@ class DemoSimulator:
         if abs(q_hip[0] - q_hip[1]) > 1.06 or abs(q_hip[2] - q_hip[3]) > 1.06:
             guard_flags |= proto.GUARD_HIP_DIFF_TRIPPED
 
-        ext = proto.TelemetryExtFrame(
-            seq=self._seq & 0xFF,
-            uptime_ms=uptime_ms,
-            dq_hip_rad_s=dq_hip,
-            q_hip_target_rad=q_hip_tgt,
-            hip_temp_c=hip_temp,
-            wheel_temp_c=wheel_temp,
-            hip_fault_state=(0, 0, 0, 0),
-            gimbal_yaw_rad=g_yaw,
-            gimbal_pitch_rad=g_pitch,
-            gimbal_dyaw_rad_s=0.016 * math.cos(t_sec * 1.1),
-            gimbal_dpitch_rad_s=-0.014 * math.sin(t_sec * 1.4),
-            gimbal_tau_nm=g_tau,
-            head_imu_rpy_deg=head_rpy,
-            rl_action=rl_act,
-            l0_m=(l0_l, l0_r),
-            v_est_mps=v_est,
-            stagger_mm=stagger_mm,
-            battery_v=bat_v,
-            bus_current_a=bus_i,
-            handoff_dwell_ms=handoff_dwell_ms,
-            standup_mode=self.standup_mode,
-            standup_phase=standup_phase,
-            chassis_mode=self.chassis_mode,
-            blend_weight_pct=blend_weight_pct,
-            guard_flags=guard_flags,
-            active_keymap_id=self.active_keymap.preset_id,
-            active_keymap_hash=self.active_keymap.compute_hash(),
-        )
-        self._on_wire(proto.encode_telemetry_ext(ext))
+        if self.emit_ext and self.scenario != "v63_mcu":
+            ext = proto.TelemetryExtFrame(
+                seq=self._seq & 0xFF,
+                uptime_ms=uptime_ms,
+                dq_hip_rad_s=dq_hip,
+                q_hip_target_rad=q_hip_tgt,
+                hip_temp_c=hip_temp,
+                wheel_temp_c=wheel_temp,
+                hip_fault_state=(0, 0, 0, 0),
+                gimbal_yaw_rad=g_yaw,
+                gimbal_pitch_rad=g_pitch,
+                gimbal_dyaw_rad_s=0.016 * math.cos(t_sec * 1.1),
+                gimbal_dpitch_rad_s=-0.014 * math.sin(t_sec * 1.4),
+                gimbal_tau_nm=g_tau,
+                head_imu_rpy_deg=head_rpy,
+                rl_action=rl_act,
+                l0_m=(l0_l, l0_r),
+                v_est_mps=v_est,
+                stagger_mm=stagger_mm,
+                battery_v=bat_v,
+                bus_current_a=bus_i,
+                handoff_dwell_ms=handoff_dwell_ms,
+                standup_mode=self.standup_mode,
+                standup_phase=standup_phase,
+                chassis_mode=self.chassis_mode,
+                blend_weight_pct=blend_weight_pct,
+                guard_flags=guard_flags,
+                active_keymap_id=self.active_keymap.preset_id,
+                active_keymap_hash=self.active_keymap.compute_hash(),
+            )
+            self._on_wire(proto.encode_telemetry_ext(ext))
 
         if self._seq % 5 == 0:
             b_flags = (
@@ -475,11 +484,18 @@ class DemoSimulator:
             if self.armed:
                 self._on_wire(proto.encode_ack(proto.AckFrame(seq, cmd_id, proto.ACK_ERR_ARMED)))
                 return
-            self.full_model = (arg_u8 & 0x01) != 0
-            self.pure_torque_mit = (arg_u8 & 0x02) != 0
+            model_kind, mit_target, standup_target = proto.resolve_standup_from_0x09(arg_u8)
+            self.full_model = model_kind != 0
+            self.pure_torque_mit = mit_target != 0
+            self.standup_mode = standup_target
             self._on_wire(
                 proto.encode_ack(
-                    proto.AckFrame(seq, cmd_id, proto.ACK_OK, (int(self.full_model), int(self.pure_torque_mit), 0, 0))
+                    proto.AckFrame(
+                        seq,
+                        cmd_id,
+                        proto.ACK_OK,
+                        (model_kind, mit_target, standup_target, 0),
+                    )
                 )
             )
         elif cmd_id == proto.ACT_SET_TORQUE_SCALE:
@@ -512,17 +528,29 @@ class DemoSimulator:
             res = (56, 63, 79, arg_i16[0]) if self.full_model else (51, 57, 72, arg_i16[0])
             self._on_wire(proto.encode_ack(proto.AckFrame(seq, cmd_id, proto.ACK_OK, res)))
         elif cmd_id == proto.ACT_SET_STANDUP_MODE:
-            if not (0 <= arg_u8 <= 5):
+            if not (0 <= arg_u8 <= proto.STANDUP_MODE_MAX):
                 self._on_wire(proto.encode_ack(proto.AckFrame(seq, cmd_id, proto.ACK_ERR_INVALID_ARG)))
                 return
             self.standup_mode = arg_u8
+            if arg_u8 in (proto.STANDUP_MODE_RL_UNIFIED_FULL, proto.STANDUP_MODE_LQR_TO_RL_FULL):
+                self.full_model = True
+            elif arg_u8 in (proto.STANDUP_MODE_RL_UNIFIED_HEADLESS, proto.STANDUP_MODE_LQR_HEADLESS):
+                self.full_model = False
             self.gimbal_hold_enabled = arg_i16[0] != 0
             self._on_wire(
                 proto.encode_ack(
-                    proto.AckFrame(seq, cmd_id, proto.ACK_OK, (self.standup_mode, int(self.gimbal_hold_enabled), 0, 0))
+                    proto.AckFrame(
+                        seq,
+                        cmd_id,
+                        proto.ACK_OK,
+                        (self.standup_mode, int(self.full_model), 0, 0),
+                    )
                 )
             )
         elif cmd_id == proto.ACT_TRIGGER_RECOVERY:
+            if not self.emit_ext or self.scenario == "v63_mcu":
+                self._on_wire(proto.encode_ack(proto.AckFrame(seq, cmd_id, proto.ACK_ERR_UNSUPPORTED)))
+                return
             if arg_u8 != 0:
                 self.recovery_active = True
                 self.recovery_start_s = time.monotonic()
@@ -533,11 +561,20 @@ class DemoSimulator:
                 proto.encode_ack(proto.AckFrame(seq, cmd_id, proto.ACK_OK, (int(self.recovery_active), 0, 0, 0)))
             )
         elif cmd_id == proto.ACT_SET_CHASSIS_MODE:
+            if not self.emit_ext or self.scenario == "v63_mcu":
+                self._on_wire(proto.encode_ack(proto.AckFrame(seq, cmd_id, proto.ACK_ERR_UNSUPPORTED)))
+                return
             if not (0 <= arg_u8 <= 3):
                 self._on_wire(proto.encode_ack(proto.AckFrame(seq, cmd_id, proto.ACK_ERR_INVALID_ARG)))
                 return
             self.chassis_mode = arg_u8
             self._on_wire(proto.encode_ack(proto.AckFrame(seq, cmd_id, proto.ACK_OK, (self.chassis_mode, 0, 0, 0))))
+        elif cmd_id == proto.ACT_PICO_ENTER_BOOTSEL:
+            if arg_u8 == proto.PICO_BOOTSEL_MAGIC:
+                self._on_wire(proto.encode_ack(proto.AckFrame(seq, cmd_id, proto.ACK_OK)))
+                self.emit_cli_line("[PICO] BOOTSEL requested (0xB0) — Demo mode skips USB reboot\r\n")
+            else:
+                self._on_wire(proto.encode_ack(proto.AckFrame(seq, cmd_id, proto.ACK_ERR_INVALID_ARG)))
         elif cmd_id == proto.ACT_PICO_RUMBLE_LED_TEST:
             self._on_wire(proto.encode_ack(proto.AckFrame(seq, cmd_id, proto.ACK_OK, tuple(arg_i16[:4]))))
         elif cmd_id == proto.ACT_PICO_LOCK_DS5_MAC:

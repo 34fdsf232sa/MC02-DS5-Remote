@@ -340,6 +340,7 @@ class VofaBridge:
         ext: Optional[TelemetryExtFrame],
         left_pose: Optional[ClosedChainLegPose],
         right_pose: Optional[ClosedChainLegPose],
+        wpm_sample: Optional[Dict[str, Optional[float]]] = None,
     ) -> None:
         if not self.tcp.running and not self.udp_enabled:
             return
@@ -416,6 +417,7 @@ class PlotJugglerBridge:
         ext: Optional[TelemetryExtFrame],
         left_pose: Optional[ClosedChainLegPose],
         right_pose: Optional[ClosedChainLegPose],
+        wpm_sample: Optional[Dict[str, Optional[float]]] = None,
     ) -> None:
         if not self.enabled or self._sock is None:
             return
@@ -476,6 +478,10 @@ class PlotJugglerBridge:
                 "stagger_mm": round(ext.stagger_mm, 2),
                 "actions": [round(x, 4) for x in ext.rl_action],
             }
+        if wpm_sample:
+            wpm_clean = {k: v for k, v in wpm_sample.items() if v is not None}
+            if wpm_clean:
+                doc["wpm_pro"] = wpm_clean
         try:
             raw = json.dumps(doc, separators=(",", ":")).encode("utf-8")
             self._sock.sendto(raw, (self.host, self.port))

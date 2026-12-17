@@ -101,7 +101,7 @@ class ProtocolAndKeymapTest(unittest.TestCase):
             battery_v=24.15,
             bus_current_a=-3.25,
             handoff_dwell_ms=280,
-            standup_mode=proto.STANDUP_MODE_RECOVERY_360_250N,
+            standup_mode=proto.STANDUP_MODE_LEGACY_DIRECT,
             standup_phase=proto.STANDUP_PHASE_BLEND,
             chassis_mode=proto.CHASSIS_MODE_CROUCH,
             blend_weight_pct=75,
@@ -169,6 +169,71 @@ class ProtocolAndKeymapTest(unittest.TestCase):
 
         parsed = km.GamepadProfile.from_dict(json.loads(raw_json))
         self.assertEqual(parsed.compute_hash(), km.YUELU_RM.compute_hash())
+
+    def test_v63_contract_ids_standup_model_faults_and_ack_details(self):
+        self.assertEqual(proto.ACT_PICO_ENTER_BOOTSEL, 0x23)
+        self.assertEqual(proto.PICO_BOOTSEL_MAGIC, 0xB0)
+        self.assertEqual(proto.ACT_PICO_GET_KEYMAP, 0x24)
+
+        self.assertEqual(len(proto.STANDUP_MODES), 5)
+        self.assertEqual(proto.STANDUP_MODE_MAX, 4)
+        self.assertEqual([m[0] for m in proto.STANDUP_MODES], [0, 1, 2, 3, 4])
+        self.assertEqual(proto.standup_mode_code(0), "rl_unified_headless")
+        self.assertEqual(proto.standup_mode_code(1), "lqr_headless")
+        self.assertEqual(proto.standup_mode_code(2), "rl_unified_full")
+        self.assertEqual(proto.standup_mode_code(3), "lqr_to_rl_full")
+        self.assertEqual(proto.standup_mode_code(4), "legacy_direct")
+
+        # 0x09 bitmask decoding & precedence (legacy_direct overrides lqr_route)
+        self.assertEqual(proto.resolve_standup_from_0x09(0x00), (0, 0, 0))
+        self.assertEqual(proto.resolve_standup_from_0x09(0x01), (1, 0, 2))
+        self.assertEqual(proto.resolve_standup_from_0x09(0x04), (0, 0, 1))
+        self.assertEqual(proto.resolve_standup_from_0x09(0x07), (1, 1, 3))
+        self.assertEqual(proto.resolve_standup_from_0x09(0x08), (0, 0, 4))
+        self.assertEqual(proto.resolve_standup_from_0x09(0x0D), (1, 0, 4))
+        self.assertEqual(proto.resolve_standup_from_0x09(0x0F), (1, 1, 4))
+
+        # RlFault 7 & 8
+        self.assertIn("StandupTimeout", proto.rl_fault_name(7))
+        self.assertIn("CanTxFailed", proto.rl_fault_name(8))
+
+        # 0x0C / 0x0D detail_u32 decoding on ACK_ERR_SENSOR_OFFLINE
+        ack_imu = proto.AckFrame(
+            seq=1,
+            cmd_id=proto.ACT_ARM_TELEOP,
+            status=proto.ACK_ERR_SENSOR_OFFLINE,
+            detail_u32=proto.ACK_DETAIL_IMU_OFFLINE,
+        ).to_dict()
+        self.assertIn("0x100", ack_imu["detail_message"])
+        self.assertIn("IMU", ack_imu["detail_message"])
+
+        ack_stop = proto.AckFrame(
+            seq=2,
+            cmd_id=proto.ACT_TIMED_RUN,
+            status=proto.ACK_ERR_SENSOR_OFFLINE,
+            detail_u32=proto.ACK_DETAIL_STOP_INCOMPLETE,
+        ).to_dict()
+        self.assertIn("0x200", ack_stop["detail_message"])
+        self.assertIn("StopIncomplete", ack_stop["detail_message"])
+
+        # OK ACK result summaries for 0x0F and 0x09
+        ack_0f = proto.AckFrame(
+            seq=3,
+            cmd_id=proto.ACT_SET_STANDUP_MODE,
+            status=proto.ACK_OK,
+            result_i16=(3, 1, 0, 0),
+        ).to_dict()
+        self.assertIn("lqr_to_rl_full", ack_0f["detail_message"])
+        self.assertIn("kFullVehicle", ack_0f["detail_message"])
+
+        ack_09 = proto.AckFrame(
+            seq=4,
+            cmd_id=proto.ACT_SET_MODEL_AND_MIT,
+            status=proto.ACK_OK,
+            result_i16=(1, 1, 4, 0),
+        ).to_dict()
+        self.assertIn("PureTorque", ack_09["detail_message"])
+        self.assertIn("legacy_direct", ack_09["detail_message"])
 
 
 if __name__ == "__main__":

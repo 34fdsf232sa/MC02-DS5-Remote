@@ -18,6 +18,7 @@ from mc02_console.bridges import (
     VofaBridge,
 )
 from mc02_console.cli_stream import CliStreamProcessor, strip_ansi
+from mc02_console.wpm_pro import WpmProPoller, normalize_wpm_url, parse_wpm_payload
 
 
 class CliAndBridgesTest(unittest.TestCase):
@@ -101,6 +102,80 @@ class CliAndBridgesTest(unittest.TestCase):
             pj.stop()
             await vofa.stop()
             await tcp_cli.stop()
+
+        asyncio.run(_run())
+
+    def test_wpm_pro_poller_http_get_state(self):
+        self.assertEqual(normalize_wpm_url("192.168.4.50:8080"), "http://192.168.4.50:8080/api/state")
+        with self.assertRaises(ValueError):
+            normalize_wpm_url("file:///etc/passwd")
+
+        computed = parse_wpm_payload({"voltage_v": 24.0, "current_a": 2.5})
+        self.assertIsNotNone(computed)
+        self.assertAlmostEqual(computed["power_w"], 60.0, places=2)
+
+        async def _run():
+            sample_body = json.dumps(
+                {
+                    "voltage_v": 24.85,
+                    "current_a": 4.20,
+                    "power_w": 104.37,
+                    "energy_mwh": 1520.5,
+                    "charge_mah": 62.4,
+                    "board_temp_c": 34.2,
+                    "chip_temp_c": 41.8,
+                }
+            ).encode("utf-8")
+
+            async def handle_client(reader: asyncio.StreamReader, writer: asyncio.StreamWriter):
+                try:
+                    req = await reader.readuntil(b"\r\n\r\n")
+                    first = req.split(b"\r\n", 1)[0].decode("ascii", errors="ignore")
+                    if "/api/state" in first:
+                        hdr = (
+                            "HTTP/1.1 200 OK\r\n"
+                            "Content-Type: application/json\r\n"
+                            f"Content-Length: {len(sample_body)}\r\n"
+                            "Connection: close\r\n\r\n"
+                        ).encode("ascii")
+                        writer.write(hdr + sample_body)
+                    else:
+                        writer.write(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n")
+                    await writer.drain()
+                finally:
+                    writer.close()
+                    await writer.wait_closed()
+
+            srv = await asyncio.start_server(handle_client, "127.0.0.1", 0)
+            port = srv.sockets[0].getsockname()[1]
+            updates = []
+            poller = WpmProPoller(on_update=lambda s: updates.append(s))
+            try:
+                ok_bad = await poller.start("file:///etc/hosts")
+                self.assertFalse(ok_bad)
+                self.assertFalse(poller.enabled)
+
+                ok = await poller.start(f"127.0.0.1:{port}", poll_hz=10.0)
+                self.assertTrue(ok)
+                deadline = asyncio.get_running_loop().time() + 2.5
+                while asyncio.get_running_loop().time() < deadline and not poller.connected:
+                    await asyncio.sleep(0.05)
+
+                self.assertTrue(poller.connected)
+                self.assertIsNotNone(poller.sample)
+                self.assertAlmostEqual(poller.sample["voltage_v"], 24.85, places=2)
+                self.assertAlmostEqual(poller.sample["current_a"], 4.20, places=2)
+                self.assertAlmostEqual(poller.sample["power_w"], 104.37, places=2)
+                self.assertAlmostEqual(poller.sample["energy_mwh"], 1520.5, places=1)
+                self.assertAlmostEqual(poller.sample["charge_mah"], 62.4, places=1)
+                self.assertAlmostEqual(poller.sample["board_temp_c"], 34.2, places=1)
+                self.assertAlmostEqual(poller.sample["chip_temp_c"], 41.8, places=1)
+                self.assertGreaterEqual(poller.rx_count, 1)
+                self.assertTrue(len(updates) >= 1)
+            finally:
+                await poller.stop()
+                srv.close()
+                await srv.wait_closed()
 
         asyncio.run(_run())
 

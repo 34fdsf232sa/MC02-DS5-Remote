@@ -84,10 +84,32 @@ ACT_SET_STANDUP_MODE = 0x0F
 ACT_TRIGGER_RECOVERY = 0x10
 ACT_SET_CHASSIS_MODE = 0x11
 
+# Command / observation physical limits (v6.3)
+OBS_DIM_V63 = 145
+OBS_STACK_V63 = 5
+OBS_STEP_DIM_V63 = 29
+HIP_Q_LIMIT_RAD = 0.80
+HIP_PAIR_DIFF_MIN_RAD = -1.16
+HIP_PAIR_DIFF_MAX_RAD = 1.06
+HIP_TORQUE_LIMIT_NM = 18.0
+WHEEL_TORQUE_LIMIT_NM = 4.1633
+
+# 0x09 SET_MODEL_AND_MIT bitmasks
+MODEL_MIT_BIT_FULL = 1 << 0
+MODEL_MIT_BIT_PURE_TORQUE = 1 << 1
+MODEL_MIT_BIT_LQR_ROUTE = 1 << 2
+MODEL_MIT_BIT_LEGACY_DIRECT = 1 << 3
+
+# 0x83 ACK detail codes for 0x0C / 0x0D
+ACK_DETAIL_IMU_OFFLINE = 0x100
+ACK_DETAIL_STOP_INCOMPLETE = 0x200
+
 ACT_PICO_RUMBLE_LED_TEST = 0x20
 ACT_PICO_LOCK_DS5_MAC = 0x21
 ACT_PICO_FORGET_BT_KEYS = 0x22
-ACT_PICO_GET_KEYMAP = 0x23
+ACT_PICO_ENTER_BOOTSEL = 0x23
+PICO_BOOTSEL_MAGIC = 0xB0
+ACT_PICO_GET_KEYMAP = 0x24
 
 DEPRECATED_ACT_IDS = frozenset(range(0x02, 0x09))
 
@@ -186,13 +208,13 @@ KEYMAP_PRESET_CUSTOM = 255
 KEYMAP_FLAG_PERSIST_FLASH = 1 << 0
 KEYMAP_FLAG_DEADMAN_LATCH = 1 << 1
 
-# Standup mode / phase / chassis mode enums
-STANDUP_MODE_LQR_TO_RL_WALK = 0
-STANDUP_MODE_RL_UNIFIED = 1
-STANDUP_MODE_LQR_HEADLESS = 2
-STANDUP_MODE_RL_UNIFIED_HEADLESS = 3
-STANDUP_MODE_RECOVERY_360_0N = 4
-STANDUP_MODE_RECOVERY_360_250N = 5
+# Standup mode / phase / chassis mode enums (0x0F strictly 0..4)
+STANDUP_MODE_RL_UNIFIED_HEADLESS = 0
+STANDUP_MODE_LQR_HEADLESS = 1
+STANDUP_MODE_RL_UNIFIED_FULL = 2
+STANDUP_MODE_LQR_TO_RL_FULL = 3
+STANDUP_MODE_LEGACY_DIRECT = 4
+STANDUP_MODE_MAX = 4
 
 STANDUP_PHASE_IDLE = 0
 STANDUP_PHASE_RAMP = 1
@@ -261,13 +283,36 @@ def rl_mode_name(mode: int) -> str:
 def rl_fault_name(fault: int) -> str:
     return {
         0: "無故障",
-        1: "IMU 超時離線",
-        2: "髖關節超時離線",
-        3: "驅動輪超時離線",
-        4: "機身傾角超限",
-        5: "髖角行程/差角超限",
-        6: "類神經網路推論異常",
+        1: "IMU 超時離線 (ImuTimeout)",
+        2: "髖關節超時離線 (HipTimeout)",
+        3: "驅動輪超時離線 (WheelTimeout)",
+        4: "機身傾角超限 (TiltExceeded)",
+        5: "髖角行程/差角超限 (JointLimitExceeded)",
+        6: "類神經網路推論異常 (InferenceFailed)",
+        7: "起身逾時 (StandupTimeout)",
+        8: "CAN 發送失敗 (CanTxFailed)",
     }.get(fault, f"未知故障({fault})")
+
+
+def model_kind_name(kind: int) -> str:
+    return "kFullVehicle (145D)" if kind else "kChassisOnly (145D)"
+
+
+def resolve_standup_from_0x09(arg_u8: int) -> Tuple[int, int, int]:
+    """Decode 0x09 arg_u8 bits 0..3 into (model_kind, mit_target, standup_target)."""
+    model_kind = 1 if (arg_u8 & MODEL_MIT_BIT_FULL) != 0 else 0
+    mit_target = 1 if (arg_u8 & MODEL_MIT_BIT_PURE_TORQUE) != 0 else 0
+    legacy_direct = (arg_u8 & MODEL_MIT_BIT_LEGACY_DIRECT) != 0
+    lqr_route = (arg_u8 & MODEL_MIT_BIT_LQR_ROUTE) != 0
+    if legacy_direct:
+        standup_target = STANDUP_MODE_LEGACY_DIRECT
+    elif lqr_route:
+        standup_target = STANDUP_MODE_LQR_TO_RL_FULL if model_kind else STANDUP_MODE_LQR_HEADLESS
+    else:
+        standup_target = (
+            STANDUP_MODE_RL_UNIFIED_FULL if model_kind else STANDUP_MODE_RL_UNIFIED_HEADLESS
+        )
+    return (model_kind, mit_target, standup_target)
 
 
 def ack_status_message(status: int) -> str:
@@ -279,6 +324,40 @@ def ack_status_message(status: int) -> str:
         ACK_ERR_NOT_STATIONARY: "取樣期間偵測到車身晃動，請保持靜止後重試",
         ACK_ERR_UNSUPPORTED: "目標韌體不支援該指令",
     }.get(status, f"未知應答狀態 ({status})")
+
+
+def ack_detail_message(
+    cmd_id: int, status: int, result_i16: Sequence[int], detail_u32: int
+) -> str:
+    if cmd_id in (ACT_ARM_TELEOP, ACT_TIMED_RUN) and status == ACK_ERR_SENSOR_OFFLINE:
+        parts: List[str] = []
+        if (detail_u32 & ACK_DETAIL_IMU_OFFLINE) != 0:
+            parts.append("IMU 離線 (0x100)")
+        if (detail_u32 & ACK_DETAIL_STOP_INCOMPLETE) != 0:
+            parts.append("停機未完成 StopIncomplete (0x200)")
+        if parts:
+            rem = detail_u32 & ~(ACK_DETAIL_IMU_OFFLINE | ACK_DETAIL_STOP_INCOMPLETE)
+            if rem != 0:
+                parts.append(f"detail=0x{rem:X}")
+            return " / ".join(parts)
+        if detail_u32 != 0:
+            return f"detail=0x{detail_u32:X}"
+    if status == ACK_OK and cmd_id == ACT_SET_STANDUP_MODE and len(result_i16) >= 2:
+        return (
+            f"standup={standup_mode_code(result_i16[0])}({result_i16[0]}), "
+            f"model={model_kind_name(result_i16[1])}"
+        )
+    if status == ACK_OK and cmd_id == ACT_SET_MODEL_AND_MIT and len(result_i16) >= 3:
+        mit_lbl = "PureTorque" if result_i16[1] else "Impedance"
+        return (
+            f"model={model_kind_name(result_i16[0])}, mit={mit_lbl}, "
+            f"standup={standup_mode_code(result_i16[2])}({result_i16[2]})"
+        )
+    if status == ACK_OK and cmd_id == ACT_RUN_BENCHMARK and len(result_i16) >= 3:
+        return f"min/avg/max={result_i16[0]}/{result_i16[1]}/{result_i16[2]} us"
+    if status != ACK_OK and detail_u32 != 0:
+        return f"detail=0x{detail_u32:X}"
+    return ""
 
 
 def cmd_name(cmd_id: int) -> str:
@@ -298,22 +377,22 @@ def cmd_name(cmd_id: int) -> str:
         ACT_TIMED_RUN: "吊架定時平衡試運行",
         ACT_RUN_BENCHMARK: "Cortex-M7 推論基準測試",
         ACT_SET_STANDUP_MODE: "切換起身模式 / 雲台保持",
-        ACT_TRIGGER_RECOVERY: "觸發 360° 倒地自扶正",
-        ACT_SET_CHASSIS_MODE: "切換底盤運動模態",
+        ACT_TRIGGER_RECOVERY: "觸發 360° 倒地自扶正 [v6.3 保留]",
+        ACT_SET_CHASSIS_MODE: "切換底盤運動模態 [v6.3 保留]",
         ACT_PICO_RUMBLE_LED_TEST: "手柄燈條與震動測試",
         ACT_PICO_LOCK_DS5_MAC: "手柄藍牙 MAC 白名單綁定",
         ACT_PICO_FORGET_BT_KEYS: "清除 Pico 藍牙配對金鑰",
+        ACT_PICO_ENTER_BOOTSEL: "Pico 進入 BOOTSEL 刷機模式",
         ACT_PICO_GET_KEYMAP: "讀取 Pico 當前鍵位配置",
     }.get(cmd_id, f"指令 0x{cmd_id:02X}")
 
 
 STANDUP_MODES: Tuple[Tuple[int, str, str, str], ...] = (
-    (0, "lqr_to_rl_walk", "LQR->RL 融合 v5", "1.15s LQR起立 -> 0.30s穩態門控 -> 0.20s切v5行走"),
-    (1, "rl_unified", "RL 一體起身 v6", "v6 收腿蹲姿端到端起身與平衡行走 (145D)"),
-    (2, "lqr_headless", "無頭底盤 LQR->RL", "裸底盤 14.07kg 專用 LQR+VMC 起身"),
-    (3, "rl_unified_headless", "無頭底盤 RL v6", "裸底盤固定雲台觀測 [0,1,0,0] v6 策略"),
-    (4, "recovery_360_0n", "360° 自扶正 0N", "無氣彈簧全姿態倒地自主恢復 (v6.3)"),
-    (5, "recovery_360_250n", "360° 自扶正 250N", "250N 氣彈簧輔助全姿態倒地恢復 (v6.3)"),
+    (0, "rl_unified_headless", "無頭 RL v6.3", "裸底盤 kChassisOnly (145D) 一體起身與平衡行走"),
+    (1, "lqr_headless", "無頭 LQR->RL", "裸底盤 LQR+VMC 起身門控切換至 RL"),
+    (2, "rl_unified_full", "全車 RL v6.3", "全車 kFullVehicle (145D) 一體起身與平衡行走"),
+    (3, "lqr_to_rl_full", "全車 LQR->RL", "全車 LQR 起立門控融合切換至 RL"),
+    (4, "legacy_direct", "Legacy Direct", "直入 RL 舊版路徑（跳過站起階段機）"),
 )
 
 STANDUP_PHASE_LABELS: Dict[int, str] = {
@@ -338,7 +417,7 @@ def standup_mode_code(mode_id: int) -> str:
     for mid, code, _, _ in STANDUP_MODES:
         if mid == mode_id:
             return code
-    return "lqr_to_rl_walk"
+    return "rl_unified_headless"
 
 
 def standup_phase_label(phase_id: int) -> str:
@@ -551,6 +630,9 @@ class AckFrame:
             "cmd_name": cmd_name(self.cmd_id),
             "status": self.status,
             "status_message": ack_status_message(self.status),
+            "detail_message": ack_detail_message(
+                self.cmd_id, self.status, self.result_i16, self.detail_u32
+            ),
             "ok": self.is_ok,
             "result_i16": list(self.result_i16),
             "detail_u32": self.detail_u32,

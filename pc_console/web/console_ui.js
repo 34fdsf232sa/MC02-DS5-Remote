@@ -60,10 +60,11 @@
       const scen = st.demoScenario || "nominal";
       modeForm = `<div class="stack">
         <small>OFFLINE PHYSICS SCENARIO // 50HZ</small>
-        <div class="group">
+        <div class="grid-2">
           <button type="button" data-act="demo-scen:nominal" aria-pressed="${scen === "nominal"}">NOMINAL STAND</button>
           <button type="button" data-act="demo-scen:step" aria-pressed="${scen === "step"}">STEP DISTURBANCE</button>
           <button type="button" data-act="demo-scen:limit" aria-pressed="${scen === "limit"}">JOINT LIMIT TEST</button>
+          <button type="button" data-act="demo-scen:v63_mcu" aria-pressed="${scen === "v63_mcu"}">v6.3 MCU (0x82 ONLY)</button>
         </div>
       </div>`;
     } else {
@@ -106,7 +107,10 @@
         <div><label>WS 客戶端</label><output id="lk-ws">1</output></div>
       </div>
       <canvas id="link-beat-bar" class="strip"></canvas>
-      <div class="between"><small>STALE THRESHOLD: 500 ms</small><small id="lk-proto">${esc(status.protocol || "MC02-V3")}</small></div>
+      <div class="between">
+        <span class="badge ${st.ext ? "" : "warn"}" id="lk-ext-badge">${st.ext ? "0x82 + 0x86 FULL" : "0x82 ONLY (v6.3)"}</span>
+        <small id="lk-proto">${esc(status.protocol || "MC02-V3")}</small>
+      </div>
     `;
 
     const ds5Body = `
@@ -122,14 +126,17 @@
         <button type="button" data-act="pico-forget-bt" class="caution-btn">清除藍牙金鑰 (0x22)</button>
       </div>
       <div class="well stack">
-        <small>DS5 燈條與雙馬達震動測試 (0x20)</small>
+        <small>DS5 燈條與雙馬達震動測試 (0x20) / BOOTSEL 刷機 (0x23)</small>
         <div class="grid-4">
           <label class="stack"><small>R</small><input type="number" id="led-r" min="0" max="255" value="0"></label>
           <label class="stack"><small>G</small><input type="number" id="led-g" min="0" max="255" value="200"></label>
           <label class="stack"><small>B</small><input type="number" id="led-b" min="0" max="255" value="255"></label>
           <label class="stack"><small>RUMBLE</small><input type="number" id="led-rumble" min="0" max="255" value="120"></label>
         </div>
-        <button type="button" data-act="pico-led-test">發送燈條與震動測試</button>
+        <div class="row">
+          <button type="button" data-act="pico-led-test">發送燈條與震動測試</button>
+          <button type="button" data-act="pico-bootsel" class="${st.pendingBootsel ? "danger" : "caution-btn"}">${st.pendingBootsel ? "再次點擊確認重啟進 BOOTSEL (0x23/0xB0)" : "進入 BOOTSEL 刷機 (0x23)"}</button>
+        </div>
       </div>
     `;
 
@@ -151,12 +158,40 @@
       </div>
     `;
 
+    const wpm = st.wpm || status.wpm_pro || {};
+    const wpmEnabled = Boolean(wpm.enabled);
+    const wpmConnected = Boolean(wpm.connected);
+    const wpmSample = wpm.sample || {};
+    const fmtW = (v, unit, d = 2) => (v !== null && v !== undefined && Number.isFinite(Number(v))) ? `${Number(v).toFixed(d)} ${unit}` : `-- ${unit}`;
+    const wpmBody = `
+      <div class="between">
+        <small>主機側只讀 HTTP GET /api/state（選配 WPM-PRO 功率計，不經 Pico/MCU 鏈路）</small>
+        <span id="wpm-badge" class="badge ${wpmConnected ? "" : (wpmEnabled ? "warn" : "outline")}">${wpmConnected ? "LIVE" : (wpmEnabled ? (wpm.stale ? "STALE" : "POLLING") : "STOPPED")}</span>
+      </div>
+      <div class="row" style="flex-wrap:wrap">
+        <label class="stack" style="flex:2"><small>WPM-PRO URL (/api/state)</small><input type="text" id="inp-wpm-url" placeholder="http://192.168.4.50:8080/api/state" value="${esc(st.wpmUrlInput || wpm.url || "")}"></label>
+        <label class="stack" style="flex:0 0 100px"><small>POLL HZ</small><input type="number" id="inp-wpm-hz" min="0.5" max="10" step="0.5" value="${esc(st.wpmHzInput || wpm.poll_hz || 2)}"></label>
+        <button type="button" data-act="wpm-toggle" class="${wpmEnabled ? "danger" : "primary"}" style="flex:0 0 150px;align-self:end">${wpmEnabled ? "停止輪詢 WPM-PRO" : "啟動 WPM-PRO 輪詢"}</button>
+      </div>
+      <div class="matrix" style="--cols:7">
+        <div><label>Voltage</label><output id="wpm-v">${fmtW(wpmSample.voltage_v, "V", 2)}</output></div>
+        <div><label>Current</label><output id="wpm-i">${fmtW(wpmSample.current_a, "A", 2)}</output></div>
+        <div><label>Power</label><output id="wpm-p">${fmtW(wpmSample.power_w, "W", 1)}</output></div>
+        <div><label>Energy</label><output id="wpm-e">${fmtW(wpmSample.energy_mwh, "mWh", 1)}</output></div>
+        <div><label>Charge</label><output id="wpm-q">${fmtW(wpmSample.charge_mah, "mAh", 1)}</output></div>
+        <div><label>Board Temp</label><output id="wpm-tb">${fmtW(wpmSample.board_temp_c, "C", 1)}</output></div>
+        <div><label>Chip Temp</label><output id="wpm-tc">${fmtW(wpmSample.chip_temp_c, "C", 1)}</output></div>
+      </div>
+      <div class="between"><small id="wpm-err">${esc(wpm.last_error || "待命 (僅支援 HTTP/HTTPS GET /api/state)")}</small><small id="wpm-cnt">RX ${wpm.rx_count || 0} / ERR ${wpm.error_count || 0}</small></div>
+    `;
+
     return bandHtml(1, "無線鏈路與手柄橋接", "TRANSPORT // UDP-14550 // SERIAL // SIM")
       + `<div class="panels">
         ${panel(1, "傳輸模式選擇", activeMode.toUpperCase(), transportBody)}
         ${panel(2, "鏈路健康與統計", "RX // 50HZ", healthBody)}
-        ${panel(3, "Pico 2 W 與 DualSense", "0x84 // 0x20..0x22", ds5Body)}
+        ${panel(3, "Pico 2 W 與 DualSense", "0x84 // 0x20..0x24", ds5Body)}
         ${panel(4, "工作站偏好設定", "HUD // THEME", prefBody)}
+        ${panel(5, "WPM-PRO 無線功率計 (選配 / HTTP GET)", "HTTP /api/state", wpmBody, true)}
       </div>`;
   }
 
@@ -179,7 +214,7 @@
     const presetBody = `
       <div class="grid-3">${presetBtns}</div>
       <div class="row">
-        <button type="button" data-act="km-pull">從 Pico 讀取 (0x23)</button>
+        <button type="button" data-act="km-pull">從 Pico 讀取 (0x24)</button>
         <button type="button" data-act="km-push" class="primary" ${hasErr ? "disabled" : ""}>下發並同步至 Pico (0x04)</button>
       </div>
       <div class="row">
@@ -263,7 +298,7 @@
     }).join("");
 
     const tagRight = `HASH #${esc(draft.hashHex || "----")} ${st.keymapDirty ? "// 已修改未下發" : "// 已同步"}`;
-    return bandHtml(2, "DualSense 動態鍵位與 6 軸曲率", "0x04 // 0x87 // FLASH PERSIST", `<span class="badge ${st.keymapDirty ? "warn" : ""}">${esc(tagRight)}</span>`)
+    return bandHtml(2, "DualSense 動態鍵位與 6 軸曲率", "0x04 // 0x87 // 0x24 // PICO-LOCAL", `<span class="badge ${st.keymapDirty ? "warn" : ""}">${esc(tagRight)}</span>`)
       + `<div class="panels">
         ${panel(1, "戰隊預設與 Pico 雙向同步", draft.teamTag || "CUSTOM", presetBody)}
         ${panel(2, "DualSense 原始輸入雷達", "0x84 LIVE", radarBody)}
@@ -326,7 +361,12 @@
         <canvas id="guard-bar-0" class="bar stage"></canvas>
         <div class="between"><strong>右髖差動限位 (-1.16 .. +1.06 rad)</strong><output id="guard-txt-1">--</output></div>
         <canvas id="guard-bar-1" class="bar stage"></canvas>
-        <small>距硬限位 0.10 rad 內顯示琥珀色預警；觸及限位標記為 LIMIT。</small>
+        <div class="matrix" style="--cols:3">
+          <div><label>max |q_hip| (&lt;0.80 rad)</label><output id="pose-maxq">--</output></div>
+          <div><label>max |τ_hip| (≤18.0 Nm)</label><output id="pose-tauhip">--</output></div>
+          <div><label>max |τ_wheel| (≤4.16 Nm)</label><output id="pose-tauwheel">--</output></div>
+        </div>
+        <small>v6.3 約束：|q|&lt;0.80 rad、差角 (-1.16, +1.06) rad、髖力矩 ≤18.0 Nm、輪力矩 ≤4.1633 Nm。</small>
       </div>
     `;
 
@@ -346,7 +386,7 @@
       + `<div class="panels">
         ${panel(1, "全車 3D CAD 實時視口", "38-LINK WEBGL", cadBody)}
         ${panel(2, "左右閉鏈矢狀面解算", "O-A-C-E-F-Q-K-W", legsBody)}
-        ${panel(3, "關節差動限位守衛", "(-1.16, +1.06) RAD", guardsBody)}
+        ${panel(3, "關節與力矩限位守衛", "|q|<0.80 // (-1.16,+1.06) // 18Nm", guardsBody)}
         ${panel(4, "姿態儀 (ADI) 與雲台/供電遙測", "IMU // GIMBAL // POWER", adiBody)}
       </div>`;
   }
@@ -434,10 +474,13 @@
     const isFullModel = Boolean(tlm.is_full_model);
     const isPureTorque = Boolean(tlm.is_pure_torque_mit);
     const isArmed = Boolean(tlm.is_armed);
+    const routeMode = activeStandup === 4
+      ? "legacy"
+      : (activeStandup === 1 || activeStandup === 3 ? "lqr" : (st.uiRouteMode || "unified"));
 
     const modeCards = modes.map((m) => `
       <button type="button" class="mode-card" data-act="pol-standup:${m.id}" aria-pressed="${activeStandup === m.id}">
-        <div class="mc-left"><strong>${esc(m.label)}</strong><small>${esc(m.desc)}</small></div>
+        <div class="mc-left"><strong>[${m.id}] ${esc(m.label)}</strong><small>${esc(m.desc)}</small></div>
         <div class="mc-right">${esc(m.code)}</div>
       </button>
     `).join("");
@@ -445,10 +488,10 @@
     const standupBody = `
       <div class="grid-3">${modeCards}</div>
       <div class="row">
-        <button type="button" data-act="pol-gimbal-hold" aria-pressed="${gimbalHold}">主動雲台保持 PD (0x0F): ${gimbalHold ? "開啟" : "關閉"}</button>
+        <button type="button" data-act="pol-gimbal-hold" aria-pressed="${gimbalHold}">主動雲台保持 PD (0x0F arg_i16[0]): ${gimbalHold ? "開啟" : "關閉"}</button>
       </div>
       <div class="well stack">
-        <div class="between"><strong>360° 倒地自扶正 [0x10]</strong><span class="badge warn">${st.recovery250N ? "250N 氣彈簧" : "0N 無氣彈簧"}</span></div>
+        <div class="between"><strong>360° 倒地自扶正 [0x10 保留指令]</strong><span class="badge warn">v6.3 MCU 未啟用 (ACK 0x05)</span></div>
         <div class="row">
           <div class="group">
             <button type="button" data-act="pol-rec-spring:0" aria-pressed="${!st.recovery250N}">0N 無氣彈簧</button>
@@ -463,6 +506,7 @@
     const nodeNames = ["BMI088", "LF", "LR", "RF", "RR", "WL", "WR"];
     const passiveBody = `
       <div class="between">
+        <span class="badge ${st.ext ? "" : "warn"}" id="pol-ext-badge">${st.ext ? "0x82 + 0x86 LIVE" : "僅 0x82 模式 (0x86 選配)"}</span>
         <span class="badge" id="pol-phase-badge">IDLE</span>
         <output id="pol-blend-val">BLEND 0%</output>
       </div>
@@ -487,23 +531,30 @@
 
     const chassisLabels = ["底盤跟隨", "小陀螺", "分離獨立", "低姿過洞"];
     const modelBody = `
-      <small>CHASSIS MODE // 底盤運動模態 [0x11]</small>
+      <small>RL POLICY NETWORK [0x09 bit0] — 雙模型皆為 145D (5×29D)</small>
       <div class="group">
-        ${chassisLabels.map((lbl, i) => `<button type="button" data-act="pol-chassis:${i}" aria-pressed="${chassisMode === i}">${lbl}</button>`).join("")}
+        <button type="button" data-act="pol-model:0" aria-pressed="${!isFullModel}">kChassisOnly (145D)</button>
+        <button type="button" data-act="pol-model:1" aria-pressed="${isFullModel}">kFullVehicle (145D)</button>
       </div>
-      <small>RL POLICY NETWORK [0x09]</small>
-      <div class="group">
-        <button type="button" data-act="pol-model:0" aria-pressed="${!isFullModel}">chassis_actor (125D)</button>
-        <button type="button" data-act="pol-model:1" aria-pressed="${isFullModel}">full_actor (145D)</button>
-      </div>
-      <small>MIT 驅動模式 [0x09]</small>
+      <small>MIT 驅動模式 [0x09 bit1]</small>
       <div class="group">
         <button type="button" data-act="pol-mit:0" aria-pressed="${!isPureTorque}">Impedance 20kHz</button>
         <button type="button" data-act="pol-mit:1" aria-pressed="${isPureTorque}">Pure Torque</button>
       </div>
+      <small>控制路徑 [0x09 bit2=lqr_route / bit3=legacy_direct (覆蓋 bit2)]</small>
+      <div class="group">
+        <button type="button" data-act="pol-route:unified" aria-pressed="${routeMode === "unified"}">RL 一體 (0)</button>
+        <button type="button" data-act="pol-route:lqr" aria-pressed="${routeMode === "lqr"}">LQR-&gt;RL (bit2)</button>
+        <button type="button" data-act="pol-route:legacy" aria-pressed="${routeMode === "legacy"}">Legacy Direct (bit3)</button>
+      </div>
+      <small>物理限幅: |q|&lt;0.80 rad | 差角 (-1.16,+1.06) rad | τ_hip≤18.0 Nm | τ_wheel≤4.1633 Nm</small>
       <div class="row">
         <button type="button" data-act="pol-arm:1" class="${isArmed ? "" : "primary"}">解鎖遙控 (0x0C ARM)</button>
         <button type="button" data-act="pol-arm:0" class="danger">上鎖停機 (0x0C DISARM)</button>
+      </div>
+      <small>CHASSIS MODE // 底盤運動模態 [0x11 保留 / v6.3 MCU 未啟用]</small>
+      <div class="group">
+        ${chassisLabels.map((lbl, i) => `<button type="button" data-act="pol-chassis:${i}" aria-pressed="${chassisMode === i}">${lbl}</button>`).join("")}
       </div>
     `;
 
@@ -529,6 +580,11 @@
         <label class="stack"><small>vx (m/s)</small><input type="number" id="tr-vx" step="0.05" value="0.00"></label>
         <label class="stack"><small>wz (rad/s)</small><input type="number" id="tr-wz" step="0.1" value="0.0"></label>
         <label class="stack"><small>dz (m)</small><input type="number" id="tr-dz" step="0.01" value="0.00"></label>
+      </div>
+      <div class="row" style="flex-wrap:wrap">
+        <button type="button" data-act="tr-preset:3000">3s 吊架</button>
+        <button type="button" data-act="tr-preset:6000">6s 地面檔位</button>
+        <button type="button" data-act="tr-preset:8000">8s 地面檔位</button>
       </div>
       <div class="row">
         <button type="button" data-act="pol-timed-run" class="caution-btn">吊架定時試運行 [0x0D]</button>
@@ -576,7 +632,20 @@
         <button type="button" data-act="cli-pause" aria-pressed="${st.cliPaused}">${st.cliPaused ? "恢復捲動" : "暫停捲動"}</button>
         <button type="button" data-act="cli-clear">清空終端視窗</button>
         <a href="/api/cli/export" download="mc02_cli_log.txt" style="flex:1;text-decoration:none"><button type="button" style="width:100%">匯出文字日誌 (.txt)</button></a>
-        ${status.link_mode === "demo" ? `<button type="button" data-act="cli-demo-inj:fdcan_warn">注入 FDCAN 告警測試</button><button type="button" data-act="cli-demo-inj:utf8_split">注入 UTF-8 分片測試</button>` : ""}
+        ${status.link_mode === "demo" ? `<button type="button" data-act="cli-demo-inj:fdcan_warn">FDCAN 告警</button><button type="button" data-act="cli-demo-inj:utf8_split">UTF-8 分片</button><button type="button" data-act="cli-demo-inj:rl_profile">rl profile</button>` : ""}
+      </div>
+      <div class="well stack" style="gap:6px">
+        <div class="between"><small>MC02 v6.3 CLI 速查 (0x85 監看輸出 / USB CDC 輸入用 — 點擊複製指令)</small></div>
+        <div class="row" style="flex-wrap:wrap">
+          <button type="button" data-act="cli-copy:rl status">複製 rl status</button>
+          <button type="button" data-act="cli-copy:rl dump">複製 rl dump</button>
+          <button type="button" data-act="cli-copy:rl profile p0">p0</button>
+          <button type="button" data-act="cli-copy:rl profile p1">p1</button>
+          <button type="button" data-act="cli-copy:rl profile p2">p2</button>
+          <button type="button" data-act="cli-copy:rl profile p3">p3</button>
+          <button type="button" data-act="cli-copy:rl profile p4">p4</button>
+          <button type="button" data-act="cli-copy:rl profile p5">p5</button>
+        </div>
       </div>
       <div id="cli-buses" class="grid-3"></div>
       <div id="cli-terminal"></div>

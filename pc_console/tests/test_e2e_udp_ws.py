@@ -247,6 +247,195 @@ class E2eUdpWsTest(unittest.TestCase):
 
         asyncio.run(_run())
 
+    def test_v63_mcu_0x82_only_contract_e2e(self):
+        async def _run():
+            pico_sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+            pico_sock.bind(("127.0.0.1", 0))
+            pico_sock.setblocking(False)
+            pico_port = pico_sock.getsockname()[1]
+
+            standup_mode = 0
+            model_kind = 0
+            mit_mode = 0
+            seen_wire_cmds = []
+            mock_cli_seq = 0
+            loop = asyncio.get_running_loop()
+
+            async def mock_v63_loop():
+                nonlocal standup_mode, model_kind, mit_mode, mock_cli_seq
+                while True:
+                    data, addr = await loop.sock_recvfrom(pico_sock, 1024)
+                    if len(data) < 3 or data[0] != proto.SOF0 or data[1] != proto.SOF1:
+                        continue
+                    mtype = data[2]
+                    if mtype == proto.MSG_APP_HELLO:
+                        # v6.3 MCU emits ONLY 0x82 + 0x84 + 0x85 (NO 0x86 TelemetryExt)
+                        sflags = proto.TLM_STATUS_IMU_ONLINE | proto.TLM_STATUS_HIPS_ONLINE
+                        if model_kind:
+                            sflags |= proto.TLM_STATUS_FULL_MODEL
+                        cflags = proto.TLM_CFG_PURE_TORQUE if mit_mode else 0
+                        tlm = proto.encode_telemetry(
+                            proto.TelemetryFrame(
+                                seq=5,
+                                status_flags=sflags,
+                                config_flags=cflags,
+                                loop_hz=500,
+                                infer_last_us=61,
+                            )
+                        )
+                        cli = proto.encode_cli_chunk(
+                            mock_cli_seq & 0xFF, b"[MC02] rl profile p0 ready\r\n"
+                        )
+                        mock_cli_seq += 1
+                        pico_sock.sendto(tlm + cli, addr)
+                    elif mtype == proto.MSG_APP_CMD_UP:
+                        cmd = proto.decode_app_command(data)
+                        self.assertIsNotNone(cmd)
+                        cid = cmd["cmd_id"]
+                        u8 = cmd["arg_u8"]
+                        seq = cmd["seq"]
+                        seen_wire_cmds.append((cid, u8))
+
+                        if cid == proto.ACT_SET_STANDUP_MODE:
+                            if u8 > proto.STANDUP_MODE_MAX:
+                                ack = proto.AckFrame(seq, cid, proto.ACK_ERR_INVALID_ARG)
+                            else:
+                                standup_mode = u8
+                                if u8 in (2, 3):
+                                    model_kind = 1
+                                elif u8 in (0, 1):
+                                    model_kind = 0
+                                ack = proto.AckFrame(
+                                    seq, cid, proto.ACK_OK, (standup_mode, model_kind, 0, 0)
+                                )
+                            pico_sock.sendto(proto.encode_ack(ack), addr)
+                        elif cid == proto.ACT_SET_MODEL_AND_MIT:
+                            model_kind, mit_mode, standup_mode = proto.resolve_standup_from_0x09(u8)
+                            ack = proto.AckFrame(
+                                seq, cid, proto.ACK_OK, (model_kind, mit_mode, standup_mode, 0)
+                            )
+                            pico_sock.sendto(proto.encode_ack(ack), addr)
+                        elif cid in (proto.ACT_TRIGGER_RECOVERY, proto.ACT_SET_CHASSIS_MODE):
+                            pico_sock.sendto(
+                                proto.encode_ack(proto.AckFrame(seq, cid, proto.ACK_ERR_UNSUPPORTED)),
+                                addr,
+                            )
+                        elif cid == proto.ACT_ARM_TELEOP:
+                            pico_sock.sendto(
+                                proto.encode_ack(
+                                    proto.AckFrame(
+                                        seq,
+                                        cid,
+                                        proto.ACK_ERR_SENSOR_OFFLINE,
+                                        detail_u32=proto.ACK_DETAIL_STOP_INCOMPLETE,
+                                    )
+                                ),
+                                addr,
+                            )
+                        elif cid == proto.ACT_PICO_GET_KEYMAP:
+                            down = km.MC02_DEFAULT.encode_wire_frame(proto.MSG_KEYMAP_CFG_DOWN, seq)
+                            ack = proto.AckFrame(seq, cid, proto.ACK_OK)
+                            pico_sock.sendto(down + proto.encode_ack(ack), addr)
+                        elif cid == proto.ACT_PICO_ENTER_BOOTSEL:
+                            status = proto.ACK_OK if u8 == proto.PICO_BOOTSEL_MAGIC else proto.ACK_ERR_INVALID_ARG
+                            pico_sock.sendto(proto.encode_ack(proto.AckFrame(seq, cid, status)), addr)
+                        else:
+                            pico_sock.sendto(
+                                proto.encode_ack(proto.AckFrame(seq, cid, proto.ACK_OK)), addr
+                            )
+
+            pico_task = asyncio.create_task(mock_v63_loop())
+
+            with tempfile.TemporaryDirectory() as tmp:
+                app = Mc02ConsoleApp(
+                    web_dir=PC_CONSOLE_DIR / "web",
+                    assets_dir=None,
+                    data_dir=Path(tmp),
+                    bind_host="127.0.0.1",
+                    http_port=0,
+                    initial_mode="udp",
+                    pico_host="127.0.0.1",
+                    pico_port=pico_port,
+                )
+                try:
+                    _, port = await app.start()
+                    ws = await _MiniWsClient.connect("127.0.0.1", port)
+                    init_msg = await ws.recv_json()
+                    self.assertEqual([m["id"] for m in init_msg["standup_modes"]], [0, 1, 2, 3, 4])
+
+                    # Wait for first 0x82-only telemetry (ext must be None)
+                    deadline = asyncio.get_running_loop().time() + 2.5
+                    got_tlm = None
+                    while asyncio.get_running_loop().time() < deadline:
+                        msg = await ws.recv_json(timeout=2.5)
+                        if msg["type"] == "tlm":
+                            got_tlm = msg
+                            break
+                    self.assertIsNotNone(got_tlm)
+                    self.assertIsNone(got_tlm["ext"])
+                    self.assertFalse(app.status_dict()["has_ext"])
+
+                    # Dispatch finalized contract test sequence
+                    await ws.send_json({"type": "cmd", "cmd_id": proto.ACT_SET_STANDUP_MODE, "arg_u8": 2, "arg_i16": [1, 0, 0, 0]})
+                    await ws.send_json({"type": "cmd", "cmd_id": proto.ACT_SET_STANDUP_MODE, "arg_u8": 5})
+                    await ws.send_json({"type": "cmd", "cmd_id": proto.ACT_SET_MODEL_AND_MIT, "arg_u8": 0x0D})
+                    await ws.send_json({"type": "cmd", "cmd_id": proto.ACT_TRIGGER_RECOVERY, "arg_u8": 1})
+                    await ws.send_json({"type": "cmd", "cmd_id": proto.ACT_SET_CHASSIS_MODE, "arg_u8": 1})
+                    await ws.send_json({"type": "cmd", "cmd_id": proto.ACT_ARM_TELEOP, "arg_u8": 1})
+                    await ws.send_json({"type": "keymap_get"})
+                    await ws.send_json({"type": "cmd", "cmd_id": proto.ACT_PICO_ENTER_BOOTSEL, "arg_u8": 0xB0})
+
+                    acks = []
+                    got_keymap = False
+                    deadline = asyncio.get_running_loop().time() + 3.0
+                    while asyncio.get_running_loop().time() < deadline and (len(acks) < 8 or not got_keymap):
+                        msg = await ws.recv_json(timeout=2.5)
+                        if msg["type"] == "ack":
+                            acks.append(msg["data"])
+                        elif msg["type"] == "keymap":
+                            got_keymap = True
+
+                    self.assertTrue(got_keymap)
+                    self.assertIn((0x24, 0), seen_wire_cmds)
+                    self.assertIn((0x23, 0xB0), seen_wire_cmds)
+
+                    by_cmd = {}
+                    for a in acks:
+                        by_cmd.setdefault(a["cmd_id"], []).append(a)
+
+                    # 0x0F: first arg=2 OK [2,1,0,0], second arg=5 -> 0x03
+                    self.assertEqual(by_cmd[0x0F][0]["status"], proto.ACK_OK)
+                    self.assertEqual(by_cmd[0x0F][0]["result_i16"], [2, 1, 0, 0])
+                    self.assertEqual(by_cmd[0x0F][1]["status"], proto.ACK_ERR_INVALID_ARG)
+
+                    # 0x09 bit0|bit2|bit3 -> model=1, mit=0, standup=4 (legacy_direct overrides lqr_route)
+                    self.assertEqual(by_cmd[0x09][0]["status"], proto.ACK_OK)
+                    self.assertEqual(by_cmd[0x09][0]["result_i16"], [1, 0, 4, 0])
+
+                    # 0x10 & 0x11 reserved -> 0x05 ACK_ERR_UNSUPPORTED
+                    self.assertEqual(by_cmd[0x10][0]["status"], proto.ACK_ERR_UNSUPPORTED)
+                    self.assertEqual(by_cmd[0x11][0]["status"], proto.ACK_ERR_UNSUPPORTED)
+
+                    # 0x0C detail_u32 = 0x200 StopIncomplete
+                    self.assertEqual(by_cmd[0x0C][0]["status"], proto.ACK_ERR_SENSOR_OFFLINE)
+                    self.assertIn("StopIncomplete", by_cmd[0x0C][0]["detail_message"])
+
+                    # 0x24 keymap & 0x23 BOOTSEL
+                    self.assertEqual(by_cmd[0x24][0]["status"], proto.ACK_OK)
+                    self.assertEqual(by_cmd[0x23][0]["status"], proto.ACK_OK)
+
+                    await ws.close()
+                finally:
+                    pico_task.cancel()
+                    try:
+                        await pico_task
+                    except asyncio.CancelledError:
+                        pass
+                    pico_sock.close()
+                    await app.stop()
+
+        asyncio.run(_run())
+
 
 if __name__ == "__main__":
     unittest.main()
