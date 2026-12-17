@@ -479,7 +479,12 @@ class PlotJugglerBridge:
                 "actions": [round(x, 4) for x in ext.rl_action],
             }
         if wpm_sample:
-            wpm_clean = {k: v for k, v in wpm_sample.items() if v is not None}
+            wpm_clean: Dict[str, object] = {}
+            for k, v in wpm_sample.items():
+                if isinstance(v, bool):
+                    wpm_clean[k] = 1 if v else 0
+                elif isinstance(v, (int, float)):
+                    wpm_clean[k] = v
             if wpm_clean:
                 doc["wpm_pro"] = wpm_clean
         try:

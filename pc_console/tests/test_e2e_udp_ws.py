@@ -287,7 +287,14 @@ class E2eUdpWsTest(unittest.TestCase):
                             mock_cli_seq & 0xFF, b"[MC02] rl profile p0 ready\r\n"
                         )
                         mock_cli_seq += 1
-                        pico_sock.sendto(tlm + cli, addr)
+                        dump_raw = b'{"profile":"p2","profile_default_s":6,"standup_mode":0,"last_fault":0,"rl_fault":0,"stop_incomplete":false,"disable_tx_fails":0}\r\n'
+                        dump_chunks = bytearray()
+                        for off in range(0, len(dump_raw), 57):
+                            dump_chunks.extend(
+                                proto.encode_cli_chunk(mock_cli_seq & 0xFF, dump_raw[off : off + 57])
+                            )
+                            mock_cli_seq += 1
+                        pico_sock.sendto(tlm + cli + bytes(dump_chunks), addr)
                     elif mtype == proto.MSG_APP_CMD_UP:
                         cmd = proto.decode_app_command(data)
                         self.assertIsNotNone(cmd)
@@ -362,17 +369,23 @@ class E2eUdpWsTest(unittest.TestCase):
                     ws = await _MiniWsClient.connect("127.0.0.1", port)
                     init_msg = await ws.recv_json()
                     self.assertEqual([m["id"] for m in init_msg["standup_modes"]], [0, 1, 2, 3, 4])
+                    self.assertEqual(len(init_msg["ground_profiles"]), 6)
+                    self.assertIn("loop_hz_min", init_msg["screening_thresholds"])
 
-                    # Wait for first 0x82-only telemetry (ext must be None)
+                    # Wait for first 0x82-only telemetry (ext must be None) and parsed rl_dump
                     deadline = asyncio.get_running_loop().time() + 2.5
                     got_tlm = None
-                    while asyncio.get_running_loop().time() < deadline:
+                    got_dump = None
+                    while asyncio.get_running_loop().time() < deadline and (got_tlm is None or got_dump is None):
                         msg = await ws.recv_json(timeout=2.5)
-                        if msg["type"] == "tlm":
+                        if msg["type"] == "tlm" and got_tlm is None:
                             got_tlm = msg
-                            break
+                        elif msg["type"] == "cli" and msg.get("rl_dump"):
+                            got_dump = msg["rl_dump"]
                     self.assertIsNotNone(got_tlm)
                     self.assertIsNone(got_tlm["ext"])
+                    self.assertIsNotNone(got_dump)
+                    self.assertEqual(got_dump["profile"], "p2")
                     self.assertFalse(app.status_dict()["has_ext"])
 
                     # Dispatch finalized contract test sequence

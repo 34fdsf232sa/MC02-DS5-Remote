@@ -161,28 +161,41 @@
     const wpm = st.wpm || status.wpm_pro || {};
     const wpmEnabled = Boolean(wpm.enabled);
     const wpmConnected = Boolean(wpm.connected);
+    const wpmDiscovering = Boolean(wpm.discovering);
     const wpmSample = wpm.sample || {};
     const fmtW = (v, unit, d = 2) => (v !== null && v !== undefined && Number.isFinite(Number(v))) ? `${Number(v).toFixed(d)} ${unit}` : `-- ${unit}`;
+    const sagTxt = wpm.max_sag_pct != null ? `${Number(wpm.sag_pct ?? wpm.max_sag_pct).toFixed(1)}% (max ${Number(wpm.max_sag_pct).toFixed(1)}%)` : "-- %";
+    const tempsTxt = (wpmSample.board_temp_c != null || wpmSample.chip_temp_c != null)
+      ? `${wpmSample.board_temp_c != null ? Number(wpmSample.board_temp_c).toFixed(1) : "--"} / ${wpmSample.chip_temp_c != null ? Number(wpmSample.chip_temp_c).toFixed(1) : "--"} C`
+      : "-- / -- C";
+    const prot = wpmSample.protect || {};
+    const tripped = ["otp", "ovp", "uvp", "ocp"].filter((k) => prot[k]).map((k) => k.toUpperCase());
+    const metaTxt = wpmSample.voltage_v != null
+      ? `OUT:${wpmSample.output_on === false ? "OFF" : "ON"} | BYPASS:${wpmSample.protect_bypassed ? "YES" : "NO"} | PROT:${tripped.length ? tripped.join("+") : "OK"} | WiFi:${wpmSample.wifi_mode || "--"} | meter:${wpmSample.meter_time_ms ?? "--"}ms`
+      : "尚未取得 WPM-PRO 狀態";
     const wpmBody = `
       <div class="between">
-        <small>主機側只讀 HTTP GET /api/state（選配 WPM-PRO 功率計，不經 Pico/MCU 鏈路）</small>
-        <span id="wpm-badge" class="badge ${wpmConnected ? "" : (wpmEnabled ? "warn" : "outline")}">${wpmConnected ? "LIVE" : (wpmEnabled ? (wpm.stale ? "STALE" : "POLLING") : "STOPPED")}</span>
+        <small>主機側零代理只讀 HTTP GET /api/state (timeout ≤ 1.5s，不經 Pico/MCU)</small>
+        <span id="wpm-badge" class="badge ${wpmConnected ? "" : ((wpmEnabled || wpmDiscovering) ? "warn" : "outline")}">${wpmDiscovering ? "SCANNING" : (wpmConnected ? "LIVE" : (wpmEnabled ? (wpm.stale ? "STALE" : "POLLING") : "STOPPED"))}</span>
       </div>
       <div class="row" style="flex-wrap:wrap">
-        <label class="stack" style="flex:2"><small>WPM-PRO URL (/api/state)</small><input type="text" id="inp-wpm-url" placeholder="http://192.168.4.50:8080/api/state" value="${esc(st.wpmUrlInput || wpm.url || "")}"></label>
-        <label class="stack" style="flex:0 0 100px"><small>POLL HZ</small><input type="number" id="inp-wpm-hz" min="0.5" max="10" step="0.5" value="${esc(st.wpmHzInput || wpm.poll_hz || 2)}"></label>
-        <button type="button" data-act="wpm-toggle" class="${wpmEnabled ? "danger" : "primary"}" style="flex:0 0 150px;align-self:end">${wpmEnabled ? "停止輪詢 WPM-PRO" : "啟動 WPM-PRO 輪詢"}</button>
+        <label class="stack" style="flex:2"><small>WPM-PRO URL (/api/state)</small><input type="text" id="inp-wpm-url" placeholder="http://192.168.4.100/api/state (或點擊右側自動掃描)" value="${esc(st.wpmUrlInput || wpm.url || "")}"></label>
+        <label class="stack" style="flex:0 0 90px"><small>POLL HZ</small><input type="number" id="inp-wpm-hz" min="0.5" max="10" step="0.5" value="${esc(st.wpmHzInput || wpm.poll_hz || 2)}"></label>
+        <button type="button" data-act="wpm-discover" style="flex:0 0 185px;align-self:end" ${wpmDiscovering ? "disabled" : ""}>${wpmDiscovering ? "掃描中..." : "自動掃描 192.168.4.100..107"}</button>
+        <button type="button" data-act="wpm-toggle" class="${wpmEnabled ? "danger" : "primary"}" style="flex:0 0 140px;align-self:end">${wpmEnabled ? "停止輪詢" : "啟動輪詢"}</button>
+        <button type="button" data-act="wpm-reset-sag" style="flex:0 0 115px;align-self:end">重置壓降基準</button>
       </div>
       <div class="matrix" style="--cols:7">
         <div><label>Voltage</label><output id="wpm-v">${fmtW(wpmSample.voltage_v, "V", 2)}</output></div>
         <div><label>Current</label><output id="wpm-i">${fmtW(wpmSample.current_a, "A", 2)}</output></div>
         <div><label>Power</label><output id="wpm-p">${fmtW(wpmSample.power_w, "W", 1)}</output></div>
+        <div><label>Bus Sag (&lt;10%)</label><output id="wpm-sag">${esc(sagTxt)}</output></div>
         <div><label>Energy</label><output id="wpm-e">${fmtW(wpmSample.energy_mwh, "mWh", 1)}</output></div>
         <div><label>Charge</label><output id="wpm-q">${fmtW(wpmSample.charge_mah, "mAh", 1)}</output></div>
-        <div><label>Board Temp</label><output id="wpm-tb">${fmtW(wpmSample.board_temp_c, "C", 1)}</output></div>
-        <div><label>Chip Temp</label><output id="wpm-tc">${fmtW(wpmSample.chip_temp_c, "C", 1)}</output></div>
+        <div><label>Board / Chip °C</label><output id="wpm-temps">${esc(tempsTxt)}</output></div>
       </div>
-      <div class="between"><small id="wpm-err">${esc(wpm.last_error || "待命 (僅支援 HTTP/HTTPS GET /api/state)")}</small><small id="wpm-cnt">RX ${wpm.rx_count || 0} / ERR ${wpm.error_count || 0}</small></div>
+      <div class="well"><small id="wpm-meta" class="mono">${esc(metaTxt)}</small></div>
+      <div class="between"><small id="wpm-err">${esc(wpm.last_error || "待命 (零代理 GET /api/state，STA 192.168.4.100..107 / AP 192.168.4.1)")}</small><small id="wpm-cnt">RX ${wpm.rx_count || 0} / ERR ${wpm.error_count || 0}</small></div>
     `;
 
     return bandHtml(1, "無線鏈路與手柄橋接", "TRANSPORT // UDP-14550 // SERIAL // SIM")
@@ -361,12 +374,13 @@
         <canvas id="guard-bar-0" class="bar stage"></canvas>
         <div class="between"><strong>右髖差動限位 (-1.16 .. +1.06 rad)</strong><output id="guard-txt-1">--</output></div>
         <canvas id="guard-bar-1" class="bar stage"></canvas>
-        <div class="matrix" style="--cols:3">
-          <div><label>max |q_hip| (&lt;0.80 rad)</label><output id="pose-maxq">--</output></div>
+        <div class="matrix" style="--cols:4">
+          <div><label>max |q_hip| (&lt;0.78 / 0.80)</label><output id="pose-maxq">--</output></div>
+          <div><label>L/R 對稱差 (&lt;0.08 rad)</label><output id="pose-sym">--</output></div>
           <div><label>max |τ_hip| (≤18.0 Nm)</label><output id="pose-tauhip">--</output></div>
           <div><label>max |τ_wheel| (≤4.16 Nm)</label><output id="pose-tauwheel">--</output></div>
         </div>
-        <small>v6.3 約束：|q|&lt;0.80 rad、差角 (-1.16, +1.06) rad、髖力矩 ≤18.0 Nm、輪力矩 ≤4.1633 Nm。</small>
+        <small>Round 1 篩查/硬限位：|q|&lt;0.78 (硬 0.80)、差角 (-1.14,+1.04) / 硬 (-1.16,+1.06) rad、對稱差 &lt;0.08 rad。</small>
       </div>
     `;
 
@@ -449,7 +463,7 @@
         <button type="button" data-act="rec-mark:M3 打滑" ${recActive ? "" : "disabled"}>+M3 打滑</button>
         <button type="button" data-act="rec-mark:M4 異常" ${recActive ? "" : "disabled"}>+M4 異常</button>
       </div>
-      ${recActive ? "" : `<div class="between"><small>目前未在錄製中，可點擊右側快速開錄</small><button type="button" data-act="rec-start">立即開始 134 欄錄製</button></div>`}
+      ${recActive ? "" : `<div class="between"><small>目前未在錄製中，可點擊右側快速開錄</small><button type="button" data-act="rec-start">立即開始 148 欄融合錄製</button></div>`}
     `;
 
     return bandHtml(4, "Tek 1-2-5 多通道即時示波器", "50HZ // EMA // RING-1000 // CURSOR")
@@ -599,13 +613,58 @@
       </div>
     `;
 
-    return bandHtml(5, "策略參數、模態與被動門控監視", "0x09..0x11 // PASSIVE BUS // NO CLIENT INTERLOCK")
+    const profiles = st.groundProfiles || [];
+    const profileCards = profiles.map((p) => {
+      const upz = p.start_up_z != null ? `up_z ${Number(p.start_up_z).toFixed(3)}->${Number(p.run_up_z).toFixed(3)}` : "up_z --";
+      return `<div class="well stack" style="gap:6px">
+        <div class="between"><strong>${esc(p.id)} // ${esc(p.name)}</strong><span class="badge outline">${esc(p.standup_label)} / ${p.duration_s}s</span></div>
+        <small class="mono">scale=${p.torque_scale} | hip≤${p.hip_limit_nm}Nm | whl≤${p.wheel_limit_nm}Nm | ${esc(upz)}</small>
+        <div class="row">
+          <button type="button" data-act="pol-profile:${esc(p.id)}" class="${p.id === st.rlDump?.profile ? "primary" : ""}">預載至控制台</button>
+          <button type="button" data-act="cli-copy:rl profile ${esc(p.id)}">複製 rl profile ${esc(p.id)}</button>
+        </div>
+      </div>`;
+    }).join("") || "<small>載入中…</small>";
+
+    const screeningItems = [
+      "Loop 490..510 Hz",
+      "Infer <1500 / <2000 us",
+      "Tilt |R,P| <14°",
+      "|q_hip| <0.78 (0.80)",
+      "Pair (-1.14, +1.04)",
+      "L/R Sym <0.08 rad",
+      "Max Temp <50°C",
+      "WPM Sag <10%",
+    ];
+    const round1Body = `
+      <div class="between">
+        <strong>Round 1 即時 8 項安全篩查</strong>
+        <span class="badge outline" id="scr-overall">WAIT</span>
+      </div>
+      <div class="grid-4">
+        ${screeningItems.map((lbl, i) => `
+          <div class="well stack" style="gap:4px">
+            <div class="between"><small>${esc(lbl)}</small><span class="badge outline" id="scr-b-${i}">--</span></div>
+            <output id="scr-v-${i}" class="mono">--</output>
+          </div>
+        `).join("")}
+      </div>
+      <div class="well stack" style="gap:6px">
+        <div class="between"><strong>被動 0x85 CLI <code>rl dump</code> 快照</strong><button type="button" data-act="cli-copy:rl dump" style="flex:0 0 130px;min-height:28px">複製 rl dump</button></div>
+        <div id="pol-rl-dump" class="mono"><small>尚未收到 MCU 0x85 rl dump JSON（可於 USB CDC 輸入 <code>rl dump</code> 或在 Demo 注入測試）</small></div>
+      </div>
+      <div class="between"><strong>6s / 8s 地面安全配置檔 (p0..p5)</strong><small>預載會填入起身模式、力矩比例與試跑秒數；實際電機上限與 up_z 由 MCU CLI <code>rl profile pX</code> 生效</small></div>
+      <div class="grid-3">${profileCards}</div>
+    `;
+
+    return bandHtml(5, "策略參數、模態與 Round 1 地面安全配置", "0x09..0x11 // P0..P5 // SCREENING // PASSIVE BUS")
       + `<div class="panels">
         ${panel(1, "起身模式與 360° 自扶正", "0x0F // 0x10", standupBody, true)}
         ${panel(2, "被動總線節點、門控與 6D 輸出", "0x82 + 0x86", passiveBody)}
         ${panel(3, "底盤模態、網路模型與解鎖", "0x11 // 0x09 // 0x0C", modelBody)}
         ${panel(4, "力矩縮放與遙控限幅", "0x0A // 0x0B", limitsBody)}
         ${panel(5, "定時試運行與 DWT 算力負載", "0x0D // 0x0E", benchBody, true)}
+        ${panel(6, "Round 1 安全檔位 p0..p5、即時篩查與 rl dump", "ROUND1 // SCREENING // DUMP", round1Body, true)}
       </div>`;
   }
 
@@ -622,7 +681,7 @@
     const cliPanel = `
       <div class="row" style="flex-wrap:wrap">
         <div class="group" style="flex:1.4">
-          ${["ALL", "CLI", "CAN", "ACK", "WARN"].map((lv, i) =>
+          ${["ALL", "CLI", "CAN", "DUMP", "ACK", "WARN"].map((lv) =>
             `<button type="button" data-act="cli-filter:${lv}" aria-pressed="${st.cliFilter === lv}">${lv}</button>`
           ).join("")}
         </div>
@@ -632,21 +691,22 @@
         <button type="button" data-act="cli-pause" aria-pressed="${st.cliPaused}">${st.cliPaused ? "恢復捲動" : "暫停捲動"}</button>
         <button type="button" data-act="cli-clear">清空終端視窗</button>
         <a href="/api/cli/export" download="mc02_cli_log.txt" style="flex:1;text-decoration:none"><button type="button" style="width:100%">匯出文字日誌 (.txt)</button></a>
-        ${status.link_mode === "demo" ? `<button type="button" data-act="cli-demo-inj:fdcan_warn">FDCAN 告警</button><button type="button" data-act="cli-demo-inj:utf8_split">UTF-8 分片</button><button type="button" data-act="cli-demo-inj:rl_profile">rl profile</button>` : ""}
+        ${status.link_mode === "demo" ? `<button type="button" data-act="cli-demo-inj:fdcan_warn">FDCAN 告警</button><button type="button" data-act="cli-demo-inj:utf8_split">UTF-8 分片</button><button type="button" data-act="cli-demo-inj:rl_profile">rl profile</button><button type="button" data-act="cli-demo-inj:rl_dump">rl dump</button>` : ""}
       </div>
       <div class="well stack" style="gap:6px">
         <div class="between"><small>MC02 v6.3 CLI 速查 (0x85 監看輸出 / USB CDC 輸入用 — 點擊複製指令)</small></div>
         <div class="row" style="flex-wrap:wrap">
           <button type="button" data-act="cli-copy:rl status">複製 rl status</button>
           <button type="button" data-act="cli-copy:rl dump">複製 rl dump</button>
-          <button type="button" data-act="cli-copy:rl profile p0">p0</button>
-          <button type="button" data-act="cli-copy:rl profile p1">p1</button>
-          <button type="button" data-act="cli-copy:rl profile p2">p2</button>
-          <button type="button" data-act="cli-copy:rl profile p3">p3</button>
-          <button type="button" data-act="cli-copy:rl profile p4">p4</button>
-          <button type="button" data-act="cli-copy:rl profile p5">p5</button>
+          <button type="button" data-act="cli-copy:rl profile p0">p0 dry6</button>
+          <button type="button" data-act="cli-copy:rl profile p1">p1 probe6</button>
+          <button type="button" data-act="cli-copy:rl profile p2">p2 stand6</button>
+          <button type="button" data-act="cli-copy:rl profile p3">p3 stand8</button>
+          <button type="button" data-act="cli-copy:rl profile p4">p4 full8</button>
+          <button type="button" data-act="cli-copy:rl profile p5">p5 lqr8</button>
         </div>
       </div>
+      <div id="cli-rl-dump" class="well"></div>
       <div id="cli-buses" class="grid-3"></div>
       <div id="cli-terminal"></div>
       <div class="between"><small id="cli-stats-line">Chunks: 0 | Lines: 0 | Seq Gaps: 0</small><small>0x85 只讀串流 (57 B/幀)</small></div>
@@ -722,7 +782,7 @@
 
     const recPanel = `
       <div class="between">
-        <span class="badge knock">134-COL SCHEMA</span>
+        <span class="badge knock">148-COL SCHEMA (134+14 WPM)</span>
         <span class="badge ${isRec ? "fail" : "warn"}">${isRec ? "REC STREAMING" : "IDLE"}</span>
       </div>
       <div class="matrix" style="--cols:5">
@@ -733,7 +793,7 @@
         <div><label>磁碟剩餘</label><output id="rc-free">${fmtBytes(rec.free_bytes)}</output></div>
       </div>
       <div class="row">
-        <button type="button" data-act="${isRec ? "rec-stop" : "rec-start"}" class="${isRec ? "danger" : "primary"}">${isRec ? "停止錄製並落盤 (STOP & FLUSH)" : "開始 134 欄無上限錄製 (START STREAM)"}</button>
+        <button type="button" data-act="${isRec ? "rec-stop" : "rec-start"}" class="${isRec ? "danger" : "primary"}">${isRec ? "停止錄製並落盤 (STOP & FLUSH)" : "開始 148 欄融合錄製 (含 WPM-PRO)"}</button>
       </div>
       <div class="grid-4">
         <button type="button" data-act="rec-opt:auto_record" aria-pressed="${Boolean(rec.auto_record)}">連線自動錄製: ${rec.auto_record ? "開" : "關"}</button>
@@ -752,11 +812,11 @@
       <div class="stack" id="rec-sessions">${sessionsHtml}</div>
     `;
 
-    return bandHtml(6, "無線串口中心、外部橋接與 134 欄錄製", "0x85 CLI // FDCAN // PTY // VOFA+ // CSV")
+    return bandHtml(6, "無線串口中心、外部橋接與 148 欄融合錄製", "0x85 CLI // DUMP // PTY // VOFA+ // 148-CSV")
       + `<div class="panels">
         ${panel(1, "0x85 無線串口終端與 FDCAN 總線監視", "READ ONLY // UTF-8", cliPanel)}
         ${panel(2, "外部工具橋接中心 (VOFA+ / PTY / TCP / PlotJuggler)", "BRIDGE", bridgesPanel)}
-        ${panel(3, "134 欄本機磁碟無上限串流錄製", "UNLIMITED CSV // O(1) RAM", recPanel, true)}
+        ${panel(3, "148 欄本機磁碟無上限融合錄製 (含 WPM-PRO)", "UNLIMITED CSV // O(1) RAM", recPanel, true)}
       </div>`;
   }
 

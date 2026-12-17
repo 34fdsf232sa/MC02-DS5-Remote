@@ -235,6 +235,62 @@ class ProtocolAndKeymapTest(unittest.TestCase):
         self.assertIn("PureTorque", ack_09["detail_message"])
         self.assertIn("legacy_direct", ack_09["detail_message"])
 
+    def test_round1_ground_profiles_and_screening(self):
+        self.assertEqual(len(proto.GROUND_PROFILES), 6)
+        by_id = {p["id"]: p for p in proto.GROUND_PROFILES}
+        self.assertEqual([p["id"] for p in proto.GROUND_PROFILES], ["p0", "p1", "p2", "p3", "p4", "p5"])
+        self.assertEqual(by_id["p0"]["name"], "dry6")
+        self.assertAlmostEqual(by_id["p1"]["torque_scale"], 0.35)
+        self.assertAlmostEqual(by_id["p2"]["start_up_z"], 0.940)
+        self.assertEqual(by_id["p3"]["duration_s"], 8)
+        self.assertAlmostEqual(by_id["p4"]["wheel_limit_nm"], 4.1633)
+        self.assertEqual(by_id["p5"]["standup_mode"], proto.STANDUP_MODE_LQR_HEADLESS)
+
+        # Clean frame -> PASS overall (wpm_sag NA when offline)
+        clean_tlm = proto.TelemetryFrame(
+            loop_hz=500,
+            infer_last_us=61,
+            infer_max_us=85,
+            roll_deg=2.0,
+            pitch_deg=-3.5,
+            q_hip_rad=(0.42, -0.22, 0.43, -0.23),
+            max_motor_temp_c=38,
+        )
+        res_ok = proto.evaluate_screening(clean_tlm, wpm_status=None)
+        self.assertEqual(res_ok["overall"], "PASS")
+        self.assertEqual(res_ok["checks"]["wpm_sag"]["status"], "NA")
+
+        # Warning band: infer=1600, q=0.785, sag=8.0%
+        warn_tlm = proto.TelemetryFrame(
+            loop_hz=500,
+            infer_last_us=1600,
+            infer_max_us=1650,
+            roll_deg=1.0,
+            pitch_deg=2.0,
+            q_hip_rad=(0.785, -0.20, 0.78, -0.20),
+            max_motor_temp_c=40,
+        )
+        res_warn = proto.evaluate_screening(warn_tlm, wpm_status={"max_sag_pct": 8.0})
+        self.assertEqual(res_warn["overall"], "WARN")
+        self.assertEqual(res_warn["checks"]["infer"]["status"], "WARN")
+        self.assertEqual(res_warn["checks"]["hip_q"]["status"], "WARN")
+        self.assertEqual(res_warn["checks"]["wpm_sag"]["status"], "WARN")
+
+        # Hard failure: tilt 15 deg, sym 0.12 rad, temp 52 C, sag 11.2%
+        fail_tlm = proto.TelemetryFrame(
+            loop_hz=450,
+            infer_last_us=2100,
+            infer_max_us=2200,
+            roll_deg=15.0,
+            pitch_deg=1.0,
+            q_hip_rad=(0.60, -0.57, 0.48, -0.20),
+            max_motor_temp_c=52,
+        )
+        res_fail = proto.evaluate_screening(fail_tlm, wpm_status={"max_sag_pct": 11.2})
+        self.assertEqual(res_fail["overall"], "FAIL")
+        for key in ("loop", "infer", "tilt", "pair_diff", "lr_sym", "temp", "wpm_sag"):
+            self.assertEqual(res_fail["checks"][key]["status"], "FAIL")
+
 
 if __name__ == "__main__":
     unittest.main()

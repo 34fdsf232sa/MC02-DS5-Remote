@@ -30,11 +30,17 @@ class KinematicsAndCsvTest(unittest.TestCase):
         self.assertTrue(zero_pose.valid)
         self.assertAlmostEqual(zero_pose.virtual_length_m, 0.2693, delta=0.002)
 
-    def test_134_csv_schema_and_streaming_recorder(self):
-        self.assertEqual(len(SENSOR_COLUMNS), 134)
-        self.assertEqual(len(set(SENSOR_COLUMNS)), 134)
+    def test_148_csv_schema_and_streaming_recorder(self):
+        self.assertEqual(len(SENSOR_COLUMNS), 148)
+        self.assertEqual(len(set(SENSOR_COLUMNS)), 148)
         self.assertEqual(SENSOR_COLUMNS[0], "time_s")
         self.assertEqual(SENSOR_COLUMNS[-1], "event_marker")
+        for col in ("wpm_voltage_v", "wpm_current_a", "wpm_power_w", "wpm_protect_mask", "wpm_sag_pct"):
+            self.assertIn(col, SENSOR_COLUMNS)
+
+        wpm_v_idx = SENSOR_COLUMNS.index("wpm_voltage_v")
+        wpm_mask_idx = SENSOR_COLUMNS.index("wpm_protect_mask")
+        wpm_sag_idx = SENSOR_COLUMNS.index("wpm_sag_pct")
 
         with tempfile.TemporaryDirectory() as tmp:
             rec = SessionRecorder(Path(tmp))
@@ -44,6 +50,25 @@ class KinematicsAndCsvTest(unittest.TestCase):
             rec.append_frame(proto.TelemetryExtFrame(seq=7, battery_v=24.3, standup_mode=1))
             rec.add_marker('STEP, "quoted"')
             rec.append_frame(proto.TelemetryFrame(seq=11, loop_hz=500, motor_online_mask=0x3F))
+
+            # Update WPM-PRO sample before 2nd telemetry row
+            rec.update_wpm(
+                {
+                    "voltage_v": 24.15,
+                    "current_a": 5.2,
+                    "power_w": 125.58,
+                    "energy_mwh": 810.4,
+                    "charge_mah": 33.5,
+                    "board_temp_c": 36.5,
+                    "chip_temp_c": 42.1,
+                    "meter_time_ms": 91234,
+                    "output_on": True,
+                    "protect_bypassed": False,
+                    "protect_mask": 2,
+                    "uptime_ms": 92000,
+                },
+                sag_pct=3.4,
+            )
             rec.append_frame(proto.TelemetryFrame(seq=12, loop_hz=500, motor_online_mask=0x3F))
             rec.flush_and_update_rates()
             rec.stop()
@@ -53,10 +78,14 @@ class KinematicsAndCsvTest(unittest.TestCase):
             with open(csv_path, "r", encoding="utf-8", newline="") as fp:
                 rows = list(csv.reader(fp))
             self.assertEqual(len(rows), 3)  # header + 2 telemetry rows
-            self.assertEqual(len(rows[0]), 134)
-            self.assertEqual(len(rows[1]), 134)
-            self.assertEqual(len(rows[2]), 134)
+            self.assertEqual(len(rows[0]), 148)
+            self.assertEqual(len(rows[1]), 148)
+            self.assertEqual(len(rows[2]), 148)
+            self.assertEqual(rows[1][wpm_v_idx], "")
             self.assertEqual(rows[1][-1], 'STEP, "quoted"')
+            self.assertEqual(rows[2][wpm_v_idx], "24.15")
+            self.assertEqual(rows[2][wpm_mask_idx], "2")
+            self.assertEqual(rows[2][wpm_sag_idx], "3.4")
             self.assertEqual(rows[2][-1], "")
 
             # Path traversal guard

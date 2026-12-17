@@ -18,7 +18,12 @@ from mc02_console.bridges import (
     VofaBridge,
 )
 from mc02_console.cli_stream import CliStreamProcessor, strip_ansi
-from mc02_console.wpm_pro import WpmProPoller, normalize_wpm_url, parse_wpm_payload
+from mc02_console.wpm_pro import (
+    WpmProPoller,
+    discover_wpm_pro,
+    normalize_wpm_url,
+    parse_wpm_payload,
+)
 
 
 class CliAndBridgesTest(unittest.TestCase):
@@ -105,7 +110,7 @@ class CliAndBridgesTest(unittest.TestCase):
 
         asyncio.run(_run())
 
-    def test_wpm_pro_poller_http_get_state(self):
+    def test_wpm_pro_poller_discovery_sag_and_full_schema(self):
         self.assertEqual(normalize_wpm_url("192.168.4.50:8080"), "http://192.168.4.50:8080/api/state")
         with self.assertRaises(ValueError):
             normalize_wpm_url("file:///etc/passwd")
@@ -115,30 +120,43 @@ class CliAndBridgesTest(unittest.TestCase):
         self.assertAlmostEqual(computed["power_w"], 60.0, places=2)
 
         async def _run():
-            sample_body = json.dumps(
-                {
-                    "voltage_v": 24.85,
-                    "current_a": 4.20,
-                    "power_w": 104.37,
-                    "energy_mwh": 1520.5,
-                    "charge_mah": 62.4,
-                    "board_temp_c": 34.2,
-                    "chip_temp_c": 41.8,
-                }
-            ).encode("utf-8")
+            step_idx = 0
+
+            def make_body(voltage: float) -> bytes:
+                return json.dumps(
+                    {
+                        "voltage_v": voltage,
+                        "current_a": 4.20,
+                        "power_w": round(voltage * 4.20, 2),
+                        "energy_mwh": 1520.5,
+                        "charge_mah": 62.4,
+                        "board_temp_c": 34.2,
+                        "chip_temp_c": 41.8,
+                        "meter_time_ms": 55100,
+                        "uptime_ms": 56000,
+                        "output_on": True,
+                        "protect_bypassed": False,
+                        "protect": {"otp": False, "ovp": False, "uvp": True, "ocp": False},
+                        "wifi_mode": "STA",
+                    }
+                ).encode("utf-8")
 
             async def handle_client(reader: asyncio.StreamReader, writer: asyncio.StreamWriter):
+                nonlocal step_idx
                 try:
                     req = await reader.readuntil(b"\r\n\r\n")
                     first = req.split(b"\r\n", 1)[0].decode("ascii", errors="ignore")
                     if "/api/state" in first:
+                        v = 25.0 if step_idx < 2 else 22.5  # 10% sag on later reads
+                        step_idx += 1
+                        body = make_body(v)
                         hdr = (
                             "HTTP/1.1 200 OK\r\n"
                             "Content-Type: application/json\r\n"
-                            f"Content-Length: {len(sample_body)}\r\n"
+                            f"Content-Length: {len(body)}\r\n"
                             "Connection: close\r\n\r\n"
                         ).encode("ascii")
-                        writer.write(hdr + sample_body)
+                        writer.write(hdr + body)
                     else:
                         writer.write(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n")
                     await writer.drain()
@@ -155,29 +173,65 @@ class CliAndBridgesTest(unittest.TestCase):
                 self.assertFalse(ok_bad)
                 self.assertFalse(poller.enabled)
 
+                # Test parallel discovery across dead host + live host
+                discovered = await discover_wpm_pro(hosts=[f"127.0.0.1:{port}"], timeout_s=0.6)
+                self.assertIsNotNone(discovered)
+                d_url, d_sample = discovered
+                self.assertIn("/api/state", d_url)
+                self.assertEqual(d_sample["wifi_mode"], "STA")
+                self.assertEqual(d_sample["protect_mask"], 4)  # uvp bit2
+                self.assertTrue(d_sample["protect_tripped"])
+
                 ok = await poller.start(f"127.0.0.1:{port}", poll_hz=10.0)
                 self.assertTrue(ok)
                 deadline = asyncio.get_running_loop().time() + 2.5
-                while asyncio.get_running_loop().time() < deadline and not poller.connected:
+                while asyncio.get_running_loop().time() < deadline and poller.rx_count < 3:
                     await asyncio.sleep(0.05)
 
                 self.assertTrue(poller.connected)
                 self.assertIsNotNone(poller.sample)
-                self.assertAlmostEqual(poller.sample["voltage_v"], 24.85, places=2)
-                self.assertAlmostEqual(poller.sample["current_a"], 4.20, places=2)
-                self.assertAlmostEqual(poller.sample["power_w"], 104.37, places=2)
-                self.assertAlmostEqual(poller.sample["energy_mwh"], 1520.5, places=1)
-                self.assertAlmostEqual(poller.sample["charge_mah"], 62.4, places=1)
-                self.assertAlmostEqual(poller.sample["board_temp_c"], 34.2, places=1)
-                self.assertAlmostEqual(poller.sample["chip_temp_c"], 41.8, places=1)
-                self.assertGreaterEqual(poller.rx_count, 1)
+                self.assertEqual(poller.sample["meter_time_ms"], 55100)
+                self.assertEqual(poller.sample["output_on"], True)
+                self.assertEqual(poller.sample["protect_mask"], 4)
+                self.assertIsNotNone(poller.max_sag_pct)
+                self.assertGreaterEqual(poller.max_sag_pct, 9.9)
                 self.assertTrue(len(updates) >= 1)
+
+                poller.reset_sag_stats()
+                self.assertEqual(poller.max_sag_pct, 0.0)
             finally:
                 await poller.stop()
                 srv.close()
                 await srv.wait_closed()
 
         asyncio.run(_run())
+
+    def test_cli_rl_dump_json_passive_parser(self):
+        proc = CliStreamProcessor()
+        raw = json.dumps(
+            {
+                "profile": "p2",
+                "profile_default_s": 6,
+                "standup_mode": 0,
+                "last_fault": 7,
+                "rl_fault": 0,
+                "stop_incomplete": True,
+                "disable_tx_fails": 2,
+            }
+        ) + "\r\n"
+        b = raw.encode("utf-8")
+        ev1 = proc.feed_chunk(proto.TerminalChunk(seq=10, data=b[:35]))
+        ev2 = proc.feed_chunk(proto.TerminalChunk(seq=11, data=b[35:]))
+        self.assertEqual(ev1, [])
+        self.assertEqual(len(ev2), 1)
+        self.assertEqual(ev2[0].source, "DUMP")
+        self.assertEqual(ev2[0].level, "FAULT")
+        snap = proc.snapshot_rl_dump()
+        self.assertIsNotNone(snap)
+        self.assertEqual(snap["profile"], "p2")
+        self.assertEqual(snap["profile_default_s"], 6)
+        self.assertTrue(snap["stop_incomplete"])
+        self.assertEqual(snap["disable_tx_fails"], 2)
 
 
 if __name__ == "__main__":

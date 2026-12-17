@@ -61,21 +61,30 @@ _EXT_COLS: Tuple[str, ...] = (
     "blend_weight_pct", "guard_flags", "active_keymap_id", "active_keymap_hash",
 )
 
+_WPM_COLS: Tuple[str, ...] = (
+    "wpm_epoch_ms", "wpm_voltage_v", "wpm_current_a", "wpm_power_w",
+    "wpm_energy_mwh", "wpm_charge_mah", "wpm_board_temp_c", "wpm_chip_temp_c",
+    "wpm_meter_time_ms", "wpm_output_on", "wpm_protect_bypassed",
+    "wpm_protect_mask", "wpm_sag_pct", "wpm_uptime_ms",
+)
+
 _MARKER_COLS: Tuple[str, ...] = ("event_marker",)
 
 SENSOR_COLUMNS: Tuple[str, ...] = (
-    _TELEMETRY_COLS + _BRIDGE_COLS + _KINEMATICS_COLS + _EXT_COLS + _MARKER_COLS
+    _TELEMETRY_COLS + _BRIDGE_COLS + _KINEMATICS_COLS + _EXT_COLS + _WPM_COLS + _MARKER_COLS
 )
 SENSOR_HEADER: str = ",".join(SENSOR_COLUMNS)
 _EMPTY_BRIDGE: str = "," * (len(_BRIDGE_COLS) - 1)
 _EMPTY_EXT: str = "," * (len(_EXT_COLS) - 1)
+_EMPTY_WPM: str = "," * (len(_WPM_COLS) - 1)
 
 assert len(_TELEMETRY_COLS) == 63
 assert len(_BRIDGE_COLS) == 14
 assert len(_KINEMATICS_COLS) == 9
 assert len(_EXT_COLS) == 47
-assert len(SENSOR_COLUMNS) == 134
-assert len(set(SENSOR_COLUMNS)) == 134
+assert len(_WPM_COLS) == 14
+assert len(SENSOR_COLUMNS) == 148
+assert len(set(SENSOR_COLUMNS)) == 148
 
 
 def escape_csv(text: str) -> str:
@@ -104,6 +113,7 @@ class _ActiveSession:
     pico_frames: int = 0
     bridge_row: str = _EMPTY_BRIDGE
     ext_row: str = _EMPTY_EXT
+    wpm_row: str = _EMPTY_WPM
     last_left_pose: Optional[ClosedChainLegPose] = None
     last_right_pose: Optional[ClosedChainLegPose] = None
     last_request: Optional[Tuple[int, int]] = None
@@ -144,6 +154,7 @@ class SessionRecorder:
         self._lock = threading.RLock()
         self._session: Optional[_ActiveSession] = None
         self._cached_rows: Dict[str, Tuple[int, int]] = {}
+        self._latest_wpm_row: str = _EMPTY_WPM
         self.auto_record: bool = False
         self.record_sim: bool = False
         self.slim_log_only: bool = False
@@ -202,6 +213,7 @@ class SessionRecorder:
                 log_path=log_path,
                 csv_fp=csv_fp,
                 log_fp=log_fp,
+                wpm_row=self._latest_wpm_row,
             )
             self.last_marker = ""
             self.error = ""
@@ -279,6 +291,45 @@ class SessionRecorder:
             if self._session is not None:
                 self._session.last_left_pose = left
                 self._session.last_right_pose = right
+
+    def update_wpm(
+        self, sample: Optional[Dict[str, Any]], sag_pct: Optional[float] = None
+    ) -> None:
+        with self._lock:
+            if not sample:
+                row_str = _EMPTY_WPM
+            else:
+                epoch_ms = int(time.time() * 1000)
+
+                def _b(v: Any) -> Optional[int]:
+                    if v is None:
+                        return None
+                    return 1 if v else 0
+
+                def _f(k: str, digits: int) -> Optional[float]:
+                    v = sample.get(k)
+                    return round(float(v), digits) if isinstance(v, (int, float)) else None
+
+                vals: List[Optional[Any]] = [
+                    epoch_ms,
+                    _f("voltage_v", 3),
+                    _f("current_a", 3),
+                    _f("power_w", 3),
+                    _f("energy_mwh", 3),
+                    _f("charge_mah", 3),
+                    _f("board_temp_c", 2),
+                    _f("chip_temp_c", 2),
+                    sample.get("meter_time_ms"),
+                    _b(sample.get("output_on")),
+                    _b(sample.get("protect_bypassed")),
+                    sample.get("protect_mask"),
+                    round(float(sag_pct), 2) if isinstance(sag_pct, (int, float)) else None,
+                    sample.get("uptime_ms"),
+                ]
+                row_str = _fmt_vals(vals)
+            self._latest_wpm_row = row_str
+            if self._session is not None:
+                self._session.wpm_row = row_str
 
     def record_request(self, seq: int, cmd_id: int, label: str) -> None:
         with self._lock:
@@ -376,7 +427,7 @@ class SessionRecorder:
                     marker_text = escape_csv(s.pending_marker) if s.pending_marker else ""
                     s.pending_marker = None
                     row = (
-                        f"{_fmt_vals(t_vals)},{s.bridge_row},{_fmt_vals(k_vals)},{s.ext_row},{marker_text}\n"
+                        f"{_fmt_vals(t_vals)},{s.bridge_row},{_fmt_vals(k_vals)},{s.ext_row},{s.wpm_row},{marker_text}\n"
                     )
                     s.csv_fp.write(row)
                     s.samples += 1

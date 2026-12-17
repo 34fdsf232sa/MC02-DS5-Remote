@@ -13,7 +13,8 @@
    - 核心幀：`0x82` (84B, 50 Hz)、`0x83` (24B ACK + `detail_u32` 解碼 + RTT)、`0x84` (36B Bridge Status)、`0x85` (64B 無線串口終端流)、`0x87` (64B Pico 鍵位回傳)；`0x86` (96B TelemetryExt) 作為可選擴展幀自動兼容（在僅輸出 `0x81..0x85` 的 `MC02-Infantry v6.3` 下無縫運作，不依賴 `0x86`）。
    - 純被動總線監控（不主動發輪詢幀、不在前端設置安全閘攔截），剔除 `0x02..0x08` 已棄用舊校準指令。
    - 支援策略與橋接快捷控制：`0x01` 急停（全域 `Space` 快捷鍵 3 連發）、`0x09` 模型 (`kChassisOnly`/`kFullVehicle` 均為 145D 5×29D) / MIT / 路徑 bits `0..3`、`0x0A` 力矩縮放、`0x0B` 遙控限幅、`0x0C` 解鎖/上鎖（含 `0x100` IMU 離線 / `0x200` 停機未完成解碼）、`0x0D` 定時試運行（含 `3s`/`6s`/`8s` 檔位與 `detail_u32` 診斷）、`0x0E` M7 推論基準測試、`0x0F` 起身模式 `0..4` (`RlUnifiedHeadless`/`LqrHeadless`/`RlUnifiedFull`/`LqrToRlFull`/`LegacyDirect`) 與雲台保持、`0x10`/`0x11` (v6.3 MCU 保留)、`0x20..0x22` Pico 燈條震動/MAC 白名單、`0x23` (`arg_u8=0xB0`) Pico BOOTSEL 刷機模式、`0x24` Pico 本地鍵位讀取。
-   - 選配 **WPM-PRO 無線功率計主機側只讀遙測**：透過 `--wpm-url` 或頁面 `01 LINK` 輪詢 `HTTP GET /api/state` 取得 `voltage_v` / `current_a` / `power_w` / `energy_mwh` / `charge_mah` / `board_temp_c` / `chip_temp_c`（亦可同步轉發至 PlotJuggler）。
+   - 選配 **WPM-PRO-V2 無線功率計主機側只讀遙測**：支援 STA IP (`192.168.4.100..107`) 與 AP (`192.168.4.1`) 平行自動掃描（`--wpm-auto` / `--wpm-url auto`），嚴格零代理（`ProxyHandler({})`）、`timeout <= 1.5s`、`HTTP GET /api/state`，讀取 `voltage_v` / `current_a` / `power_w` / `energy_mwh` / `charge_mah` / `board_temp_c` / `chip_temp_c` / `meter_time_ms` / `output_on` / `protect_bypassed` / `protect:{otp,ovp,uvp,ocp}` / `wifi_mode` / `uptime_ms` 及匯流排壓降 (`sag_pct`)。
+   - **Round 1 地面自主起立安全檔位 (`p0..p5`)、8 項即時篩查與 `0x85 rl dump` 解析**：於 `05 POLICY` 內建 `p0 (dry6)` .. `p5 (lqr8_safe)` 安全配置預載、`490..510 Hz` / `<1500|<2000 us` / `<14°` / `|q|<0.78(0.80)` / `(-1.14,+1.04)` / `<0.08 sym` / `<50°C` / `<10% WPM sag` 篩查看板，並被動解析 `0x85` 串口流中的 `rl dump` JSON。
 3. **無線串口中心 (`0x85`) 與外部生態橋接**：
    - 即時終端機、ANSI 剝離、UTF-8 跨分片拼接、`seq` 斷片重同步追蹤、關鍵字搜尋與等級高亮、`FDCAN1/2/3` (`TEC/REC/LEC/BO/EP/EW`) 卡片即時解析、純文字日誌匯出。
    - **TCP 原始串口透傳**（預設 `:14551`）
@@ -24,7 +25,7 @@
    - WebGL 1.0 渲染 `android_app/app/src/main/assets/chassis/{binding.json,cad.mesh}`（含 `VOID`/`PAPER` 雙主題切換與僅 UI 的 `Display Tare` 姿態歸零），WebGL 不可用時自動降級為 2D 投影線框。
    - Tek 1-2-5 多通道示波器（`Float32Array` 環形緩衝、一階 EMA 低通濾波、Freeze/Follow、游標量測與 `CUR/MIN/MAX/AVG/STD` 統計）。
    - DualSense 6 軸曲率 + 12 路數位抓包重綁 + 5 組戰隊預設 (`MC02` / `躍鹿` / `華南虎` / `交龍` / `港科大`) + JSON 互通匯入匯出。
-   - O(1) 記憶體直寫 134 欄 CSV 與 `.log` 至 `pc_console/recordings/`，支援 `+M1..+M4` 打點與 100 MB 自動切檔。
+   - O(1) 記憶體直寫 **148 欄融合 CSV**（134 欄底盤/手把/運動學 + 14 欄 WPM-PRO 功率計同步欄位）與 `.log` 至 `pc_console/recordings/`，支援 `+M1..+M4` 打點與 100 MB 自動切檔。
 
 ---
 
@@ -50,6 +51,15 @@
      ```bash
      ./pc_console/start_ubuntu.sh --mode demo --enable-vofa --enable-tcp-cli
      ```
+   - **Pico 2 W SoftAP Wi-Fi 穩定性調優（Ubuntu 22.04 NUC，對應 `MC02-Infantry tools/nuc_connect_pico_wifi.sh`）**：關閉網卡省電斷流並保留主預設閘道不外流：
+     ```bash
+     ./pc_console/start_ubuntu.sh --configure-pico-wifi MC02-RL-XXXX
+     # 等同執行：
+     # nmcli con modify "$CON_NAME" connection.interface-name "$IFACE" \
+     #   connection.autoconnect-priority 100 802-11-wireless.powersave 2 \
+     #   ipv4.never-default yes ipv6.method ignore
+     ```
+   - 若搭配 Pico SoftAP 上的 WPM-PRO-V2 功率計，可附加 `--wpm-auto` 自動掃描 `192.168.4.100..107` 與 `192.168.4.1`。
 2. **遠端筆電開啟網頁控制台**：
    - 同區域網路（或已連至 NUC 所在網段）直接在筆電瀏覽器開啟：`http://<NUC-IP>:8765`。
    - 或透過安全 SSH 埠轉發（無需開放外部防火牆）：
@@ -113,6 +123,7 @@ python -m mc02_console [選項]
   --enable-vofa             啟用 VOFA+ TCP 伺服器 (:14552)
   --vofa-proto justfloat|firewater
   --plotjuggler host:port   啟用 PlotJuggler UDP JSON 推流
-  --wpm-url URL             選配 WPM-PRO 功率計 HTTP /api/state 位址
+  --wpm-url URL             選配 WPM-PRO-V2 HTTP /api/state 位址（或 'auto'）
+  --wpm-auto                自動平行掃描 192.168.4.100..107 與 192.168.4.1
   --wpm-hz 2.0              WPM-PRO 輪詢頻率 Hz (預設 2.0)
 ```

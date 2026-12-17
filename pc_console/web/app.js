@@ -33,6 +33,9 @@
     bridge: null,
     presets: [],
     standupModes: [],
+    groundProfiles: [],
+    screeningThresholds: {},
+    rlDump: null,
     serialPorts: [],
     wpm: null,
     wpmUrlInput: "",
@@ -254,7 +257,18 @@
     if (btn) btn.setAttribute("aria-pressed", String(state.scope.follow));
   }
 
+  function formatRlDumpHtml(d) {
+    if (!d) return `<small>尚未收到 0x85 <code>rl dump</code> JSON 快照</small>`;
+    const esc = window.MC02Ui.esc;
+    return `<div class="between"><strong>rl dump // ${esc(d.profile ?? "--")} (${esc(d.profile_default_s ?? "--")}s)</strong><small>${esc(d.updated_at || "")}</small></div>
+      <div class="mono">standup_mode=${esc(d.standup_mode ?? "--")} | last_fault=${esc(d.last_fault ?? "--")} | rl_fault=${esc(d.rl_fault ?? "--")} | stop_incomplete=${d.stop_incomplete ? "TRUE" : "false"} | disable_tx_fails=${esc(d.disable_tx_fails ?? 0)}</div>`;
+  }
+
   function renderCliTerminal() {
+    const dumpBox = $("cli-rl-dump");
+    if (dumpBox) {
+      dumpBox.innerHTML = formatRlDumpHtml(state.rlDump);
+    }
     const busWrap = $("cli-buses");
     if (busWrap) {
       if (!state.cliBuses.length) {
@@ -277,6 +291,7 @@
       const filtered = state.cliEvents.filter((ev) => {
         if (flt === "CLI" && ev.source !== "CLI") return false;
         if (flt === "CAN" && ev.source !== "CAN") return false;
+        if (flt === "DUMP" && ev.source !== "DUMP") return false;
         if (flt === "ACK" && ev.source !== "ACK" && ev.source !== "REQ") return false;
         if (flt === "WARN" && ev.level === "INFO") return false;
         if (q && !ev.text.toLowerCase().includes(q) && !ev.source.toLowerCase().includes(q)) return false;
@@ -403,16 +418,30 @@
       put("wpm-v", fmtW(ws.voltage_v, "V", 2));
       put("wpm-i", fmtW(ws.current_a, "A", 2));
       put("wpm-p", fmtW(ws.power_w, "W", 1));
+      const sagEl = $("wpm-sag");
+      if (sagEl) {
+        const sagCur = wpm.sag_pct;
+        const sagMax = wpm.max_sag_pct;
+        sagEl.textContent = sagMax != null ? `${Number(sagCur ?? sagMax).toFixed(1)}% (max ${Number(sagMax).toFixed(1)}%)` : "-- %";
+        sagEl.className = sagMax == null ? "" : (sagMax >= 10.0 ? "failText" : sagMax >= 7.0 ? "warnText" : "passText");
+      }
       put("wpm-e", fmtW(ws.energy_mwh, "mWh", 1));
       put("wpm-q", fmtW(ws.charge_mah, "mAh", 1));
-      put("wpm-tb", fmtW(ws.board_temp_c, "C", 1));
-      put("wpm-tc", fmtW(ws.chip_temp_c, "C", 1));
-      put("wpm-err", wpm.last_error || (wpm.connected ? "WPM-PRO GET /api/state 正常" : "待命 (僅支援 HTTP/HTTPS GET /api/state)"));
+      const tempsTxt = (ws.board_temp_c != null || ws.chip_temp_c != null)
+        ? `${ws.board_temp_c != null ? Number(ws.board_temp_c).toFixed(1) : "--"} / ${ws.chip_temp_c != null ? Number(ws.chip_temp_c).toFixed(1) : "--"} C`
+        : "-- / -- C";
+      put("wpm-temps", tempsTxt);
+      const prot = ws.protect || {};
+      const tripped = ["otp", "ovp", "uvp", "ocp"].filter((k) => prot[k]).map((k) => k.toUpperCase());
+      put("wpm-meta", ws.voltage_v != null
+        ? `OUT:${ws.output_on === false ? "OFF" : "ON"} | BYPASS:${ws.protect_bypassed ? "YES" : "NO"} | PROT:${tripped.length ? tripped.join("+") : "OK"} | WiFi:${ws.wifi_mode || "--"} | meter:${ws.meter_time_ms ?? "--"}ms`
+        : "尚未取得 WPM-PRO 狀態");
+      put("wpm-err", wpm.last_error || (wpm.discovering ? "正在掃描 192.168.4.100..107 & 192.168.4.1..." : (wpm.connected ? "WPM-PRO GET /api/state 正常" : "待命 (零代理 GET /api/state)")));
       put("wpm-cnt", `RX ${wpm.rx_count || 0} / ERR ${wpm.error_count || 0}`);
       const wBadge = $("wpm-badge");
       if (wBadge) {
-        wBadge.textContent = wpm.connected ? "LIVE" : (wpm.enabled ? (wpm.stale ? "STALE" : "POLLING") : "STOPPED");
-        wBadge.className = "badge " + (wpm.connected ? "" : (wpm.enabled ? "warn" : "outline"));
+        wBadge.textContent = wpm.discovering ? "SCANNING" : (wpm.connected ? "LIVE" : (wpm.enabled ? (wpm.stale ? "STALE" : "POLLING") : "STOPPED"));
+        wBadge.className = "badge " + (wpm.connected ? "" : ((wpm.enabled || wpm.discovering) ? "warn" : "outline"));
       }
     } else if (state.tab === 1) {
       window.MC02Keymap.drawDs5Radar($("ds5-radar"), br, state.palette);
@@ -447,7 +476,7 @@
         put("leg-w-" + s, tlm ? `${tlm.dq_wheel_rad_s[s].toFixed(1)} r/s | ${tlm.tau_wheel_nm[s].toFixed(2)} Nm` : "--");
 
         const bad = diff <= -1.16 || diff >= 1.06;
-        const warn = diff <= -1.06 || diff >= 0.96;
+        const warn = diff <= -1.14 || diff >= 1.04;
         const gTxt = $("guard-txt-" + s);
         if (gTxt) {
           gTxt.textContent = `${bad ? "LIMIT / " : ""}${diff.toFixed(3)} rad (${(diff * 57.2958).toFixed(1)}°)`;
@@ -468,12 +497,18 @@
       });
 
       const maxQ = tlm ? Math.max(...tlm.q_hip_rad.map((v) => Math.abs(v))) : null;
+      const lrSym = tlm ? Math.max(Math.abs(tlm.q_hip_rad[0] - tlm.q_hip_rad[2]), Math.abs(tlm.q_hip_rad[1] - tlm.q_hip_rad[3])) : null;
       const maxTauH = tlm ? Math.max(...tlm.tau_hip_nm.map((v) => Math.abs(v))) : null;
       const maxTauW = tlm ? Math.max(...tlm.tau_wheel_nm.map((v) => Math.abs(v))) : null;
       const maxQEl = $("pose-maxq");
       if (maxQEl) {
         maxQEl.textContent = maxQ !== null ? `${maxQ.toFixed(3)} rad` : "--";
-        maxQEl.className = maxQ === null ? "" : (maxQ >= 0.80 ? "failText" : maxQ >= 0.70 ? "warnText" : "passText");
+        maxQEl.className = maxQ === null ? "" : (maxQ >= 0.80 ? "failText" : maxQ >= 0.78 ? "warnText" : "passText");
+      }
+      const symEl = $("pose-sym");
+      if (symEl) {
+        symEl.textContent = lrSym !== null ? `${lrSym.toFixed(3)} rad` : "--";
+        symEl.className = lrSym === null ? "" : (lrSym >= 0.08 ? "failText" : lrSym >= 0.06 ? "warnText" : "passText");
       }
       const maxTauHEl = $("pose-tauhip");
       if (maxTauHEl) {
@@ -603,6 +638,54 @@
         g.fillStyle = lastUs < 500 ? state.palette.pass : lastUs < 1200 ? state.palette.caution : state.palette.fault;
         g.fillRect(0, 0, dwtBar.width * frac, dwtBar.height);
       }
+
+      // Round 1 8-item live screening board & passive rl dump
+      const dumpPanel = $("pol-rl-dump");
+      if (dumpPanel) dumpPanel.innerHTML = formatRlDumpHtml(state.rlDump);
+
+      const wpmObj = state.wpm || st.wpm_pro || {};
+      const wpmSag = wpmObj.max_sag_pct ?? wpmObj.sag_pct;
+      const scrRows = [];
+      if (tlm) {
+        const lHz = Number(tlm.loop_hz || 0);
+        scrRows.push([`${lHz} Hz`, lHz >= 490 && lHz <= 510 ? "PASS" : (lHz >= 470 && lHz <= 530 ? "WARN" : "FAIL")]);
+        const iPeak = Math.max(Number(tlm.infer_last_us || 0), Number(tlm.infer_max_us || 0));
+        scrRows.push([`${tlm.infer_last_us}/${tlm.infer_max_us} us`, iPeak >= 2000 ? "FAIL" : iPeak >= 1500 ? "WARN" : "PASS"]);
+        const tiltD = Math.max(Math.abs(tlm.roll_deg || 0), Math.abs(tlm.pitch_deg || 0));
+        scrRows.push([`${tiltD.toFixed(1)}°`, tiltD >= 14.0 ? "FAIL" : tiltD >= 11.0 ? "WARN" : "PASS"]);
+        const mQ = Math.max(...tlm.q_hip_rad.map((v) => Math.abs(v)));
+        scrRows.push([`${mQ.toFixed(3)} rad`, mQ >= 0.80 ? "FAIL" : mQ >= 0.78 ? "WARN" : "PASS"]);
+        const dL = tlm.q_hip_rad[0] - tlm.q_hip_rad[1];
+        const dR = tlm.q_hip_rad[2] - tlm.q_hip_rad[3];
+        const dFail = dL <= -1.16 || dL >= 1.06 || dR <= -1.16 || dR >= 1.06;
+        const dWarn = dL <= -1.14 || dL >= 1.04 || dR <= -1.14 || dR >= 1.04;
+        scrRows.push([`${dL.toFixed(2)} / ${dR.toFixed(2)}`, dFail ? "FAIL" : dWarn ? "WARN" : "PASS"]);
+        const sym = Math.max(Math.abs(tlm.q_hip_rad[0] - tlm.q_hip_rad[2]), Math.abs(tlm.q_hip_rad[1] - tlm.q_hip_rad[3]));
+        scrRows.push([`${sym.toFixed(3)} rad`, sym >= 0.08 ? "FAIL" : sym >= 0.06 ? "WARN" : "PASS"]);
+        const tmpC = Number(tlm.max_motor_temp_c || 0);
+        scrRows.push([`${tmpC} °C`, tmpC >= 50 ? "FAIL" : tmpC >= 45 ? "WARN" : "PASS"]);
+      } else {
+        for (let i = 0; i < 7; i++) scrRows.push(["--", "NA"]);
+      }
+      scrRows.push([
+        wpmSag != null ? `${Number(wpmSag).toFixed(1)}%` : "--",
+        wpmSag == null ? "NA" : (wpmSag >= 10.0 ? "FAIL" : wpmSag >= 7.0 ? "WARN" : "PASS"),
+      ]);
+      scrRows.forEach(([val, res], i) => {
+        put("scr-v-" + i, val);
+        const sb = $("scr-b-" + i);
+        if (sb) {
+          sb.textContent = res;
+          sb.className = "badge " + (res === "PASS" ? "" : res === "WARN" ? "warn" : res === "FAIL" ? "fail" : "outline");
+        }
+      });
+      const ov = $("scr-overall");
+      if (ov) {
+        const activeRes = scrRows.map((r) => r[1]).filter((s) => s !== "NA");
+        const ovSt = !activeRes.length ? "WAIT" : activeRes.includes("FAIL") ? "FAIL" : activeRes.includes("WARN") ? "WARN" : "PASS";
+        ov.textContent = ovSt;
+        ov.className = "badge " + (ovSt === "PASS" ? "" : ovSt === "WARN" ? "warn" : ovSt === "FAIL" ? "fail" : "outline");
+      }
     } else if (state.tab === 5) {
       const rec = st.recorder || {};
       put("rc-elapsed", window.MC02Ui.fmtClockMs(rec.elapsed_ms));
@@ -627,6 +710,9 @@
       state.bridge = msg.bridge;
       state.presets = msg.presets || [];
       state.standupModes = msg.standup_modes || [];
+      state.groundProfiles = msg.ground_profiles || [];
+      state.screeningThresholds = msg.screening_thresholds || {};
+      state.rlDump = msg.rl_dump || msg.status?.rl_dump || null;
       state.serialPorts = msg.serial_ports || [];
       state.wpm = msg.wpm_pro || state.status.wpm_pro || null;
       if (state.wpm?.url && !state.wpmUrlInput) state.wpmUrlInput = state.wpm.url;
@@ -665,6 +751,11 @@
     } else if (type === "wpm") {
       state.wpm = msg.data || null;
       if (state.wpm && state.status) state.status.wpm_pro = state.wpm;
+      if (state.wpm?.url && !state.wpmUrlInput) {
+        state.wpmUrlInput = state.wpm.url;
+        const inp = $("inp-wpm-url");
+        if (inp && document.activeElement !== inp) inp.value = state.wpm.url;
+      }
     } else if (type === "bridge") {
       state.bridge = msg.data;
       if (state.captureActionIdx >= 0 && msg.data && msg.data.buttons) {
@@ -681,6 +772,7 @@
         if (state.cliEvents.length > 2000) state.cliEvents.splice(0, state.cliEvents.length - 2000);
       }
       if (Array.isArray(msg.buses)) state.cliBuses = msg.buses;
+      if (msg.rl_dump !== undefined) state.rlDump = msg.rl_dump;
       if (state.status) state.status.cli_stats = msg.stats || state.status.cli_stats;
       if (state.tab === 5) renderCliTerminal();
     } else if (type === "cli_reset") {
@@ -721,7 +813,19 @@
       const prevMode = prev.link_mode;
       const prevConn = prev.link_connected;
       state.status = next;
-      if (state.tab === 0 && (prevMode !== next.link_mode || prevConn !== next.link_connected || prev.link_message !== next.link_message || Boolean(prev.wpm_pro?.enabled) !== Boolean(next.wpm_pro?.enabled))) {
+      if (next.wpm_pro) {
+        state.wpm = next.wpm_pro;
+        if (next.wpm_pro.url && (!state.wpmUrlInput || next.wpm_pro.connected)) {
+          state.wpmUrlInput = next.wpm_pro.url;
+        }
+      }
+      if (state.tab === 0 && (
+        prevMode !== next.link_mode
+        || prevConn !== next.link_connected
+        || prev.link_message !== next.link_message
+        || Boolean(prev.wpm_pro?.enabled) !== Boolean(next.wpm_pro?.enabled)
+        || Boolean(prev.wpm_pro?.discovering) !== Boolean(next.wpm_pro?.discovering)
+      )) {
         const activeTag = document.activeElement?.tagName;
         if (activeTag !== "INPUT" && activeTag !== "SELECT") {
           renderActiveTab(true);
@@ -854,6 +958,15 @@
         });
         return;
       }
+      case "wpm-discover":
+        state.wpmHzInput = Number($("inp-wpm-hz")?.value || state.wpmHzInput || 2);
+        sendWs({ type: "wpm_discover", hz: state.wpmHzInput });
+        showAckBanner("正在平行掃描 192.168.4.100..107 與 192.168.4.1 (/api/state)...", true);
+        return;
+      case "wpm-reset-sag":
+        sendWs({ type: "wpm_reset_sag" });
+        showAckBanner("已重置 WPM-PRO 匯流排壓降峰值基準", true);
+        return;
       case "km-preset": {
         const found = state.presets.find((p) => p.presetId === Number(arg));
         if (found) {
@@ -1041,6 +1154,19 @@
         const durEl = $("tr-dur");
         if (durEl) durEl.value = String(Number(arg) || 3000);
         showAckBanner(`已填入定時試運行時長 ${Number(arg) || 3000} ms`, true);
+        return;
+      }
+      case "pol-profile": {
+        const prof = state.groundProfiles.find((p) => p.id === arg);
+        if (prof) {
+          state.uiStandupMode = prof.standup_mode;
+          state.uiRouteMode = prof.standup_mode === 1 ? "lqr" : "unified";
+          state.uiTorquePct = Math.round(Number(prof.torque_scale || 0) * 100);
+          renderActiveTab(true);
+          const durEl = $("tr-dur");
+          if (durEl) durEl.value = String((prof.duration_s || 6) * 1000);
+          showAckBanner(`已預載 ${prof.id} (${prof.name}: ${prof.duration_s}s, scale=${prof.torque_scale}); 電機上限請於串口執行 rl profile ${prof.id}`, true);
+        }
         return;
       }
       case "pol-arm":

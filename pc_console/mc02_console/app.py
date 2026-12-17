@@ -59,6 +59,7 @@ class Mc02ConsoleApp:
         plotjuggler_target: Optional[Tuple[str, int]] = None,
         wpm_url: str = "",
         wpm_hz: float = 2.0,
+        wpm_auto: bool = False,
     ) -> None:
         self.web_dir = Path(web_dir)
         self.assets_dir = Path(assets_dir) if assets_dir else None
@@ -81,6 +82,7 @@ class Mc02ConsoleApp:
         self._init_pj_target = plotjuggler_target
         self._init_wpm_url = (wpm_url or "").strip()
         self._init_wpm_hz = float(wpm_hz)
+        self._init_wpm_auto = bool(wpm_auto) or (self._init_wpm_url.lower() == "auto")
 
         self.parser = proto.StreamFrameParser()
         self.cli = CliStreamProcessor()
@@ -150,7 +152,9 @@ class Mc02ConsoleApp:
             )
         if self._init_pj_target is not None:
             self.pj_bridge.start(self._init_pj_target[0], self._init_pj_target[1])
-        if self._init_wpm_url:
+        if self._init_wpm_auto:
+            asyncio.create_task(self.wpm_poller.discover_and_start(poll_hz=self._init_wpm_hz))
+        elif self._init_wpm_url:
             await self.wpm_poller.start(self._init_wpm_url, self._init_wpm_hz)
 
         self._bg_task = asyncio.create_task(self._maintenance_loop())
@@ -495,6 +499,7 @@ class Mc02ConsoleApp:
                 "bytes": self.cli.total_bytes,
                 "seq_gaps": self.cli.seq_gaps,
                 "buses": self.cli.snapshot_buses(),
+                "rl_dump": self.cli.snapshot_rl_dump(),
             },
             "recorder": self.recorder.state_dict(),
             "bridges": {
@@ -507,6 +512,7 @@ class Mc02ConsoleApp:
         }
 
     def _on_wpm_update(self, snapshot: Dict[str, Any]) -> None:
+        self.recorder.update_wpm(snapshot.get("sample"), snapshot.get("sag_pct"))
         self.server.broadcast_json({"type": "wpm", "data": snapshot}, droppable=True)
 
     def _broadcast_status(self) -> None:
@@ -524,6 +530,7 @@ class Mc02ConsoleApp:
                             "type": "cli",
                             "events": batch,
                             "buses": self.cli.snapshot_buses(),
+                            "rl_dump": self.cli.snapshot_rl_dump(),
                             "stats": {
                                 "chunks": self.cli.total_chunks,
                                 "lines": self.cli.total_lines,
@@ -582,6 +589,9 @@ class Mc02ConsoleApp:
                 {"id": mid, "code": code, "label": lbl, "desc": desc}
                 for mid, code, lbl, desc in proto.STANDUP_MODES
             ],
+            "ground_profiles": list(proto.GROUND_PROFILES),
+            "screening_thresholds": dict(proto.SCREENING_THRESHOLDS),
+            "rl_dump": self.cli.snapshot_rl_dump(),
             "v63_specs": {
                 "obs_dim": proto.OBS_DIM_V63,
                 "obs_stack": proto.OBS_STACK_V63,
@@ -715,6 +725,21 @@ class Mc02ConsoleApp:
                 )
             else:
                 await self.wpm_poller.stop()
+            self._broadcast_status()
+            return
+        if mtype == "wpm_discover":
+            hz_val = float(msg.get("hz", 2.0) or 2.0)
+            found_url = await self.wpm_poller.discover_and_start(poll_hz=hz_val)
+            ev = self.cli.add_event(
+                "SYS",
+                f"WPM-PRO 自動掃描完成: {found_url}" if found_url else self.wpm_poller.last_error,
+                level="INFO" if found_url else "WARN",
+            )
+            self._cli_batch.append(ev.to_dict())
+            self._broadcast_status()
+            return
+        if mtype == "wpm_reset_sag":
+            self.wpm_poller.reset_sag_stats()
             self._broadcast_status()
 
     async def _configure_bridge(self, msg: Dict[str, Any]) -> None:

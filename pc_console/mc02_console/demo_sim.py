@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import math
 import time
 from typing import Callable, List, Optional
@@ -88,6 +89,17 @@ class DemoSimulator:
         elif kind == "rl_profile":
             self.emit_cli_line("[MC02] rl profile p2 -> standup=RlUnifiedFull model=kFullVehicle(145D) torque=60%\r\n")
             self.emit_cli_line("[MC02] rl status -> mode=0 fault=0 imu=1 hips=0x0F wheels=0x03 q_lim=0.80 tau=18.0/4.1633Nm\r\n")
+        elif kind == "rl_dump":
+            dump_obj = {
+                "profile": "p2",
+                "profile_default_s": 6,
+                "standup_mode": self.standup_mode,
+                "last_fault": 0,
+                "rl_fault": 0,
+                "stop_incomplete": False,
+                "disable_tx_fails": 0,
+            }
+            self.emit_cli_line(json.dumps(dump_obj, separators=(",", ":")) + "\r\n")
         else:
             self.emit_cli_line("[FAULT] IMU gyro variance exceeded guard threshold during bench disturbance\r\n")
 

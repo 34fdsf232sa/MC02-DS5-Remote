@@ -73,8 +73,9 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--vofa-port", type=int, default=14552, help="VOFA+ TCP server port (default: 14552)")
     p.add_argument("--vofa-proto", choices=["justfloat", "firewater"], default="justfloat", help="VOFA+ stream protocol")
     p.add_argument("--plotjuggler", default="", help="Stream PlotJuggler UDP JSON to host:port (e.g. 127.0.0.1:9870)")
-    p.add_argument("--wpm-url", default="", help="Optional WPM-PRO HTTP /api/state endpoint URL")
+    p.add_argument("--wpm-url", default="", help="Optional WPM-PRO HTTP /api/state endpoint URL (or 'auto')")
     p.add_argument("--wpm-hz", type=float, default=2.0, help="WPM-PRO HTTP polling rate in Hz (default: 2.0)")
+    p.add_argument("--wpm-auto", action="store_true", help="Auto-discover WPM-PRO-V2 on 192.168.4.100..107 & 192.168.4.1")
     p.add_argument("--data-dir", default="", help="Directory for recordings/ and logs/ (default: pc_console/)")
     return p
 
@@ -110,6 +111,7 @@ async def _run(args: argparse.Namespace) -> int:
         plotjuggler_target=pj_target,
         wpm_url=args.wpm_url,
         wpm_hz=args.wpm_hz,
+        wpm_auto=args.wpm_auto,
     )
 
     stop_event = asyncio.Event()
@@ -144,6 +146,8 @@ async def _run(args: argparse.Namespace) -> int:
         print(f" PlotJuggler  : udp://{app.pj_bridge.host}:{app.pj_bridge.port}")
     if app.wpm_poller.enabled:
         print(f" WPM-PRO HTTP : {app.wpm_poller.url} ({app.wpm_poller.poll_hz:.1f} Hz)")
+    elif app._init_wpm_auto:
+        print(f" WPM-PRO HTTP : auto-discovering 192.168.4.100..107 / 192.168.4.1 ({app._init_wpm_hz:.1f} Hz)")
     print(" Press Ctrl+C to stop.")
     print("=" * 68, flush=True)
 

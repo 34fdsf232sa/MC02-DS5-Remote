@@ -12,7 +12,8 @@ param(
     [switch]$Vofa,
     [string]$VofaProto = "justfloat",
     [string]$PlotJuggler = "",
-    [string]$WpmUrl = ""
+    [string]$WpmUrl = "",
+    [switch]$WpmAuto
 )
 
 $ErrorActionPreference = "Stop"
@@ -45,6 +46,7 @@ if ($TcpCli) { $argsList += "--enable-tcp-cli" }
 if ($Vofa) { $argsList += @("--enable-vofa", "--vofa-proto", $VofaProto) }
 if ($PlotJuggler) { $argsList += @("--plotjuggler", $PlotJuggler) }
 if ($WpmUrl) { $argsList += @("--wpm-url", $WpmUrl) }
+if ($WpmAuto) { $argsList += "--wpm-auto" }
 
 if ($pyCmd.Length -gt 1) {
     & $pyCmd[0] $pyCmd[1] @argsList

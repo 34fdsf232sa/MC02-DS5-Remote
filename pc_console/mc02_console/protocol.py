@@ -395,6 +395,99 @@ STANDUP_MODES: Tuple[Tuple[int, str, str, str], ...] = (
     (4, "legacy_direct", "Legacy Direct", "直入 RL 舊版路徑（跳過站起階段機）"),
 )
 
+# Round 1 6s/8s ground self-standup safe profiles (MC02-Infantry p0..p5)
+GROUND_PROFILES: Tuple[Dict[str, object], ...] = (
+    {
+        "id": "p0",
+        "name": "dry6",
+        "standup_mode": STANDUP_MODE_RL_UNIFIED_HEADLESS,
+        "standup_label": "rl_headless",
+        "torque_scale": 0.0,
+        "hip_limit_nm": 0.0,
+        "wheel_limit_nm": 0.0,
+        "start_up_z": None,
+        "run_up_z": None,
+        "duration_s": 6,
+    },
+    {
+        "id": "p1",
+        "name": "probe6",
+        "standup_mode": STANDUP_MODE_RL_UNIFIED_HEADLESS,
+        "standup_label": "rl_headless",
+        "torque_scale": 0.35,
+        "hip_limit_nm": 10.0,
+        "wheel_limit_nm": 1.5,
+        "start_up_z": None,
+        "run_up_z": None,
+        "duration_s": 6,
+    },
+    {
+        "id": "p2",
+        "name": "stand6_safe",
+        "standup_mode": STANDUP_MODE_RL_UNIFIED_HEADLESS,
+        "standup_label": "rl_headless",
+        "torque_scale": 1.0,
+        "hip_limit_nm": 12.5,
+        "wheel_limit_nm": 3.0,
+        "start_up_z": 0.940,
+        "run_up_z": 0.800,
+        "duration_s": 6,
+    },
+    {
+        "id": "p3",
+        "name": "stand8_std",
+        "standup_mode": STANDUP_MODE_RL_UNIFIED_HEADLESS,
+        "standup_label": "rl_headless",
+        "torque_scale": 1.0,
+        "hip_limit_nm": 15.5,
+        "wheel_limit_nm": 3.8,
+        "start_up_z": 0.906,
+        "run_up_z": 0.766,
+        "duration_s": 8,
+    },
+    {
+        "id": "p4",
+        "name": "stand8_full",
+        "standup_mode": STANDUP_MODE_RL_UNIFIED_HEADLESS,
+        "standup_label": "rl_headless",
+        "torque_scale": 1.0,
+        "hip_limit_nm": 18.0,
+        "wheel_limit_nm": 4.1633,
+        "start_up_z": 0.866,
+        "run_up_z": 0.707,
+        "duration_s": 8,
+    },
+    {
+        "id": "p5",
+        "name": "lqr8_safe",
+        "standup_mode": STANDUP_MODE_LQR_HEADLESS,
+        "standup_label": "lqr_headless",
+        "torque_scale": 1.0,
+        "hip_limit_nm": 15.0,
+        "wheel_limit_nm": 3.5,
+        "start_up_z": 0.940,
+        "run_up_z": 0.766,
+        "duration_s": 8,
+    },
+)
+
+SCREENING_THRESHOLDS: Dict[str, float] = {
+    "loop_hz_min": 490.0,
+    "loop_hz_max": 510.0,
+    "infer_warn_us": 1500.0,
+    "infer_hard_us": 2000.0,
+    "tilt_max_deg": 14.0,
+    "q_screen_rad": 0.78,
+    "q_hard_rad": 0.80,
+    "pair_diff_screen_min_rad": -1.14,
+    "pair_diff_screen_max_rad": 1.04,
+    "pair_diff_hard_min_rad": -1.16,
+    "pair_diff_hard_max_rad": 1.06,
+    "lr_sym_max_rad": 0.08,
+    "temp_max_c": 50.0,
+    "wpm_sag_max_pct": 10.0,
+}
+
 STANDUP_PHASE_LABELS: Dict[int, str] = {
     0: "IDLE",
     1: "RAMP",
@@ -426,6 +519,118 @@ def standup_phase_label(phase_id: int) -> str:
 
 def chassis_mode_label(mode_id: int) -> str:
     return CHASSIS_MODE_LABELS.get(mode_id, "底盤跟隨")
+
+
+def evaluate_screening(
+    tlm: "TelemetryFrame", wpm_status: Optional[Dict[str, object]] = None
+) -> Dict[str, object]:
+    """Evaluate Round 1 8-item ground screening criteria against live telemetry + WPM-PRO."""
+    th = SCREENING_THRESHOLDS
+
+    loop_hz = float(tlm.loop_hz)
+    if th["loop_hz_min"] <= loop_hz <= th["loop_hz_max"]:
+        loop_st = "PASS"
+    elif 470.0 <= loop_hz <= 530.0:
+        loop_st = "WARN"
+    else:
+        loop_st = "FAIL"
+
+    infer_peak = max(float(tlm.infer_last_us), float(tlm.infer_max_us))
+    if infer_peak >= th["infer_hard_us"]:
+        infer_st = "FAIL"
+    elif infer_peak >= th["infer_warn_us"]:
+        infer_st = "WARN"
+    else:
+        infer_st = "PASS"
+
+    tilt_deg = max(abs(tlm.roll_deg), abs(tlm.pitch_deg))
+    if tilt_deg >= th["tilt_max_deg"]:
+        tilt_st = "FAIL"
+    elif tilt_deg >= 11.0:
+        tilt_st = "WARN"
+    else:
+        tilt_st = "PASS"
+
+    max_q = max(abs(q) for q in tlm.q_hip_rad)
+    if max_q >= th["q_hard_rad"]:
+        q_st = "FAIL"
+    elif max_q >= th["q_screen_rad"]:
+        q_st = "WARN"
+    else:
+        q_st = "PASS"
+
+    diff_l = tlm.q_hip_rad[0] - tlm.q_hip_rad[1]
+    diff_r = tlm.q_hip_rad[2] - tlm.q_hip_rad[3]
+    if (
+        diff_l <= th["pair_diff_hard_min_rad"]
+        or diff_l >= th["pair_diff_hard_max_rad"]
+        or diff_r <= th["pair_diff_hard_min_rad"]
+        or diff_r >= th["pair_diff_hard_max_rad"]
+    ):
+        diff_st = "FAIL"
+    elif (
+        diff_l <= th["pair_diff_screen_min_rad"]
+        or diff_l >= th["pair_diff_screen_max_rad"]
+        or diff_r <= th["pair_diff_screen_min_rad"]
+        or diff_r >= th["pair_diff_screen_max_rad"]
+    ):
+        diff_st = "WARN"
+    else:
+        diff_st = "PASS"
+
+    lr_sym = max(
+        abs(tlm.q_hip_rad[0] - tlm.q_hip_rad[2]),
+        abs(tlm.q_hip_rad[1] - tlm.q_hip_rad[3]),
+    )
+    if lr_sym >= th["lr_sym_max_rad"]:
+        sym_st = "FAIL"
+    elif lr_sym >= 0.06:
+        sym_st = "WARN"
+    else:
+        sym_st = "PASS"
+
+    temp_c = float(tlm.max_motor_temp_c)
+    if temp_c >= th["temp_max_c"]:
+        temp_st = "FAIL"
+    elif temp_c >= 45.0:
+        temp_st = "WARN"
+    else:
+        temp_st = "PASS"
+
+    sag_val: Optional[float] = None
+    if isinstance(wpm_status, dict):
+        raw_sag = wpm_status.get("max_sag_pct")
+        if raw_sag is None:
+            raw_sag = wpm_status.get("sag_pct")
+        if isinstance(raw_sag, (int, float)) and math.isfinite(float(raw_sag)):
+            sag_val = float(raw_sag)
+    if sag_val is None:
+        sag_st = "NA"
+    elif sag_val >= th["wpm_sag_max_pct"]:
+        sag_st = "FAIL"
+    elif sag_val >= 7.0:
+        sag_st = "WARN"
+    else:
+        sag_st = "PASS"
+
+    checks = {
+        "loop": {"value": loop_hz, "status": loop_st},
+        "infer": {"value": infer_peak, "last_us": tlm.infer_last_us, "max_us": tlm.infer_max_us, "status": infer_st},
+        "tilt": {"value": round(tilt_deg, 2), "status": tilt_st},
+        "hip_q": {"value": round(max_q, 4), "status": q_st},
+        "pair_diff": {"left": round(diff_l, 4), "right": round(diff_r, 4), "status": diff_st},
+        "lr_sym": {"value": round(lr_sym, 4), "status": sym_st},
+        "temp": {"value": temp_c, "status": temp_st},
+        "wpm_sag": {"value": sag_val, "status": sag_st},
+    }
+    statuses = [c["status"] for c in checks.values() if c["status"] != "NA"]
+    if "FAIL" in statuses:
+        overall = "FAIL"
+    elif "WARN" in statuses:
+        overall = "WARN"
+    else:
+        overall = "PASS"
+    return {"overall": overall, "checks": checks}
 
 
 @dataclass

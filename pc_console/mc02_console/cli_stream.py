@@ -2,12 +2,13 @@
 
 from __future__ import annotations
 
+import json
 import re
 import time
 from collections import deque
 from dataclasses import asdict, dataclass
 from datetime import datetime
-from typing import Deque, Dict, List, Optional
+from typing import Any, Deque, Dict, List, Optional
 
 from .protocol import TerminalChunk
 
@@ -27,6 +28,17 @@ _LEC_LABELS = (
     "Bit0 錯誤",
     "CRC 錯誤",
     "無新變化",
+)
+_RL_DUMP_KEYS = frozenset(
+    {
+        "profile",
+        "profile_default_s",
+        "standup_mode",
+        "last_fault",
+        "rl_fault",
+        "stop_incomplete",
+        "disable_tx_fails",
+    }
 )
 _WARN_KEYWORDS = ("warn", "wait", "retry", "stale", "跳變", "不連續", "逾時", "timeout")
 _FAULT_KEYWORDS = (
@@ -92,6 +104,7 @@ class CliStreamProcessor:
         self.total_lines = 0
         self.filtered_secrets = 0
         self.buses: Dict[str, Dict[str, object]] = {}
+        self.rl_dump: Optional[Dict[str, Any]] = None
         self.events: Deque[ConsoleEvent] = deque(maxlen=self.MAX_EVENTS)
 
     def reset(self, keep_events: bool = True) -> None:
@@ -99,6 +112,7 @@ class CliStreamProcessor:
         self._skip_line = False
         self._cli_seq = None
         self.buses.clear()
+        self.rl_dump = None
         if not keep_events:
             self.events.clear()
 
@@ -205,7 +219,52 @@ class CliStreamProcessor:
             }
             return self.add_event("CAN", cleaned, level="WARN" if has_err else "INFO")
 
+        dump = self._try_parse_rl_dump(cleaned)
+        if dump is not None:
+            self.rl_dump = dump
+            stop_inc = bool(dump.get("stop_incomplete"))
+            tx_fails = int(dump.get("disable_tx_fails") or 0)
+            rl_f = int(dump.get("rl_fault") or 0)
+            last_f = int(dump.get("last_fault") or 0)
+            if stop_inc or tx_fails > 0 or rl_f != 0:
+                lvl = "FAULT"
+            elif last_f != 0:
+                lvl = "WARN"
+            else:
+                lvl = "INFO"
+            return self.add_event("DUMP", cleaned, level=lvl)
+
         return self.add_event("CLI", cleaned)
+
+    @staticmethod
+    def _try_parse_rl_dump(cleaned: str) -> Optional[Dict[str, Any]]:
+        lbrace = cleaned.find("{")
+        rbrace = cleaned.rfind("}")
+        if lbrace < 0 or rbrace <= lbrace:
+            return None
+        try:
+            obj = json.loads(cleaned[lbrace : rbrace + 1])
+        except (json.JSONDecodeError, ValueError):
+            return None
+        if not isinstance(obj, dict):
+            return None
+        matched = len(_RL_DUMP_KEYS.intersection(obj.keys()))
+        if matched < 2 and not ("profile" in obj and "standup_mode" in obj):
+            return None
+        return {
+            "profile": obj.get("profile"),
+            "profile_default_s": obj.get("profile_default_s"),
+            "standup_mode": obj.get("standup_mode"),
+            "last_fault": obj.get("last_fault"),
+            "rl_fault": obj.get("rl_fault"),
+            "stop_incomplete": bool(obj.get("stop_incomplete", False)),
+            "disable_tx_fails": obj.get("disable_tx_fails", 0),
+            "updated_at": _now_hms_ms(),
+            "raw": obj,
+        }
+
+    def snapshot_rl_dump(self) -> Optional[Dict[str, Any]]:
+        return dict(self.rl_dump) if self.rl_dump is not None else None
 
     def snapshot_buses(self) -> List[Dict[str, object]]:
         return [self.buses[k] for k in sorted(self.buses.keys())]
