@@ -1,0 +1,115 @@
+# MC02 輪腿機器人輕量化跨平台網頁調試上位機 (`pc_console/`)
+
+專為 **Windows 10/11** 與 **Ubuntu 22.04 NUC** 設計的零強制第三方依賴網頁調試上位機，採用 **純 Python 3.8+ 標準庫後端（HTTP + RFC-6455 WebSocket + UDP 14550）** 搭配 **全離線 LabConsole v3 Calm Precision 前端**，無需安裝 Node.js、npm、Qt 或任何外部 CDN。
+
+---
+
+## 一、核心特點
+
+1. **零強制依賴、一步啟動**：
+   - 核心僅依賴 Python 3.8+ 標準庫；`pyserial` 為可選依賴（僅有線 USB-UART 模式需要，缺省時 UDP 與 Demo 物理模擬器仍完整可用）。
+2. **完整對齊 Pico 2 W + MC02 協議 (`protocol.h`)**：
+   - Wi-Fi SoftAP UDP `192.168.4.1:14550` 主動 `0x03` AppHello 訂閱（2 Hz 保活，支援多客戶端同連）。
+   - 解析 `0x82` (84B, 50 Hz)、`0x86` (96B, 50 Hz)、`0x84` (36B Bridge Status)、`0x83` (24B ACK + 往返 RTT)、`0x85` (64B 無線串口終端流)、`0x87` (64B 鍵位回傳)。
+   - 純被動總線監控（不主動發輪詢幀、不在前端設置安全閘攔截），剔除 `0x02..0x08` 已棄用舊校準指令。
+   - 支援全部策略與橋接快捷控制：`0x01` 急停（全域 `Space` 快捷鍵 3 連發）、`0x09` 模型/MIT、`0x0A` 力矩縮放、`0x0B` 遙控限幅、`0x0C` 解鎖/上鎖、`0x0D` 定時試運行、`0x0E` M7 推論基準測試、`0x0F` 起身模式與雲台保持、`0x10` 360° 自扶正、`0x11` 底盤模態、`0x20..0x23` Pico 燈條震動/MAC 白名單/鍵位讀取。
+3. **無線串口中心 (`0x85`) 與外部生態橋接**：
+   - 即時終端機、ANSI 剝離、UTF-8 跨分片拼接、`seq` 斷片重同步追蹤、關鍵字搜尋與等級高亮、`FDCAN1/2/3` (`TEC/REC/LEC/BO/EP/EW`) 卡片即時解析、純文字日誌匯出。
+   - **TCP 原始串口透傳**（預設 `:14551`）
+   - **Ubuntu Linux POSIX PTY 虛擬串口**（`/tmp/mc02-wireless-uart` -> `/dev/pts/*`，免 root 直接用 `minicom` / `screen` 開啟）
+   - **VOFA+ (`JustFloat` / `FireWater`)** 串流伺服器（預設 `:14552`，5 組預設通道切換）
+   - **PlotJuggler UDP JSON** 串流輸出（預設 `127.0.0.1:9870`）
+4. **38 連桿 3D CAD + 示波器 + 鍵位 + 134 欄錄製**：
+   - WebGL 1.0 渲染 `android_app/app/src/main/assets/chassis/{binding.json,cad.mesh}`（含 `VOID`/`PAPER` 雙主題切換與僅 UI 的 `Display Tare` 姿態歸零），WebGL 不可用時自動降級為 2D 投影線框。
+   - Tek 1-2-5 多通道示波器（`Float32Array` 環形緩衝、一階 EMA 低通濾波、Freeze/Follow、游標量測與 `CUR/MIN/MAX/AVG/STD` 統計）。
+   - DualSense 6 軸曲率 + 12 路數位抓包重綁 + 5 組戰隊預設 (`MC02` / `躍鹿` / `華南虎` / `交龍` / `港科大`) + JSON 互通匯入匯出。
+   - O(1) 記憶體直寫 134 欄 CSV 與 `.log` 至 `pc_console/recordings/`，支援 `+M1..+M4` 打點與 100 MB 自動切檔。
+
+---
+
+## 二、Windows 10 / 11 一步啟動
+
+1. 確認電腦已安裝 Python 3.8+（建議 3.10+）並已連接 Pico 2 W 熱點 `MC02-RL-XXXX`（密碼 `mc02balance`）。
+2. 直接雙擊 **`pc_console/start_windows.bat`**，腳本會自動檢查埠口並開啟瀏覽器 `http://127.0.0.1:8765`。
+3. 進階 CLI / PowerShell 選項（例如離線啟動 Demo 物理模擬器）：
+   ```powershell
+   .\pc_console\start_windows.ps1 -Mode demo -Vofa
+   ```
+
+---
+
+## 三、Ubuntu 22.04 NUC 一步啟動與遠端調試
+
+1. 賦予啟動腳本執行權限並直接執行（預設 `--host 0.0.0.0 --port 8765 --no-browser --enable-pty`）：
+   ```bash
+   chmod +x pc_console/start_ubuntu.sh
+   ./pc_console/start_ubuntu.sh
+   ```
+   - 若要離線開啟 Demo 模擬測試：
+     ```bash
+     ./pc_console/start_ubuntu.sh --mode demo --enable-vofa --enable-tcp-cli
+     ```
+2. **遠端筆電開啟網頁控制台**：
+   - 同區域網路（或已連至 NUC 所在網段）直接在筆電瀏覽器開啟：`http://<NUC-IP>:8765`。
+   - 或透過安全 SSH 埠轉發（無需開放外部防火牆）：
+     ```bash
+     ssh -N -L 8765:127.0.0.1:8765 <user>@<NUC-IP>
+     ```
+     之後在筆電開啟 `http://127.0.0.1:8765` 即可。
+
+### 連接外部工具（NUC / Windows）
+
+| 工具 | 連接方式 | 備註 |
+|---|---|---|
+| **minicom / screen** (Ubuntu) | `minicom -D /tmp/mc02-wireless-uart` 或 `screen /tmp/mc02-wireless-uart` | 需啟用 `--enable-pty`（`start_ubuntu.sh` 已預設開啟） |
+| **VOFA+** | 接口選 `TCP Client`，填 `127.0.0.1:14552`（或 NUC IP），協議選 `JustFloat` 或 `FireWater` | 可於頁面 `06 SERIAL` 切換通道預設與協議 |
+| **PlotJuggler** | 啟用 `--plotjuggler 127.0.0.1:9870`，於 PlotJuggler 選 `UDP Server` 埠 `9870`、資料格式 `JSON` | 即時繪製全車階層遙測樹 |
+| **TCP Raw CLI** | `nc 127.0.0.1 14551` 或任意串口助手連 TCP `14551` | 透傳原始 `0x85` 文字流 |
+
+---
+
+## 四、免 root 串口權限與 `systemd` 開機自啟指南 (Ubuntu 22.04)
+
+### 1. 免 root 使用 USB-UART（可選）
+若需透過 USB-UART 有線連接開發板（並可選安裝 `pip install --user pyserial`）：
+```bash
+sudo usermod -aG dialout "$USER"
+# 重新登入或執行：
+newgrp dialout
+```
+
+### 2. 安裝 systemd 背景服務（選配）
+1. 編輯 [mc02-pc-console.service](systemd/mc02-pc-console.service)，將 `User=`、`Group=` 與 `WorkingDirectory=` 改為實際 NUC 使用者與倉庫路徑。
+2. 安裝並啟用服務：
+   ```bash
+   sudo cp pc_console/systemd/mc02-pc-console.service /etc/systemd/system/
+   sudo systemctl daemon-reload
+   sudo systemctl enable --now mc02-pc-console.service
+   sudo systemctl status mc02-pc-console.service
+   ```
+3. 查看即時日誌：
+   ```bash
+   journalctl -u mc02-pc-console.service -f
+   ```
+
+---
+
+## 五、CLI 參數一覽
+
+```text
+python -m mc02_console [選項]
+  --host 127.0.0.1          HTTP/WS 監聽位址（NUC 建議 0.0.0.0）
+  --port 8765               HTTP/WS 埠號
+  --mode udp|demo|serial|idle
+  --demo                    等同 --mode demo
+  --pico-host 192.168.4.1   Pico 2 W SoftAP IP
+  --pico-port 14550         Pico 2 W UDP 埠號
+  --serial-port COMx|/dev/ttyACM0
+  --baud 921600             串口鮑率
+  --no-browser              啟動後不自動開啟瀏覽器
+  --enable-tcp-cli          啟用 TCP 原始無線串口透傳 (:14551)
+  --enable-pty              於 Linux 啟用 /tmp/mc02-wireless-uart POSIX PTY
+  --enable-vofa             啟用 VOFA+ TCP 伺服器 (:14552)
+  --vofa-proto justfloat|firewater
+  --plotjuggler host:port   啟用 PlotJuggler UDP JSON 推流
+```

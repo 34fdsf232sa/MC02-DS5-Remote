@@ -1,0 +1,656 @@
+"""134-column streaming CSV + diagnostic log recorder and link JSONL diagnostics."""
+
+from __future__ import annotations
+
+import json
+import os
+import re
+import shutil
+import threading
+import time
+import uuid
+from dataclasses import dataclass
+from datetime import datetime
+from pathlib import Path
+from typing import Any, Dict, List, Optional, Tuple
+
+from .kinematics import ClosedChainLegPose
+from .protocol import AckFrame, BridgeStatusFrame, TelemetryExtFrame, TelemetryFrame
+
+LOW_STORAGE_BYTES = 200 * 1024 * 1024
+DEFAULT_SPLIT_BYTES = 100 * 1024 * 1024
+
+_TELEMETRY_COLS: Tuple[str, ...] = (
+    "time_s", "roll_deg", "pitch_deg", "yaw_deg", "gyro_y_rads",
+    "q_lf_rad", "q_lr_rad", "q_rf_rad", "q_rr_rad",
+    "tau_lf_nm", "tau_lr_nm", "tau_rf_nm", "tau_rr_nm",
+    "dq_wl_rads", "dq_wr_rads", "tau_wl_nm", "tau_wr_nm",
+    "phone_epoch_ms", "mc02_uptime_ms", "seq", "rl_mode", "rl_fault",
+    "status_flags", "config_flags", "armed", "hw_enabled", "motor_online_mask",
+    "qw", "qx", "qy", "qz", "up_x", "up_y", "up_z",
+    "gyro_x_rads", "gyro_z_rads", "acc_x_mps2", "acc_y_mps2", "acc_z_mps2",
+    "p_lf_raw_rad", "p_lr_raw_rad", "p_rf_raw_rad", "p_rr_raw_rad",
+    "cmd_vx_mps", "cmd_wz_rads", "cmd_dz_m", "torque_scale_pct", "imu_axis_code",
+    "loop_hz", "infer_last_us", "infer_max_us", "max_motor_temp_c",
+    "ds5_battery", "link_meta", "wl_esc_id", "wr_esc_id", "wl_sign", "wr_sign",
+    "last_request_seq", "last_request_cmd", "last_ack_seq", "last_ack_cmd", "last_ack_status",
+)
+
+_BRIDGE_COLS: Tuple[str, ...] = (
+    "pico_phone_epoch_ms", "pico_seq", "pico_uptime_ms", "pico_flags", "pico_ds5_battery",
+    "ds5_lx", "ds5_ly", "ds5_rx", "ds5_ry", "ds5_l2", "ds5_r2", "ds5_buttons",
+    "mc02_rx_lo", "uart_tx_lo",
+)
+
+_KINEMATICS_COLS: Tuple[str, ...] = (
+    "l0_left_m", "l0_right_m", "phi0_left_rad", "phi0_right_rad",
+    "hip_diff_l_rad", "hip_diff_r_rad", "knee_l_rad", "knee_r_rad", "acc_norm_mps2",
+)
+
+_EXT_COLS: Tuple[str, ...] = (
+    "dq_lf_rads", "dq_lr_rads", "dq_rf_rads", "dq_rr_rads",
+    "q_tgt_lf_rad", "q_tgt_lr_rad", "q_tgt_rf_rad", "q_tgt_rr_rad",
+    "temp_lf_c", "temp_lr_c", "temp_rf_c", "temp_rr_c", "temp_wl_c", "temp_wr_c",
+    "fault_lf", "fault_lr", "fault_rf", "fault_rr",
+    "gimbal_yaw_rad", "gimbal_pitch_rad", "gimbal_dyaw_rads", "gimbal_dpitch_rads",
+    "gimbal_tau_yaw_nm", "gimbal_tau_pitch_nm",
+    "head_roll_deg", "head_pitch_deg", "head_yaw_deg",
+    "rl_act_0", "rl_act_1", "rl_act_2", "rl_act_3", "rl_act_4", "rl_act_5",
+    "l0_mcu_l_m", "l0_mcu_r_m", "v_est_mps", "stagger_mm", "battery_v", "bus_current_a",
+    "handoff_dwell_ms", "standup_mode", "standup_phase", "chassis_mode",
+    "blend_weight_pct", "guard_flags", "active_keymap_id", "active_keymap_hash",
+)
+
+_MARKER_COLS: Tuple[str, ...] = ("event_marker",)
+
+SENSOR_COLUMNS: Tuple[str, ...] = (
+    _TELEMETRY_COLS + _BRIDGE_COLS + _KINEMATICS_COLS + _EXT_COLS + _MARKER_COLS
+)
+SENSOR_HEADER: str = ",".join(SENSOR_COLUMNS)
+_EMPTY_BRIDGE: str = "," * (len(_BRIDGE_COLS) - 1)
+_EMPTY_EXT: str = "," * (len(_EXT_COLS) - 1)
+
+assert len(_TELEMETRY_COLS) == 63
+assert len(_BRIDGE_COLS) == 14
+assert len(_KINEMATICS_COLS) == 9
+assert len(_EXT_COLS) == 47
+assert len(SENSOR_COLUMNS) == 134
+assert len(set(SENSOR_COLUMNS)) == 134
+
+
+def escape_csv(text: str) -> str:
+    if not text:
+        return ""
+    if any(ch in text for ch in (",", '"', "\n", "\r")):
+        return '"' + text.replace('"', '""') + '"'
+    return text
+
+
+def _fmt_vals(values: List[Optional[Any]]) -> str:
+    return ",".join("" if v is None else str(v) for v in values)
+
+
+@dataclass
+class _ActiveSession:
+    session_id: str
+    mode: str
+    start_ns: int
+    csv_path: Path
+    log_path: Path
+    csv_fp: Any
+    log_fp: Any
+    samples: int = 0
+    ext_frames: int = 0
+    pico_frames: int = 0
+    bridge_row: str = _EMPTY_BRIDGE
+    ext_row: str = _EMPTY_EXT
+    last_left_pose: Optional[ClosedChainLegPose] = None
+    last_right_pose: Optional[ClosedChainLegPose] = None
+    last_request: Optional[Tuple[int, int]] = None
+    last_ack: Optional[AckFrame] = None
+    pending_marker: Optional[str] = None
+    markers: List[str] = None  # type: ignore[assignment]
+    last_metric_ns: int = 0
+    last_metric_samples: int = 0
+    last_metric_bytes: int = 0
+    write_hz: int = 0
+    write_bps: int = 0
+
+    def __post_init__(self) -> None:
+        if self.markers is None:
+            self.markers = []
+        self.last_metric_ns = self.start_ns
+
+    def current_bytes(self) -> int:
+        total = 0
+        for p in (self.csv_path, self.log_path):
+            try:
+                if p.is_file():
+                    total += p.stat().st_size
+            except OSError:
+                pass
+        return total
+
+
+class SessionRecorder:
+    """Streaming 134-column CSV + event log writer with O(1) memory footprint."""
+
+    _SAFE_ID_RE = re.compile(r"^[A-Za-z0-9._-]+$")
+
+    def __init__(self, root_dir: Path) -> None:
+        self.root_dir = Path(root_dir)
+        self.recordings_dir = self.root_dir / "recordings"
+        self.recordings_dir.mkdir(parents=True, exist_ok=True)
+        self._lock = threading.RLock()
+        self._session: Optional[_ActiveSession] = None
+        self._cached_rows: Dict[str, Tuple[int, int]] = {}
+        self.auto_record: bool = False
+        self.record_sim: bool = False
+        self.slim_log_only: bool = False
+        self.split_100mb: bool = False
+        self.last_marker: str = ""
+        self.notice: str = ""
+        self.error: str = ""
+
+    def set_settings(
+        self,
+        auto_record: Optional[bool] = None,
+        record_sim: Optional[bool] = None,
+        slim_log_only: Optional[bool] = None,
+        split_100mb: Optional[bool] = None,
+    ) -> None:
+        with self._lock:
+            if auto_record is not None:
+                self.auto_record = bool(auto_record)
+            if record_sim is not None:
+                self.record_sim = bool(record_sim)
+            if slim_log_only is not None:
+                self.slim_log_only = bool(slim_log_only)
+            if split_100mb is not None:
+                self.split_100mb = bool(split_100mb)
+
+    def should_auto_record(self, mode: str) -> bool:
+        with self._lock:
+            if not self.auto_record:
+                return False
+            if mode in ("udp", "serial"):
+                return True
+            if mode == "demo" and self.record_sim:
+                return True
+            return False
+
+    def start(self, mode: str = "MANUAL") -> str:
+        with self._lock:
+            if self._session is not None:
+                return self._session.session_id
+            self.recordings_dir.mkdir(parents=True, exist_ok=True)
+            stamp = datetime.now().strftime("%Y%m%d-%H%M%S-%f")[:-3]
+            safe_mode = re.sub(r"[^A-Za-z0-9_-]", "", mode.upper()) or "MANUAL"
+            sid = f"MC02-{stamp}-{safe_mode}-{uuid.uuid4().hex[:8]}"
+            csv_path = self.recordings_dir / f"{sid}.csv"
+            log_path = self.recordings_dir / f"{sid}.log"
+            csv_fp = open(csv_path, "a", encoding="utf-8", buffering=65536, newline="\n")
+            log_fp = open(log_path, "a", encoding="utf-8", buffering=65536, newline="\n")
+            if csv_path.stat().st_size == 0:
+                csv_fp.write(SENSOR_HEADER + "\n")
+                csv_fp.flush()
+            self._session = _ActiveSession(
+                session_id=sid,
+                mode=safe_mode,
+                start_ns=time.monotonic_ns(),
+                csv_path=csv_path,
+                log_path=log_path,
+                csv_fp=csv_fp,
+                log_fp=log_fp,
+            )
+            self.last_marker = ""
+            self.error = ""
+            self.notice = f"已開始錄製 {sid}"
+            return sid
+
+    def stop(self) -> Optional[str]:
+        with self._lock:
+            s = self._session
+            if s is None:
+                return None
+            sid = s.session_id
+            try:
+                s.csv_fp.flush()
+                s.log_fp.flush()
+            finally:
+                try:
+                    s.csv_fp.close()
+                finally:
+                    s.log_fp.close()
+                self._session = None
+            try:
+                if s.csv_path.is_file():
+                    self._cached_rows[sid] = (s.csv_path.stat().st_size, s.samples)
+            except OSError:
+                pass
+            self.notice = f"已停止並寫入 {sid} ({s.samples} samples)"
+            return sid
+
+    def flush_and_update_rates(self) -> None:
+        with self._lock:
+            s = self._session
+            if s is None:
+                return
+            try:
+                s.csv_fp.flush()
+                s.log_fp.flush()
+                now_ns = time.monotonic_ns()
+                cur_bytes = s.current_bytes()
+                dt_ns = now_ns - s.last_metric_ns
+                if dt_ns > 0:
+                    s.write_hz = round(((s.samples - s.last_metric_samples) * 1e9) / dt_ns)
+                    s.write_bps = round((max(0, cur_bytes - s.last_metric_bytes) * 1e9) / dt_ns)
+                    s.last_metric_ns = now_ns
+                    s.last_metric_samples = s.samples
+                    s.last_metric_bytes = cur_bytes
+                if self.split_100mb and cur_bytes >= DEFAULT_SPLIT_BYTES:
+                    mode = s.mode
+                    self.stop()
+                    self.start(mode)
+            except OSError as exc:
+                self.error = f"錄製寫入異常: {exc}"
+                self.stop()
+
+    def add_marker(self, label: str) -> bool:
+        clean = label.strip()
+        if not clean:
+            return False
+        with self._lock:
+            self.last_marker = clean
+            s = self._session
+            if s is None:
+                return False
+            s.pending_marker = clean if s.pending_marker is None else f"{s.pending_marker}; {clean}"
+            ts = datetime.now().strftime("%H:%M:%S.%f")[:-3]
+            s.markers.append(f"{ts} {clean}")
+            full_ts = datetime.now().strftime("%Y-%m-%d %H:%M:%S.%f")[:-3]
+            s.log_fp.write(f"{full_ts} MARKER {clean}\n")
+            return True
+
+    def update_kinematics(
+        self, left: Optional[ClosedChainLegPose], right: Optional[ClosedChainLegPose]
+    ) -> None:
+        with self._lock:
+            if self._session is not None:
+                self._session.last_left_pose = left
+                self._session.last_right_pose = right
+
+    def record_request(self, seq: int, cmd_id: int, label: str) -> None:
+        with self._lock:
+            s = self._session
+            if s is None:
+                return
+            s.last_request = (seq & 0xFF, cmd_id & 0xFF)
+            ts = datetime.now().strftime("%Y-%m-%d %H:%M:%S.%f")[:-3]
+            s.log_fp.write(f"{ts} REQ seq={seq} cmd=0x{cmd_id:02X} {label}\n")
+
+    def record_event_line(self, text: str) -> None:
+        with self._lock:
+            s = self._session
+            if s is None:
+                return
+            ts = datetime.now().strftime("%Y-%m-%d %H:%M:%S.%f")[:-3]
+            s.log_fp.write(f"{ts} {text}\n")
+
+    def append_frame(self, frame: Any, text: str = "") -> None:
+        with self._lock:
+            s = self._session
+            if s is None:
+                return
+            epoch_ms = int(time.time() * 1000)
+            now_ns = time.monotonic_ns()
+            ts_str = datetime.now().strftime("%Y-%m-%d %H:%M:%S.%f")[:-3]
+            try:
+                if isinstance(frame, TelemetryFrame):
+                    sec = (now_ns - s.start_ns) / 1e9
+                    req = s.last_request
+                    ack = s.last_ack
+                    t_vals: List[Optional[Any]] = [
+                        round(sec, 6),
+                        round(frame.roll_deg, 4),
+                        round(frame.pitch_deg, 4),
+                        round(frame.yaw_deg, 4),
+                        round(frame.gyro_rad_s[1], 5),
+                        *(round(v, 5) for v in frame.q_hip_rad),
+                        *(round(v, 4) for v in frame.tau_hip_nm),
+                        *(round(v, 4) for v in frame.dq_wheel_rad_s),
+                        *(round(v, 4) for v in frame.tau_wheel_nm),
+                        epoch_ms,
+                        frame.uptime_ms,
+                        frame.seq,
+                        frame.rl_mode,
+                        frame.rl_fault,
+                        frame.status_flags,
+                        frame.config_flags,
+                        1 if frame.is_armed else 0,
+                        1 if frame.is_hw_enabled else 0,
+                        frame.motor_online_mask,
+                        round(frame.qw, 6),
+                        round(frame.qx, 6),
+                        round(frame.qy, 6),
+                        round(frame.qz, 6),
+                        *(round(v, 6) for v in frame.up_in_body),
+                        round(frame.gyro_rad_s[0], 5),
+                        round(frame.gyro_rad_s[2], 5),
+                        *(round(v, 4) for v in frame.acc_mps2),
+                        *(round(v, 5) for v in frame.p_hip_raw_rad),
+                        round(frame.cmd_vx_mps, 4),
+                        round(frame.cmd_wz_rad_s, 4),
+                        round(frame.cmd_dz_m, 5),
+                        frame.torque_scale_pct,
+                        frame.imu_axis_code,
+                        frame.loop_hz,
+                        frame.infer_last_us,
+                        frame.infer_max_us,
+                        frame.max_motor_temp_c,
+                        frame.ds5_battery,
+                        frame.link_meta,
+                        frame.left_wheel_esc_id,
+                        frame.right_wheel_esc_id,
+                        frame.left_wheel_sign,
+                        frame.right_wheel_sign,
+                        req[0] if req else None,
+                        req[1] if req else None,
+                        ack.seq if ack else None,
+                        ack.cmd_id if ack else None,
+                        ack.status if ack else None,
+                    ]
+                    left = s.last_left_pose
+                    right = s.last_right_pose
+                    k_vals: List[Optional[Any]] = [
+                        round(left.virtual_length_m, 5) if left else None,
+                        round(right.virtual_length_m, 5) if right else None,
+                        round(left.virtual_pitch_rad, 5) if left else None,
+                        round(right.virtual_pitch_rad, 5) if right else None,
+                        round(frame.q_hip_rad[0] - frame.q_hip_rad[1], 5),
+                        round(frame.q_hip_rad[2] - frame.q_hip_rad[3], 5),
+                        round(left.knee_rel_angle_rad, 5) if left else None,
+                        round(right.knee_rel_angle_rad, 5) if right else None,
+                        round(frame.acc_norm_mps2, 4),
+                    ]
+                    marker_text = escape_csv(s.pending_marker) if s.pending_marker else ""
+                    s.pending_marker = None
+                    row = (
+                        f"{_fmt_vals(t_vals)},{s.bridge_row},{_fmt_vals(k_vals)},{s.ext_row},{marker_text}\n"
+                    )
+                    s.csv_fp.write(row)
+                    s.samples += 1
+                    if not self.slim_log_only:
+                        s.log_fp.write(
+                            f"{ts_str} TLM seq={frame.seq} up={frame.uptime_ms}ms mode={frame.rl_mode} fault={frame.rl_fault}\n"
+                        )
+                elif isinstance(frame, TelemetryExtFrame):
+                    e_vals: List[Optional[Any]] = [
+                        *(round(v, 5) for v in frame.dq_hip_rad_s),
+                        *(round(v, 5) for v in frame.q_hip_target_rad),
+                        *frame.hip_temp_c,
+                        *frame.wheel_temp_c,
+                        *frame.hip_fault_state,
+                        round(frame.gimbal_yaw_rad, 5),
+                        round(frame.gimbal_pitch_rad, 5),
+                        round(frame.gimbal_dyaw_rad_s, 5),
+                        round(frame.gimbal_dpitch_rad_s, 5),
+                        *(round(v, 4) for v in frame.gimbal_tau_nm),
+                        *(round(v, 3) for v in frame.head_imu_rpy_deg),
+                        *(round(v, 6) for v in frame.rl_action),
+                        *(round(v, 4) for v in frame.l0_m),
+                        round(frame.v_est_mps, 4),
+                        round(frame.stagger_mm, 2),
+                        round(frame.battery_v, 3),
+                        round(frame.bus_current_a, 3),
+                        frame.handoff_dwell_ms,
+                        frame.standup_mode,
+                        frame.standup_phase,
+                        frame.chassis_mode,
+                        frame.blend_weight_pct,
+                        frame.guard_flags,
+                        frame.active_keymap_id,
+                        frame.active_keymap_hash,
+                    ]
+                    s.ext_row = _fmt_vals(e_vals)
+                    s.ext_frames += 1
+                    if not self.slim_log_only and text:
+                        s.log_fp.write(f"{ts_str} {text}\n")
+                elif isinstance(frame, BridgeStatusFrame):
+                    b_vals: List[Optional[Any]] = [
+                        epoch_ms,
+                        frame.seq,
+                        frame.pico_uptime_ms,
+                        frame.bridge_flags,
+                        frame.ds5_battery,
+                        round(frame.lx, 4),
+                        round(frame.ly, 4),
+                        round(frame.rx, 4),
+                        round(frame.ry, 4),
+                        round(frame.l2, 4),
+                        round(frame.r2, 4),
+                        frame.buttons,
+                        frame.mc02_rx_frames_lo,
+                        frame.uart_tx_frames_lo,
+                    ]
+                    s.bridge_row = _fmt_vals(b_vals)
+                    s.pico_frames += 1
+                    if not self.slim_log_only:
+                        s.log_fp.write(
+                            f"{ts_str} PICO seq={frame.seq} flags={frame.bridge_flags} bt={int(frame.is_bt_connected)}\n"
+                        )
+                elif isinstance(frame, AckFrame):
+                    s.last_ack = frame
+                    s.log_fp.write(
+                        f"{ts_str} ACK seq={frame.seq} cmd=0x{frame.cmd_id:02X} status={frame.status}\n"
+                    )
+                else:
+                    if text:
+                        s.log_fp.write(f"{ts_str} {text}\n")
+            except OSError as exc:
+                self.error = f"寫入失敗: {exc}"
+                self.stop()
+
+    def _free_bytes(self) -> int:
+        try:
+            return shutil.disk_usage(self.recordings_dir).free
+        except OSError:
+            return 0
+
+    def _count_csv_rows(self, sid: str, csv_path: Path, size: int) -> int:
+        if size <= 0 or not csv_path.is_file():
+            return 0
+        cached = self._cached_rows.get(sid)
+        if cached is not None and cached[0] == size:
+            return cached[1]
+        lines = 0
+        try:
+            with open(csv_path, "rb") as f:
+                while True:
+                    chunk = f.read(65536)
+                    if not chunk:
+                        break
+                    lines += chunk.count(b"\n")
+        except OSError:
+            return 0
+        rows = max(0, lines - 1)
+        self._cached_rows[sid] = (size, rows)
+        return rows
+
+    def list_sessions(self) -> List[Dict[str, object]]:
+        with self._lock:
+            active = self._session
+            out: List[Dict[str, object]] = []
+            if not self.recordings_dir.is_dir():
+                return out
+            logs = sorted(self.recordings_dir.glob("*.log"), key=lambda p: p.name, reverse=True)
+            for log_p in logs:
+                sid = log_p.stem
+                csv_p = self.recordings_dir / f"{sid}.csv"
+                try:
+                    log_bytes = log_p.stat().st_size
+                except OSError:
+                    log_bytes = 0
+                has_csv = csv_p.is_file()
+                try:
+                    csv_bytes = csv_p.stat().st_size if has_csv else 0
+                except OSError:
+                    csv_bytes = 0
+                if active is not None and active.session_id == sid:
+                    rows = active.samples
+                elif has_csv:
+                    rows = self._count_csv_rows(sid, csv_p, csv_bytes)
+                else:
+                    rows = 0
+                out.append(
+                    {
+                        "id": sid,
+                        "active": active is not None and active.session_id == sid,
+                        "bytes": log_bytes + csv_bytes,
+                        "csv_bytes": csv_bytes,
+                        "log_bytes": log_bytes,
+                        "has_csv": has_csv,
+                        "rows": rows,
+                    }
+                )
+            return out
+
+    def get_session_path(self, session_id: str, kind: str) -> Optional[Path]:
+        if not self._SAFE_ID_RE.match(session_id) or kind not in ("csv", "log"):
+            return None
+        target = (self.recordings_dir / f"{session_id}.{kind}").resolve()
+        root = self.recordings_dir.resolve()
+        try:
+            target.relative_to(root)
+        except ValueError:
+            return None
+        if not target.is_file():
+            return None
+        return target
+
+    def delete_session(self, session_id: str) -> Tuple[bool, str]:
+        if not self._SAFE_ID_RE.match(session_id):
+            return False, "無效的會話名稱"
+        with self._lock:
+            if self._session is not None and self._session.session_id == session_id:
+                return False, "請先停止錄製再刪除此會話"
+            deleted = False
+            for ext in ("csv", "log"):
+                p = self.recordings_dir / f"{session_id}.{ext}"
+                if p.is_file():
+                    try:
+                        p.unlink()
+                        deleted = True
+                    except OSError as exc:
+                        return False, f"刪除失敗: {exc}"
+            self._cached_rows.pop(session_id, None)
+            if deleted:
+                self.notice = f"已刪除 {session_id}"
+                return True, self.notice
+            return False, "找不到指定會話"
+
+    def state_dict(self) -> Dict[str, object]:
+        with self._lock:
+            s = self._session
+            free = self._free_bytes()
+            elapsed_ms = (
+                max(0, round((time.monotonic_ns() - s.start_ns) / 1e6)) if s is not None else 0
+            )
+            return {
+                "active": s.session_id if s else None,
+                "samples": s.samples if s else 0,
+                "ext_frames": s.ext_frames if s else 0,
+                "pico_frames": s.pico_frames if s else 0,
+                "bytes_written": s.current_bytes() if s else 0,
+                "elapsed_ms": elapsed_ms,
+                "write_hz": s.write_hz if s else 0,
+                "write_bps": s.write_bps if s else 0,
+                "free_bytes": free,
+                "low_storage": 0 < free < LOW_STORAGE_BYTES,
+                "auto_record": self.auto_record,
+                "record_sim": self.record_sim,
+                "slim_log_only": self.slim_log_only,
+                "split_100mb": self.split_100mb,
+                "last_marker": self.last_marker,
+                "markers": list(s.markers[-10:]) if s else [],
+                "notice": self.notice,
+                "error": self.error,
+                "recordings_dir": str(self.recordings_dir),
+                "sessions": self.list_sessions(),
+            }
+
+
+class LinkDiagnosticsLogger:
+    """Writes periodic 5 s JSONL link diagnostics matching RM-MotorBench field debugging."""
+
+    def __init__(self, root_dir: Path) -> None:
+        self.log_dir = Path(root_dir) / "logs"
+        self.log_dir.mkdir(parents=True, exist_ok=True)
+        stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
+        self.file_path = self.log_dir / f"link-{stamp}-{os.getpid()}.jsonl"
+        self._fp = open(self.file_path, "a", encoding="utf-8", buffering=1, newline="\n")
+        self.rx_gap_events = 0
+        self.stalled_events = 0
+        self._last_rx_mono: Optional[float] = None
+        self._max_gap_ms = 0.0
+        self._in_gap = False
+        self._in_stall = False
+        self._window_rx_frames = 0
+        self._window_tx_frames = 0
+        self._window_rx_bytes = 0
+
+    def on_rx(self, n_bytes: int, n_frames: int) -> None:
+        now = time.monotonic()
+        if self._last_rx_mono is not None:
+            gap_ms = (now - self._last_rx_mono) * 1000.0
+            if gap_ms > self._max_gap_ms:
+                self._max_gap_ms = gap_ms
+        self._last_rx_mono = now
+        self._in_gap = False
+        self._in_stall = False
+        self._window_rx_bytes += n_bytes
+        self._window_rx_frames += n_frames
+
+    def on_tx(self, n_frames: int = 1) -> None:
+        self._window_tx_frames += n_frames
+
+    def check_gap(self, connected: bool) -> None:
+        if not connected or self._last_rx_mono is None:
+            return
+        age_ms = (time.monotonic() - self._last_rx_mono) * 1000.0
+        if age_ms > self._max_gap_ms:
+            self._max_gap_ms = age_ms
+        if age_ms > 500.0 and not self._in_gap:
+            self._in_gap = True
+            self.rx_gap_events += 1
+        if age_ms > 1000.0 and not self._in_stall:
+            self._in_stall = True
+            self.stalled_events += 1
+
+    def flush_summary(self, mode: str, hz: int, crc_errors: int) -> None:
+        entry = {
+            "ts": datetime.now().isoformat(timespec="milliseconds"),
+            "mode": mode,
+            "hz": hz,
+            "rx_frames": self._window_rx_frames,
+            "tx_frames": self._window_tx_frames,
+            "rx_bytes": self._window_rx_bytes,
+            "crc_errors": crc_errors,
+            "max_gap_ms": round(self._max_gap_ms, 1),
+            "rx_gap_events": self.rx_gap_events,
+            "stalled_events": self.stalled_events,
+        }
+        try:
+            self._fp.write(json.dumps(entry, ensure_ascii=False) + "\n")
+        except OSError:
+            pass
+        self._window_rx_frames = 0
+        self._window_tx_frames = 0
+        self._window_rx_bytes = 0
+        self._max_gap_ms = 0.0
+
+    def close(self) -> None:
+        try:
+            self._fp.close()
+        except OSError:
+            pass

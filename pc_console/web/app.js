@@ -1,0 +1,1122 @@
+/* Main Frontend Runtime for MC02 PC Web Console (WebSocket, rAF Paint Loop, Action Dispatch) */
+"use strict";
+
+(function () {
+  const $ = (id) => document.getElementById(id);
+  const put = (id, v) => {
+    const el = $(id);
+    if (el && el.textContent !== String(v)) el.textContent = String(v);
+  };
+
+  const TABS = [
+    { id: 0, code: "01", title: "LINK", sub: "鏈路橋接" },
+    { id: 1, code: "02", title: "INPUT", sub: "手柄鍵位" },
+    { id: 2, code: "03", title: "POSE", sub: "3D / 閉鏈" },
+    { id: 3, code: "04", title: "SCOPE", sub: "示波器" },
+    { id: 4, code: "05", title: "POLICY", sub: "策略控制" },
+    { id: 5, code: "06", title: "SERIAL", sub: "串口/錄製" },
+  ];
+
+  const state = {
+    tab: 2, // Start in POSE or LINK; user can switch anytime
+    daylight: localStorage.getItem("mc02_daylight") === "1",
+    hudHz: Number(localStorage.getItem("mc02_hud_hz") || "50") === 20 ? 20 : 50,
+    sound: localStorage.getItem("mc02_sound") === "1",
+    wsConnected: false,
+    ws: null,
+    wsRetryMs: 500,
+    status: {},
+    tlm: null,
+    ext: null,
+    leftLeg: null,
+    rightLeg: null,
+    bridge: null,
+    presets: [],
+    standupModes: [],
+    serialPorts: [],
+    uiLinkMode: "udp",
+    picoHostInput: "192.168.4.1",
+    picoPortInput: 14550,
+    serialPortInput: "",
+    serialBaudInput: 921600,
+    demoScenario: "nominal",
+    keymapDraft: null,
+    keymapDirty: false,
+    openedAxes: new Set([0, 1]),
+    captureActionIdx: -1,
+    editingMaskIdx: -1,
+    kmJsonOpen: false,
+    kmJsonText: "",
+    cadTare: "none",
+    cadCam: "iso",
+    uiStandupMode: 0,
+    uiGimbalHold: true,
+    uiChassisMode: 0,
+    recovery250N: false,
+    uiTorquePct: 60,
+    uiMaxVx: 1.2,
+    uiMaxWz: 2.5,
+    uiMaxDz: 0.04,
+    benchText: "--",
+    cliFilter: "ALL",
+    cliSearch: "",
+    cliPaused: false,
+    cliEvents: [],
+    cliBuses: [],
+    pendingDel: null,
+    palette: {},
+    cad: new window.MC02Cad.CadViewport(),
+    scope: new window.MC02Scope.ScopeEngine(),
+    packetSeq: 0,
+    lastPaintMs: 0,
+    ackTimer: null,
+  };
+
+  function readPalette() {
+    document.documentElement.classList.toggle("day", state.daylight);
+    const cs = getComputedStyle(document.documentElement);
+    const keys = [
+      "bg", "surface", "surfaceRaised", "hairline", "matrixStrong", "matrixFaint",
+      "ink", "ink2", "ink3", "accent", "accentSoft", "pass", "passInk",
+      "caution", "cautionInk", "fault", "bleAccent", "trace1", "trace2", "trace3", "trace4",
+      "cad1", "cad2", "cad3", "cad4", "cad5",
+    ];
+    keys.forEach((k) => { state.palette[k] = cs.getPropertyValue("--" + k).trim(); });
+  }
+
+  function pixelSvg(numOrStar, fill, scale = 2) {
+    const glyphs = {
+      "*": ["150E1F0E15"],
+      "01": ["0E11131519110E", "040C040404040E"],
+      "02": ["0E11131519110E", "0E11010204081F"],
+      "03": ["0E11131519110E", "1E01010E01011E"],
+      "04": ["0E11131519110E", "02060A121F0202"],
+      "05": ["0E11131519110E", "1F10101E01011E"],
+      "06": ["0E11131519110E", "0610101E11110E"],
+    };
+    const arr = glyphs[numOrStar] || glyphs["*"];
+    let d = "";
+    arr.forEach((hex, gi) => {
+      const pairs = hex.match(/../g) || [];
+      pairs.forEach((byteHex, r) => {
+        const v = parseInt(byteHex, 16);
+        for (let c = 0; c < 5; c++) {
+          if (v & (16 >> c)) d += `M${c + gi * 6} ${r}h1v1h-1z`;
+        }
+      });
+    });
+    const w = arr.length * 6 - 1;
+    const h = numOrStar === "*" ? 5 : 7;
+    return `<svg aria-hidden="true" width="${w * scale}" height="${h * scale}" viewBox="0 0 ${w} ${h}" fill="${fill}"><path d="${d}"/></svg>`;
+  }
+
+  function renderNav() {
+    const navHtml = TABS.map((t) =>
+      `<button type="button" data-act="tab:${t.id}" class="${state.tab === t.id ? "on" : ""}">
+        ${pixelSvg(t.code, state.tab === t.id ? "#45FE01" : state.palette.ink3, 2)}
+        <span>${t.title}</span><em>${t.sub}</em>
+      </button>`
+    ).join("") + `<div class="rail-footer">
+      <button type="button" data-act="theme:${state.daylight ? 0 : 1}">${state.daylight ? "VOID 深色" : "PAPER 亮色"}</button>
+    </div>`;
+    $("nav").innerHTML = navHtml;
+    $("beacon").innerHTML = pixelSvg("*", state.palette.passInk, 3);
+  }
+
+  function renderActiveTab(preserveScroll = false) {
+    readPalette();
+    renderNav();
+    const view = $("view");
+    const scrollTop = preserveScroll ? view.scrollTop : 0;
+    const ui = window.MC02Ui;
+    const html = [
+      ui.renderLinkTab,
+      ui.renderInputTab,
+      ui.renderPoseTab,
+      ui.renderScopeTab,
+      ui.renderPolicyTab,
+      ui.renderSerialRecTab,
+    ][state.tab](state);
+    view.innerHTML = html;
+    view.scrollTop = scrollTop;
+
+    if (state.tab === 2) attachPoseListeners();
+    if (state.tab === 3) attachScopeListeners();
+    if (state.tab === 5) renderCliTerminal();
+    paintDynamic();
+  }
+
+  function showAckBanner(text, ok) {
+    clearTimeout(state.ackTimer);
+    const el = $("ack-strip");
+    el.textContent = `${text}    [點擊關閉]`;
+    el.className = ok ? "" : "err";
+    el.hidden = false;
+    state.ackTimer = setTimeout(() => { el.hidden = true; }, 4500);
+  }
+
+  function beepClick() {
+    if (!state.sound || !window.AudioContext) return;
+    try {
+      const ctx = new AudioContext();
+      const osc = ctx.createOscillator();
+      const g = ctx.createGain();
+      g.gain.value = 0.025;
+      osc.connect(g);
+      g.connect(ctx.destination);
+      osc.start();
+      osc.stop(ctx.currentTime + 0.035);
+      osc.onended = () => ctx.close();
+    } catch (_) {}
+  }
+
+  function sendWs(obj) {
+    if (state.ws && state.ws.readyState === WebSocket.OPEN) {
+      state.ws.send(JSON.stringify(obj));
+    }
+  }
+
+  function attachPoseListeners() {
+    const canvas = $("cad-canvas");
+    if (!canvas) return;
+    state.cad.attach(canvas);
+    let dragging = false, lastX = 0, lastY = 0;
+    canvas.onpointerdown = (e) => {
+      dragging = true;
+      lastX = e.clientX;
+      lastY = e.clientY;
+      canvas.setPointerCapture(e.pointerId);
+    };
+    canvas.onpointermove = (e) => {
+      if (!dragging) return;
+      state.cad.az += (e.clientX - lastX) * 0.45;
+      state.cad.el = Math.max(-85, Math.min(89, state.cad.el + (e.clientY - lastY) * 0.45));
+      lastX = e.clientX;
+      lastY = e.clientY;
+    };
+    canvas.onpointerup = canvas.onpointercancel = () => { dragging = false; };
+    canvas.onwheel = (e) => {
+      e.preventDefault();
+      state.cad.zoom = Math.max(0.4, Math.min(2.6, state.cad.zoom * (e.deltaY > 0 ? 0.92 : 1.08)));
+    };
+  }
+
+  function attachScopeListeners() {
+    const canvas = $("scope-canvas");
+    if (!canvas) return;
+    const seek = (clientX) => {
+      const r = canvas.getBoundingClientRect();
+      const frac = Math.max(0, Math.min(1, (clientX - 54 - r.left) / Math.max(1, r.width - 66)));
+      state.scope.follow = false;
+      state.scope.cursorFrac = frac;
+      if (state.tab === 3) renderScopeButtonsState();
+    };
+    canvas.onpointerdown = (e) => {
+      canvas.setPointerCapture(e.pointerId);
+      seek(e.clientX);
+    };
+    canvas.onpointermove = (e) => {
+      if (canvas.hasPointerCapture(e.pointerId)) seek(e.clientX);
+    };
+    canvas.ondblclick = () => {
+      state.scope.follow = true;
+      state.scope.cursorFrac = null;
+      if (state.tab === 3) renderScopeButtonsState();
+    };
+    canvas.onkeydown = (e) => {
+      if (e.key === "ArrowLeft" || e.key === "ArrowRight") {
+        e.preventDefault();
+        state.scope.follow = false;
+        const cur = state.scope.cursorFrac ?? 1.0;
+        const step = 0.01;
+        state.scope.cursorFrac = Math.max(0, Math.min(1, cur + (e.key === "ArrowLeft" ? -step : step)));
+        if (state.tab === 3) renderScopeButtonsState();
+      }
+    };
+    const alphaEl = $("sc-alpha");
+    if (alphaEl) {
+      alphaEl.oninput = () => {
+        state.scope.emaAlpha = Number(alphaEl.value);
+        const lbl = alphaEl.previousElementSibling;
+        if (lbl) lbl.textContent = `α=${state.scope.emaAlpha.toFixed(2)}`;
+      };
+    }
+  }
+
+  function renderScopeButtonsState() {
+    const btn = document.querySelector('[data-act="sc-follow"]');
+    if (btn) btn.setAttribute("aria-pressed", String(state.scope.follow));
+  }
+
+  function renderCliTerminal() {
+    const busWrap = $("cli-buses");
+    if (busWrap) {
+      if (!state.cliBuses.length) {
+        busWrap.innerHTML = `<div class="well" style="grid-column:1/-1"><small>尚未收到 0x85 FDCAN 匯流排快照</small></div>`;
+      } else {
+        busWrap.innerHTML = state.cliBuses.map((b) => `
+          <div class="bus-card ${b.warn ? "warn" : ""}">
+            <div class="between"><strong>${window.MC02Ui.esc(b.bus)}</strong><small>${window.MC02Ui.esc(b.updated_at)}</small></div>
+            <div class="mono">TEC=${b.tec} REC=${b.rec} LEC=${b.lec} (${window.MC02Ui.esc(b.lec_label)})</div>
+            <small>${b.bo === null ? "BO/EP/EW 未上報" : `BO=${b.bo} EP=${b.ep} EW=${b.ew}`}</small>
+          </div>
+        `).join("");
+      }
+    }
+
+    const term = $("cli-terminal");
+    if (term) {
+      const q = (state.cliSearch || "").trim().toLowerCase();
+      const flt = state.cliFilter;
+      const filtered = state.cliEvents.filter((ev) => {
+        if (flt === "CLI" && ev.source !== "CLI") return false;
+        if (flt === "CAN" && ev.source !== "CAN") return false;
+        if (flt === "ACK" && ev.source !== "ACK" && ev.source !== "REQ") return false;
+        if (flt === "WARN" && ev.level === "INFO") return false;
+        if (q && !ev.text.toLowerCase().includes(q) && !ev.source.toLowerCase().includes(q)) return false;
+        return true;
+      });
+      const prevTop = term.scrollTop;
+      term.innerHTML = filtered.slice(-300).map((ev) => `
+        <div class="cli-line lvl-${window.MC02Ui.esc(ev.level)}">
+          <span class="cli-ts">${window.MC02Ui.esc(ev.ts)}</span>
+          <span class="cli-src">[${window.MC02Ui.esc(ev.source)}]</span>
+          <span>${window.MC02Ui.esc(ev.level)}</span>
+          <span>${window.MC02Ui.esc(ev.text)}</span>
+        </div>
+      `).join("") || `<div class="well"><small>暫無符合條件的終端事件</small></div>`;
+      if (!state.cliPaused) term.scrollTop = term.scrollHeight;
+      else term.scrollTop = prevTop;
+    }
+
+    const st = state.status?.cli_stats;
+    if (st) {
+      put("cli-stats-line", `Chunks: ${st.chunks || 0} | Lines: ${st.lines || 0} | Bytes: ${st.bytes || 0} | Seq Gaps: ${st.seq_gaps || 0}`);
+    }
+  }
+
+  function paintBeatCanvas(id, online, stale) {
+    const c = $(id);
+    if (!c || !c.clientWidth || !c.clientHeight) return;
+    const w = c.clientWidth, h = c.clientHeight;
+    if (c.width !== w || c.height !== h) { c.width = w; c.height = h; }
+    const g = c.getContext("2d");
+    g.clearRect(0, 0, w, h);
+    const n = Math.floor(w / 5);
+    for (let i = 0; i < n; i++) {
+      const d = (state.packetSeq - i + n) % n;
+      g.fillStyle = !online || stale
+        ? state.palette.ink3
+        : d < 4 ? state.palette.pass : d < 14 ? state.palette.accent : state.palette.hairline;
+      g.fillRect(i * 5, 0, 3, h);
+    }
+  }
+
+  function paintTopChrome() {
+    const st = state.status || {};
+    const tlm = state.tlm;
+    const ext = state.ext;
+    const online = Boolean(st.link_connected);
+    const stale = Boolean(st.is_stale);
+
+    const linkText = !online
+      ? "OFFLINE"
+      : stale ? "STALE" : `${String(st.link_mode || "").toUpperCase()} ${st.telemetry_hz || 0}Hz`;
+    put("top-link", linkText);
+    $("top-link").style.color = !online ? state.palette.ink2 : stale ? state.palette.cautionInk : state.palette.passInk;
+
+    const upSec = tlm ? Math.floor((tlm.uptime_ms || 0) / 1000) : 0;
+    put("top-rx", `${st.rx_tlm_count || 0} / ${String(Math.floor(upSec / 60)).padStart(2, "0")}:${String(upSec % 60).padStart(2, "0")}`);
+
+    const stateEl = $("top-state");
+    if (tlm) {
+      const modeLbl = tlm.rl_fault ? "FAULT" : tlm.is_hw_enabled ? "ACTIVE" : tlm.is_armed ? "ARMED" : "LOCKED";
+      stateEl.textContent = modeLbl;
+      stateEl.className = "badge " + (tlm.rl_fault ? "fail" : tlm.is_hw_enabled ? "" : tlm.is_armed ? "warn" : "knock");
+    } else {
+      stateEl.textContent = "LOCKED";
+      stateEl.className = "badge knock";
+    }
+
+    put("top-loop", tlm ? `${tlm.loop_hz}Hz / ${tlm.infer_last_us}us` : "-- / -- us");
+    const batV = ext ? `${ext.battery_v.toFixed(1)}V` : "--V";
+    const tempC = tlm ? `${tlm.max_motor_temp_c}C` : "--C";
+    put("top-bat", `${batV} / ${tempC}`);
+
+    const lanBadge = $("lan-badge");
+    if (lanBadge) lanBadge.hidden = st.bind_host !== "0.0.0.0";
+
+    const faultStrip = $("fault-strip");
+    if (tlm && tlm.rl_fault) {
+      faultStrip.hidden = false;
+      faultStrip.className = "";
+      faultStrip.textContent = `FAULT // ${tlm.rl_fault_name || "FAULT"} — 按 [SPACE] 急停`;
+    } else if (stale) {
+      faultStrip.hidden = false;
+      faultStrip.className = "stale";
+      faultStrip.textContent = "STALE LINK // 超過 500 ms 未收到 MC02 遙測封包";
+    } else {
+      faultStrip.hidden = true;
+    }
+
+    paintBeatCanvas("beat", online, stale);
+    put("footer-right", `WS: ${state.wsConnected ? "LIVE" : "RECONNECTING"} // SPACE = E-STOP`);
+  }
+
+  function paintDynamic() {
+    paintTopChrome();
+    const st = state.status || {};
+    const tlm = state.tlm;
+    const ext = state.ext;
+    const br = state.bridge;
+
+    if (state.tab === 0) {
+      put("lk-hz", `${st.telemetry_hz || 0} Hz`);
+      put("lk-rx", st.rx_tlm_count || 0);
+      put("lk-tx", st.tx_cmd_count || 0);
+      put("lk-crc", st.crc_errors || 0);
+      const cs = st.cli_stats || {};
+      put("lk-cli", `${cs.chunks || 0} / ${cs.lines || 0}`);
+      put("lk-ws", st.ws_clients || 1);
+      paintBeatCanvas("link-beat-bar", Boolean(st.link_connected), Boolean(st.is_stale));
+      put("ds5-bt", br ? (br.is_bt_connected ? (br.is_deadman_pressed ? "ONLINE (L1使能)" : "ONLINE") : "DISCONNECTED") : "--");
+      put("ds5-bat", br ? `${br.battery_percent}%` : "--%");
+      put("ds5-mac", br ? `${br.ds5_mac}${br.is_mac_locked ? " [LOCKED]" : ""}` : "--");
+      put("ds5-up", br ? `${(br.pico_uptime_ms / 1000).toFixed(1)}s / ${br.is_mc02_alive ? "ALIVE" : "WAIT"}` : "--");
+    } else if (state.tab === 1) {
+      window.MC02Keymap.drawDs5Radar($("ds5-radar"), br, state.palette);
+      window.MC02Keymap.DS5_BUTTONS.forEach((b) => {
+        const el = $("ds5-btn-" + b.bit);
+        if (el) el.classList.toggle("lit", Boolean(br && (br.buttons & b.mask)));
+      });
+      const draft = state.keymapDraft;
+      if (draft) {
+        draft.axes.forEach((ax, i) => {
+          const raw = window.MC02Keymap.readRawSource(ax.sourceId, br);
+          const out = window.MC02Keymap.evaluateAxis(ax, raw);
+          put("ax-raw-" + i, raw.toFixed(2));
+          put("ax-out-" + i, out.toFixed(2));
+          window.MC02Keymap.drawAxisCurve($("ax-curve-" + i), ax, raw, state.palette);
+        });
+      }
+    } else if (state.tab === 2) {
+      state.cad.render(tlm, ext, state.leftLeg, state.rightLeg, state.palette);
+      window.MC02Cad.drawSagittalLeg($("leg-canvas-0"), state.leftLeg, 0, state.palette);
+      window.MC02Cad.drawSagittalLeg($("leg-canvas-1"), state.rightLeg, 1, state.palette);
+      window.MC02Cad.drawAdi($("adi-canvas"), tlm?.roll_deg || 0, tlm?.pitch_deg || 0, state.palette);
+
+      [state.leftLeg, state.rightLeg].forEach((leg, s) => {
+        const qf = tlm ? tlm.q_hip_rad[s * 2] : 0;
+        const qr = tlm ? tlm.q_hip_rad[s * 2 + 1] : 0;
+        const diff = qf - qr;
+        put("leg-valid-" + s, leg ? (leg.valid ? "CLOSED OK" : "FALLBACK") : "--");
+        put("leg-q-" + s, `${qf.toFixed(3)} / ${qr.toFixed(3)}`);
+        put("leg-l0-" + s, leg ? `${leg.virtual_length_m.toFixed(3)} m` : "--");
+        put("leg-diff-" + s, `${diff >= 0 ? "+" : ""}${diff.toFixed(3)} rad`);
+        put("leg-w-" + s, tlm ? `${tlm.dq_wheel_rad_s[s].toFixed(1)} r/s | ${tlm.tau_wheel_nm[s].toFixed(2)} Nm` : "--");
+
+        const bad = diff <= -1.16 || diff >= 1.06;
+        const warn = diff <= -1.06 || diff >= 0.96;
+        const gTxt = $("guard-txt-" + s);
+        if (gTxt) {
+          gTxt.textContent = `${bad ? "LIMIT / " : ""}${diff.toFixed(3)} rad (${(diff * 57.2958).toFixed(1)}°)`;
+          gTxt.className = bad ? "failText" : warn ? "warnText" : "passText";
+        }
+        const gc = $("guard-bar-" + s);
+        if (gc && gc.clientWidth) {
+          const w = gc.clientWidth, h = gc.clientHeight;
+          gc.width = w; gc.height = h;
+          const g = gc.getContext("2d");
+          const x = (v) => Math.max(0, Math.min(1, (v + 1.16) / 2.22)) * w;
+          g.fillStyle = state.palette.matrixStrong; g.fillRect(0, 0, w, h);
+          g.fillStyle = state.palette.caution; g.fillRect(0, 0, x(-1.06), h); g.fillRect(x(0.96), 0, w - x(0.96), h);
+          g.fillStyle = bad ? state.palette.fault : warn ? state.palette.caution : state.palette.pass;
+          g.fillRect(x(0), 0, x(diff) - x(0), h);
+          g.fillStyle = state.palette.ink; g.fillRect(x(0), 0, 2, h); g.fillRect(x(diff) - 1, 0, 3, h);
+        }
+      });
+
+      put("pose-pitch", tlm ? `${tlm.pitch_deg.toFixed(2)} deg` : "--");
+      put("pose-roll", tlm ? `${tlm.roll_deg.toFixed(2)} deg` : "--");
+      put("pose-yaw", tlm ? `${tlm.yaw_deg.toFixed(2)} deg` : "--");
+      put("pose-gimbal", ext ? `${(ext.gimbal_yaw_rad * 57.3).toFixed(1)}° / ${(ext.gimbal_pitch_rad * 57.3).toFixed(1)}°` : "--");
+      put("pose-vest", ext ? `${ext.v_est_mps.toFixed(2)} m/s | ${ext.stagger_mm.toFixed(1)} mm` : "--");
+      put("pose-pwr", ext ? `${ext.battery_v.toFixed(2)}V / ${ext.bus_current_a.toFixed(1)}A / ${ext.power_w.toFixed(0)}W` : "--");
+    } else if (state.tab === 3) {
+      const res = state.scope.render($("scope-canvas"), state.palette);
+      if (res) {
+        put("sc-div", `${(state.scope.windowSec / 10).toFixed(1)} s/div | ${res.div.toFixed(res.div >= 1 ? 1 : 2)} /div`);
+        put("sc-cursor", res.cursorRelT === null ? "拖曳或左右鍵檢視游標；雙擊恢復 Follow" : `T ${res.cursorRelT.toFixed(3)} s`);
+        res.stats.forEach((s, i) => {
+          put("sc-cur-" + i, s.hasData ? s.cur.toFixed(3) : "--");
+          put("sc-stats-" + i, s.hasData ? `${s.min.toFixed(2)}..${s.max.toFixed(2)} (μ${s.mean.toFixed(2)} σ${s.std.toFixed(2)})` : "--");
+          const sw = $("sc-swatch-" + i);
+          if (sw && sw.clientWidth) {
+            sw.width = sw.clientWidth; sw.height = sw.clientHeight;
+            const g = sw.getContext("2d");
+            g.strokeStyle = state.palette["trace" + (i + 1)];
+            g.lineWidth = 2;
+            g.setLineDash(window.MC02Scope.DASH_PATTERNS[i]);
+            g.beginPath(); g.moveTo(0, sw.height / 2); g.lineTo(sw.width, sw.height / 2); g.stroke();
+          }
+        });
+      }
+    } else if (state.tab === 4) {
+      const pb = $("pol-phase-badge");
+      if (pb) {
+        const ph = ext ? ext.standup_phase_label : "IDLE";
+        pb.textContent = ph;
+        pb.className = "badge " + (ph === "RL ACTIVE" ? "" : ph === "FAULT" ? "fail" : ph === "IDLE" ? "knock" : "warn");
+      }
+      const blend = ext ? (ext.blend_weight_pct || 0) : 0;
+      put("pol-blend-val", `BLEND ${blend}%`);
+      const bb = $("pol-blend-bar");
+      if (bb && bb.clientWidth) {
+        bb.width = bb.clientWidth; bb.height = bb.clientHeight;
+        const g = bb.getContext("2d");
+        g.fillStyle = state.palette.bg; g.fillRect(0, 0, bb.width, bb.height);
+        g.fillStyle = state.palette.pass; g.fillRect(0, 0, (bb.width * blend) / 100, bb.height);
+      }
+      const online = Boolean(st.link_connected && !st.is_stale);
+      const mask = tlm ? (tlm.motor_online_mask || 0) : 0;
+      const nodeOk = [
+        online && Boolean(tlm?.is_imu_online),
+        online && Boolean(mask & 1),
+        online && Boolean(mask & 2),
+        online && Boolean(mask & 4),
+        online && Boolean(mask & 8),
+        online && Boolean(mask & 16),
+        online && Boolean(mask & 32),
+      ];
+      nodeOk.forEach((ok, i) => {
+        const tile = $("pol-node-" + i);
+        if (tile) tile.classList.toggle("online", ok);
+      });
+
+      const maxGxy = tlm ? Math.max(Math.abs(tlm.gyro_rad_s[0]), Math.abs(tlm.gyro_rad_s[1])) : 0;
+      const nom = [0.425, -0.225, 0.425, -0.225];
+      const maxNomErr = tlm ? Math.max(...tlm.q_hip_rad.map((v, i) => Math.abs(v - nom[i]))) : 0;
+      const gateList = [
+        [tlm ? `${Math.abs(tlm.pitch_deg).toFixed(1)}°` : "--", Boolean(ext?.is_pitch_gate_ok)],
+        [tlm ? `${Math.abs(tlm.roll_deg).toFixed(1)}°` : "--", Boolean(ext?.is_roll_gate_ok)],
+        [tlm ? `${maxGxy.toFixed(2)} rad/s` : "--", Boolean(ext?.is_gyro_gate_ok)],
+        [ext ? `${Math.abs(ext.v_est_mps).toFixed(2)} m/s` : "--", Boolean(ext?.is_vel_gate_ok)],
+        [tlm ? `${maxNomErr.toFixed(3)} rad` : "--", Boolean(ext?.is_hip_nom_gate_ok)],
+        [ext ? `${Math.abs(ext.stagger_mm).toFixed(1)} mm` : "--", Boolean(ext?.is_stagger_gate_ok)],
+      ];
+      gateList.forEach(([val, ok], i) => {
+        put("gate-v-" + i, val);
+        const gb = $("gate-b-" + i);
+        if (gb) {
+          gb.textContent = ok ? "PASS" : "WAIT";
+          gb.className = "badge " + (ok ? "" : "warn");
+        }
+      });
+      put("pol-dwell", `${ext ? ext.handoff_dwell_ms : 0} / 300 ms`);
+
+      for (let i = 0; i < 6; i++) {
+        const v = ext ? (ext.rl_action[i] || 0) : 0;
+        put("rl-act-v-" + i, (v >= 0 ? "+" : "") + v.toFixed(3));
+        const c = $("rl-act-" + i);
+        if (c && c.clientWidth) {
+          c.width = c.clientWidth; c.height = c.clientHeight;
+          const g = c.getContext("2d");
+          g.fillStyle = state.palette.bg; g.fillRect(0, 0, c.width, c.height);
+          g.fillStyle = v >= 0 ? state.palette.pass : state.palette.caution;
+          g.fillRect(c.width / 2, 0, (v * c.width) / 2, c.height);
+          g.fillStyle = state.palette.ink3; g.fillRect(c.width / 2, 0, 1, c.height);
+        }
+      }
+
+      const lastUs = tlm ? tlm.infer_last_us : 0;
+      put("dwt-last", lastUs ? `${lastUs} us` : "--");
+      put("dwt-max", tlm ? `${tlm.infer_max_us} us` : "--");
+      put("dwt-hz", tlm ? `${tlm.loop_hz} Hz` : "--");
+      put("dwt-bench", state.benchText);
+      const dwtBar = $("pol-dwt-bar");
+      if (dwtBar && dwtBar.clientWidth) {
+        dwtBar.width = dwtBar.clientWidth; dwtBar.height = dwtBar.clientHeight;
+        const g = dwtBar.getContext("2d");
+        g.fillStyle = state.palette.bg; g.fillRect(0, 0, dwtBar.width, dwtBar.height);
+        const frac = Math.min(1, lastUs / 2000);
+        g.fillStyle = lastUs < 500 ? state.palette.pass : lastUs < 1200 ? state.palette.caution : state.palette.fault;
+        g.fillRect(0, 0, dwtBar.width * frac, dwtBar.height);
+      }
+    } else if (state.tab === 5) {
+      const rec = st.recorder || {};
+      put("rc-elapsed", window.MC02Ui.fmtClockMs(rec.elapsed_ms));
+      put("rc-rows", rec.samples || 0);
+      put("rc-bytes", window.MC02Ui.fmtBytes(rec.bytes_written));
+      put("rc-rate", `${rec.write_hz || 0}Hz / ${window.MC02Ui.fmtBytes(rec.write_bps)}/s`);
+      put("rc-free", window.MC02Ui.fmtBytes(rec.free_bytes));
+    }
+  }
+
+  function handleWsMessage(raw) {
+    let msg;
+    try { msg = JSON.parse(raw); } catch (_) { return; }
+    const type = msg.type;
+
+    if (type === "init") {
+      state.status = msg.status || {};
+      state.tlm = msg.tlm;
+      state.ext = msg.ext;
+      state.leftLeg = msg.left_leg;
+      state.rightLeg = msg.right_leg;
+      state.bridge = msg.bridge;
+      state.presets = msg.presets || [];
+      state.standupModes = msg.standup_modes || [];
+      state.serialPorts = msg.serial_ports || [];
+      if (!state.keymapDraft && msg.keymap) state.keymapDraft = structuredClone(msg.keymap);
+      if (state.status.pico_host) state.picoHostInput = state.status.pico_host;
+      if (state.status.pico_port) state.picoPortInput = state.status.pico_port;
+      if (state.status.serial_port) state.serialPortInput = state.status.serial_port;
+      if (state.status.link_mode && state.status.link_mode !== "disconnected") {
+        state.uiLinkMode = state.status.link_mode;
+      }
+      state.cliEvents = msg.cli_events || [];
+      state.cliBuses = msg.cli_buses || [];
+      renderActiveTab(true);
+    } else if (type === "tlm") {
+      state.tlm = msg.tlm;
+      state.ext = msg.ext;
+      state.leftLeg = msg.left_leg;
+      state.rightLeg = msg.right_leg;
+      state.packetSeq = (state.packetSeq + 1) & 0xFFFF;
+      state.scope.pushSample(msg.tlm, msg.ext);
+      if (msg.ext && state.tab !== 4) {
+        state.uiStandupMode = msg.ext.standup_mode;
+        state.uiGimbalHold = msg.ext.is_gimbal_hold_active;
+        state.uiChassisMode = msg.ext.chassis_mode;
+      }
+    } else if (type === "bridge") {
+      state.bridge = msg.data;
+      if (state.captureActionIdx >= 0 && msg.data && msg.data.buttons) {
+        const idx = state.captureActionIdx;
+        state.captureActionIdx = -1;
+        state.keymapDraft.actionMasks[idx] = msg.data.buttons;
+        state.keymapDirty = true;
+        showAckBanner(`已抓包綁定 ${window.MC02Keymap.ROBOT_ACTIONS[idx].label} <- ${window.MC02Keymap.formatButtonMask(msg.data.buttons)}`, true);
+        if (state.tab === 1) renderActiveTab(true);
+      }
+    } else if (type === "cli") {
+      if (Array.isArray(msg.events)) {
+        state.cliEvents.push(...msg.events);
+        if (state.cliEvents.length > 2000) state.cliEvents.splice(0, state.cliEvents.length - 2000);
+      }
+      if (Array.isArray(msg.buses)) state.cliBuses = msg.buses;
+      if (state.status) state.status.cli_stats = msg.stats || state.status.cli_stats;
+      if (state.tab === 5) renderCliTerminal();
+    } else if (type === "cli_reset") {
+      state.cliEvents = [];
+      state.cliBuses = msg.buses || [];
+      if (state.tab === 5) renderCliTerminal();
+    } else if (type === "ack") {
+      const a = msg.data || {};
+      const rtt = a.rtt_ms != null ? ` (${a.rtt_ms} ms)` : "";
+      showAckBanner(`[${a.cmd_name || "CMD"}] ${a.status_message || ""}${rtt}`, Boolean(a.ok));
+      if (a.ok && a.cmd_id === 0x0E && Array.isArray(a.result_i16)) {
+        state.benchText = `${a.result_i16[0]}/${a.result_i16[1]}/${a.result_i16[2]} us`;
+        if (state.tab === 4) put("dwt-bench", state.benchText);
+      }
+    } else if (type === "keymap") {
+      if (msg.data) {
+        state.keymapDraft = structuredClone(msg.data);
+        state.keymapDirty = false;
+        showAckBanner(`已從 Pico 同步鍵位: ${msg.data.name} (#${msg.data.hashHex})`, true);
+        if (state.tab === 1) renderActiveTab(true);
+      }
+    } else if (type === "status") {
+      const prev = state.status || {};
+      const next = msg.data || {};
+      const prevRec = prev.recorder?.active;
+      const prevSessLen = (prev.recorder?.sessions || []).length;
+      const prevBr = JSON.stringify(prev.bridges || {});
+      const nextBr = JSON.stringify(next.bridges || {});
+      const prevMode = prev.link_mode;
+      const prevConn = prev.link_connected;
+      state.status = next;
+      if (state.tab === 0 && (prevMode !== next.link_mode || prevConn !== next.link_connected || prev.link_message !== next.link_message)) {
+        renderActiveTab(true);
+      } else if (state.tab === 5 && (prevRec !== next.recorder?.active || prevSessLen !== (next.recorder?.sessions || []).length || prevBr !== nextBr)) {
+        const activeTag = document.activeElement?.tagName;
+        if (activeTag !== "INPUT" && activeTag !== "SELECT") {
+          renderActiveTab(true);
+        }
+      }
+    } else if (type === "serial_ports") {
+      state.serialPorts = msg.ports || [];
+      if (state.status) state.status.pyserial_available = Boolean(msg.pyserial);
+      if (state.tab === 0) renderActiveTab(true);
+    }
+  }
+
+  function connectWs() {
+    const proto = location.protocol === "https:" ? "wss:" : "ws:";
+    const ws = new WebSocket(`${proto}//${location.host}/ws`);
+    state.ws = ws;
+    ws.onopen = () => {
+      state.wsConnected = true;
+      state.wsRetryMs = 500;
+    };
+    ws.onmessage = (e) => handleWsMessage(e.data);
+    ws.onclose = () => {
+      state.wsConnected = false;
+      setTimeout(connectWs, state.wsRetryMs);
+      state.wsRetryMs = Math.min(4000, state.wsRetryMs * 1.5);
+    };
+  }
+
+  function handleAction(actStr) {
+    beepClick();
+    const colon = actStr.indexOf(":");
+    const act = colon >= 0 ? actStr.slice(0, colon) : actStr;
+    const arg = colon >= 0 ? actStr.slice(colon + 1) : "";
+
+    switch (act) {
+      case "tab":
+        state.tab = Number(arg);
+        state.captureActionIdx = -1;
+        renderActiveTab(false);
+        return;
+      case "theme":
+        state.daylight = arg === "1";
+        localStorage.setItem("mc02_daylight", state.daylight ? "1" : "0");
+        renderActiveTab(true);
+        return;
+      case "hud":
+        state.hudHz = Number(arg) === 20 ? 20 : 50;
+        localStorage.setItem("mc02_hud_hz", String(state.hudHz));
+        renderActiveTab(true);
+        return;
+      case "toggle-sound":
+        state.sound = !state.sound;
+        localStorage.setItem("mc02_sound", state.sound ? "1" : "0");
+        renderActiveTab(true);
+        return;
+      case "link-mode":
+        state.uiLinkMode = arg;
+        renderActiveTab(true);
+        return;
+      case "connect-link":
+        sendWs({
+          type: "connect",
+          mode: state.uiLinkMode,
+          host: state.picoHostInput,
+          port: Number(state.picoPortInput),
+          serial_port: state.serialPortInput,
+          baud: Number(state.serialBaudInput),
+        });
+        return;
+      case "disconnect-link":
+        sendWs({ type: "disconnect" });
+        return;
+      case "refresh-serial":
+        sendWs({ type: "refresh_serial" });
+        return;
+      case "demo-scen":
+        state.demoScenario = arg;
+        sendWs({ type: "demo_scenario", scenario: arg });
+        renderActiveTab(true);
+        return;
+      case "pico-mac-lock":
+        sendWs({ type: "cmd", cmd_id: 0x21, arg_u8: Number(arg) });
+        return;
+      case "pico-forget-bt":
+        sendWs({ type: "cmd", cmd_id: 0x22 });
+        return;
+      case "pico-led-test":
+        sendWs({
+          type: "cmd",
+          cmd_id: 0x20,
+          arg_i16: [
+            Number($("led-r")?.value || 0),
+            Number($("led-g")?.value || 0),
+            Number($("led-b")?.value || 0),
+            Number($("led-rumble")?.value || 0),
+          ],
+        });
+        return;
+      case "km-preset": {
+        const found = state.presets.find((p) => p.presetId === Number(arg));
+        if (found) {
+          state.keymapDraft = structuredClone(found);
+          state.keymapDirty = false;
+          renderActiveTab(true);
+        }
+        return;
+      }
+      case "km-pull":
+        sendWs({ type: "keymap_get" });
+        return;
+      case "km-push":
+        if (state.keymapDraft) {
+          sendWs({ type: "keymap_push", profile: state.keymapDraft, persist: Boolean(state.keymapDraft.persistToFlash) });
+          state.keymapDirty = false;
+          renderActiveTab(true);
+        }
+        return;
+      case "km-toggle-persist":
+        state.keymapDraft.persistToFlash = !state.keymapDraft.persistToFlash;
+        state.keymapDirty = true;
+        renderActiveTab(true);
+        return;
+      case "km-toggle-latch":
+        state.keymapDraft.deadmanLatchMode = !state.keymapDraft.deadmanLatchMode;
+        state.keymapDirty = true;
+        renderActiveTab(true);
+        return;
+      case "km-invert": {
+        const i = Number(arg);
+        state.keymapDraft.axes[i].invert = !state.keymapDraft.axes[i].invert;
+        state.keymapDraft.presetId = 255;
+        state.keymapDirty = true;
+        renderActiveTab(true);
+        return;
+      }
+      case "km-edit-mask": {
+        const i = Number(arg);
+        state.editingMaskIdx = state.editingMaskIdx === i ? -1 : i;
+        renderActiveTab(true);
+        return;
+      }
+      case "km-capture": {
+        const i = Number(arg);
+        state.captureActionIdx = state.captureActionIdx === i ? -1 : i;
+        renderActiveTab(true);
+        return;
+      }
+      case "km-export":
+        state.kmJsonOpen = true;
+        state.kmJsonText = JSON.stringify(state.keymapDraft, null, 2);
+        renderActiveTab(true);
+        return;
+      case "km-import-toggle":
+        state.kmJsonOpen = !state.kmJsonOpen;
+        renderActiveTab(true);
+        return;
+      case "km-import-apply":
+        try {
+          const obj = JSON.parse($("km-json-text")?.value || "{}");
+          fetch("/api/keymap/validate", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify(obj),
+          })
+            .then((r) => r.json())
+            .then((res) => {
+              if (!res.ok) throw new Error(res.error || "格式不符");
+              state.keymapDraft = res.profile;
+              state.keymapDirty = true;
+              state.kmJsonOpen = false;
+              showAckBanner("已匯入鍵位配置，請檢查後點擊下發至 Pico", true);
+              renderActiveTab(true);
+            })
+            .catch((e) => showAckBanner("匯入失敗: " + e.message, false));
+        } catch (e) {
+          showAckBanner("JSON 解析失敗: " + e.message, false);
+        }
+        return;
+      case "cad-cam":
+        state.cadCam = arg;
+        state.cad.setCameraPreset(arg);
+        renderActiveTab(true);
+        return;
+      case "cad-tare":
+        state.cadTare = arg;
+        state.cad.setTare(arg, state.tlm);
+        renderActiveTab(true);
+        return;
+      case "sc-group":
+        state.scope.groupIdx = Number(arg);
+        state.scope.mutedMask = 0;
+        renderActiveTab(true);
+        return;
+      case "sc-win":
+        state.scope.windowSec = Number(arg);
+        renderActiveTab(true);
+        return;
+      case "sc-autoscale":
+        state.scope.autoScale = !state.scope.autoScale;
+        renderActiveTab(true);
+        return;
+      case "sc-ema":
+        state.scope.emaEnabled = !state.scope.emaEnabled;
+        renderActiveTab(true);
+        return;
+      case "sc-freeze":
+        state.scope.frozen = !state.scope.frozen;
+        renderActiveTab(true);
+        return;
+      case "sc-follow":
+        state.scope.follow = true;
+        state.scope.cursorFrac = null;
+        renderActiveTab(true);
+        return;
+      case "sc-clear":
+        state.scope.clear();
+        return;
+      case "sc-mute":
+        state.scope.mutedMask ^= (1 << Number(arg));
+        renderActiveTab(true);
+        return;
+      case "pol-standup":
+        state.uiStandupMode = Number(arg);
+        sendWs({
+          type: "cmd",
+          cmd_id: 0x0F,
+          arg_u8: state.uiStandupMode,
+          arg_i16: [state.uiGimbalHold ? 1 : 0, 0, 0, 0],
+        });
+        renderActiveTab(true);
+        return;
+      case "pol-gimbal-hold":
+        state.uiGimbalHold = !state.uiGimbalHold;
+        sendWs({
+          type: "cmd",
+          cmd_id: 0x0F,
+          arg_u8: state.uiStandupMode,
+          arg_i16: [state.uiGimbalHold ? 1 : 0, 0, 0, 0],
+        });
+        renderActiveTab(true);
+        return;
+      case "pol-rec-spring":
+        state.recovery250N = arg === "1";
+        renderActiveTab(true);
+        return;
+      case "pol-recovery":
+        sendWs({ type: "cmd", cmd_id: 0x10, arg_u8: arg === "1" ? (state.recovery250N ? 2 : 1) : 0 });
+        return;
+      case "pol-chassis":
+        state.uiChassisMode = Number(arg);
+        sendWs({ type: "cmd", cmd_id: 0x11, arg_u8: state.uiChassisMode });
+        renderActiveTab(true);
+        return;
+      case "pol-model": {
+        const full = Number(arg) === 1;
+        const mit = Boolean(state.tlm?.is_pure_torque_mit);
+        sendWs({ type: "cmd", cmd_id: 0x09, arg_u8: (full ? 1 : 0) | (mit ? 2 : 0) });
+        return;
+      }
+      case "pol-mit": {
+        const full = Boolean(state.tlm?.is_full_model);
+        const mit = Number(arg) === 1;
+        sendWs({ type: "cmd", cmd_id: 0x09, arg_u8: (full ? 1 : 0) | (mit ? 2 : 0) });
+        return;
+      }
+      case "pol-arm":
+        sendWs({ type: "cmd", cmd_id: 0x0C, arg_u8: Number(arg) });
+        return;
+      case "pol-apply-torque":
+        sendWs({ type: "cmd", cmd_id: 0x0A, arg_f32: [state.uiTorquePct / 100.0, 0, 0] });
+        return;
+      case "pol-apply-limits":
+        state.uiMaxVx = Number($("pol-vx")?.value || 1.2);
+        state.uiMaxWz = Number($("pol-wz")?.value || 2.5);
+        state.uiMaxDz = Number($("pol-dz")?.value || 0.04);
+        sendWs({ type: "cmd", cmd_id: 0x0B, arg_f32: [state.uiMaxVx, state.uiMaxWz, state.uiMaxDz] });
+        return;
+      case "pol-timed-run":
+        sendWs({
+          type: "cmd",
+          cmd_id: 0x0D,
+          arg_i16: [Number($("tr-dur")?.value || 3000), 0, 0, 0],
+          arg_f32: [Number($("tr-vx")?.value || 0), Number($("tr-wz")?.value || 0), Number($("tr-dz")?.value || 0)],
+        });
+        return;
+      case "pol-bench":
+        sendWs({ type: "cmd", cmd_id: 0x0E, arg_i16: [100, 0, 0, 0] });
+        return;
+      case "cli-filter":
+        state.cliFilter = arg;
+        renderActiveTab(true);
+        return;
+      case "cli-pause":
+        state.cliPaused = !state.cliPaused;
+        renderActiveTab(true);
+        return;
+      case "cli-clear":
+        sendWs({ type: "cli_clear" });
+        return;
+      case "cli-demo-inj":
+        sendWs({ type: "cli_inject_demo", kind: arg });
+        return;
+      case "br-tcp-toggle": {
+        const cur = Boolean(state.status?.bridges?.tcp_cli?.enabled);
+        sendWs({ type: "bridge_config", target: "tcp_cli", enabled: !cur, port: Number($("br-tcp-port")?.value || 14551) });
+        return;
+      }
+      case "br-pty-toggle": {
+        const cur = Boolean(state.status?.bridges?.pty?.enabled);
+        sendWs({ type: "bridge_config", target: "pty", enabled: !cur });
+        return;
+      }
+      case "br-vofa-toggle": {
+        const cur = Boolean(state.status?.bridges?.vofa?.tcp_enabled);
+        sendWs({
+          type: "bridge_config",
+          target: "vofa",
+          tcp_enabled: !cur,
+          tcp_port: Number($("br-vofa-port")?.value || 14552),
+          protocol: $("br-vofa-proto")?.value || "justfloat",
+          preset: $("br-vofa-preset")?.value || "att_imu",
+        });
+        return;
+      }
+      case "br-pj-toggle": {
+        const cur = Boolean(state.status?.bridges?.plotjuggler?.enabled);
+        sendWs({
+          type: "bridge_config",
+          target: "plotjuggler",
+          enabled: !cur,
+          host: $("br-pj-host")?.value || "127.0.0.1",
+          port: Number($("br-pj-port")?.value || 9870),
+        });
+        return;
+      }
+      case "rec-start":
+        sendWs({ type: "recorder_start" });
+        return;
+      case "rec-stop":
+        sendWs({ type: "recorder_stop" });
+        return;
+      case "rec-opt": {
+        const cur = Boolean(state.status?.recorder?.[arg]);
+        sendWs({ type: "recorder_settings", [arg]: !cur });
+        return;
+      }
+      case "rec-mark":
+        sendWs({ type: "recorder_marker", label: arg });
+        showAckBanner(`已寫入標記: ${arg}`, true);
+        return;
+      case "rec-mark-custom": {
+        const inp = $("rec-custom-mark");
+        const val = (inp?.value || "").trim();
+        if (val) {
+          sendWs({ type: "recorder_marker", label: val });
+          inp.value = "";
+          showAckBanner(`已寫入標記: ${val}`, true);
+        }
+        return;
+      }
+      case "rec-del":
+        if (state.pendingDel === arg) {
+          state.pendingDel = null;
+          sendWs({ type: "recorder_delete", id: arg });
+        } else {
+          state.pendingDel = arg;
+          renderActiveTab(true);
+        }
+        return;
+    }
+  }
+
+  // Global event delegation
+  document.addEventListener("click", (e) => {
+    const stopBtn = e.target.closest("#stop");
+    if (stopBtn) {
+      sendWs({ type: "estop" });
+      showAckBanner("已連發 3 幀緊急停機 [0x01]", false);
+      return;
+    }
+    if (e.target.closest("#ack-strip")) {
+      $("ack-strip").hidden = true;
+      return;
+    }
+    const actEl = e.target.closest("[data-act]");
+    if (actEl && !actEl.disabled) {
+      handleAction(actEl.dataset.act);
+    }
+  });
+
+  document.addEventListener("input", (e) => {
+    const el = e.target;
+    if (el.id === "inp-pico-host") state.picoHostInput = el.value;
+    else if (el.id === "inp-pico-port") state.picoPortInput = Number(el.value);
+    else if (el.id === "inp-serial-port") state.serialPortInput = el.value;
+    else if (el.id === "inp-serial-baud") state.serialBaudInput = Number(el.value);
+    else if (el.id === "pol-torque") {
+      state.uiTorquePct = Number(el.value);
+      put("pol-torque-v", `${state.uiTorquePct}%`);
+    } else if (el.id === "cli-search") {
+      state.cliSearch = el.value;
+      renderCliTerminal();
+    } else if (el.dataset.kmAxis !== undefined) {
+      const idx = Number(el.dataset.kmAxis);
+      const field = el.dataset.kmField;
+      const val = Number(el.value);
+      const ax = state.keymapDraft.axes[idx];
+      ax[field] = val;
+      if (field === "sourceId") {
+        const found = window.MC02Keymap.PHYSICAL_SOURCES.find((s) => s.id === val);
+        ax.source = found ? found.code : "NONE";
+      }
+      if (field === "deadzonePct") put("ax-dzv-" + idx, val + "%");
+      if (field === "expoPct") put("ax-exv-" + idx, val + "%");
+      if (field === "scalePct") put("ax-scv-" + idx, val + "%");
+      state.keymapDraft.presetId = 255;
+      state.keymapDirty = true;
+    } else if (el.dataset.scCustom !== undefined) {
+      const slot = Number(el.dataset.scCustom);
+      state.scope.customCols[slot] = Number(el.value);
+      renderActiveTab(true);
+    } else if (el.id === "br-vofa-proto" || el.id === "br-vofa-preset") {
+      if (state.status?.bridges?.vofa?.tcp_enabled) {
+        sendWs({
+          type: "bridge_config",
+          target: "vofa",
+          tcp_enabled: true,
+          tcp_port: Number($("br-vofa-port")?.value || 14552),
+          protocol: $("br-vofa-proto")?.value || "justfloat",
+          preset: $("br-vofa-preset")?.value || "att_imu",
+        });
+      }
+    }
+  });
+
+  document.addEventListener("change", (e) => {
+    const el = e.target;
+    if (el.dataset.kmMask !== undefined) {
+      const actIdx = Number(el.dataset.kmMask);
+      const bitMask = Number(el.dataset.btnMask);
+      if (el.checked) state.keymapDraft.actionMasks[actIdx] |= bitMask;
+      else state.keymapDraft.actionMasks[actIdx] &= (~bitMask) & 0xFFFF;
+      state.keymapDirty = true;
+      renderActiveTab(true);
+    }
+  });
+
+  document.addEventListener("toggle", (e) => {
+    const el = e.target;
+    if (el.dataset?.axisIdx !== undefined) {
+      const idx = Number(el.dataset.axisIdx);
+      if (el.open) state.openedAxes.add(idx);
+      else state.openedAxes.delete(idx);
+    }
+  }, true);
+
+  document.addEventListener("keydown", (e) => {
+    if (e.code === "Space" && !e.repeat) {
+      const tag = document.activeElement?.tagName;
+      if (!["INPUT", "TEXTAREA", "SELECT", "BUTTON"].includes(tag)) {
+        e.preventDefault();
+        sendWs({ type: "estop" });
+        showAckBanner("SPACE 快捷急停：已連發 3 幀 [0x01]", false);
+      }
+    }
+  });
+
+  function rafLoop(now) {
+    const minInterval = 1000 / state.hudHz;
+    if (now - state.lastPaintMs >= minInterval) {
+      state.lastPaintMs = now;
+      paintDynamic();
+    }
+    requestAnimationFrame(rafLoop);
+  }
+
+  readPalette();
+  renderActiveTab(false);
+  connectWs();
+  requestAnimationFrame(rafLoop);
+})();

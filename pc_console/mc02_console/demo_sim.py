@@ -1,0 +1,550 @@
+"""Built-in 50 Hz wheel-leg physics & protocol simulator matching `DemoSimulatorTransport.kt`."""
+
+from __future__ import annotations
+
+import math
+import time
+from typing import Callable, List, Optional
+
+from . import keymap as km
+from . import protocol as proto
+
+
+def _euler_to_quat(roll: float, pitch: float, yaw: float) -> tuple:
+    cr, sr = math.cos(roll * 0.5), math.sin(roll * 0.5)
+    cp, sp = math.cos(pitch * 0.5), math.sin(pitch * 0.5)
+    cy, sy = math.cos(yaw * 0.5), math.sin(yaw * 0.5)
+    w = cr * cp * cy + sr * sp * sy
+    x = sr * cp * cy - cr * sp * sy
+    y = cr * sp * cy + sr * cp * sy
+    z = cr * cp * sy - sr * sp * cy
+    n = max(1e-6, math.sqrt(w * w + x * x + y * y + z * z))
+    return (w / n, x / n, y / n, z / n)
+
+
+class DemoSimulator:
+    """Generates raw binary 0x82 / 0x86 / 0x84 / 0x85 / 0x83 / 0x87 frames identical to Pico+MC02."""
+
+    def __init__(self, on_wire_bytes: Callable[[bytes], None]) -> None:
+        self._on_wire = on_wire_bytes
+        self.scenario = "nominal"  # "nominal" | "step" | "limit"
+        self.armed = False
+        self.full_model = False
+        self.pure_torque_mit = False
+        self.torque_scale = 0.60
+        self.left_esc = 2
+        self.right_esc = 4
+        self.left_sign = 1
+        self.right_sign = -1
+        self.mac_locked = True
+        self.timed_run_end_s = 0.0
+        self.timed_vx = 0.0
+        self.timed_wz = 0.0
+        self.timed_dz = 0.0
+        self.standup_mode = proto.STANDUP_MODE_LQR_TO_RL_WALK
+        self.chassis_mode = proto.CHASSIS_MODE_FOLLOW
+        self.gimbal_hold_enabled = True
+        self.recovery_active = False
+        self.recovery_start_s = 0.0
+        self.active_start_s = 0.0
+        self.active_keymap = km.MC02_DEFAULT
+        self._t0 = time.monotonic()
+        self._seq = 0
+        self._bridge_seq = 0
+        self._cli_seq = 0
+
+    def reset_clock(self) -> None:
+        self._t0 = time.monotonic()
+        self._seq = 0
+        self._bridge_seq = 0
+        self._cli_seq = 0
+        self.active_start_s = 0.0
+        self.recovery_active = False
+        self.timed_run_end_s = 0.0
+
+    def set_scenario(self, scenario: str) -> None:
+        if scenario in ("nominal", "step", "limit"):
+            self.scenario = scenario
+            self.emit_cli_line(f"[SIM] scenario -> {scenario}\r\n")
+
+    def emit_cli_line(self, text: str) -> None:
+        raw = text.encode("utf-8", errors="replace")
+        for i in range(0, len(raw), 57):
+            chunk = raw[i : i + 57]
+            frame = proto.encode_cli_chunk(self._cli_seq & 0xFF, chunk)
+            self._cli_seq = (self._cli_seq + 1) & 0xFF
+            self._on_wire(frame)
+
+    def inject_cli_sample(self, kind: str) -> None:
+        if kind == "fdcan_ok":
+            self.emit_cli_line("FDCAN1: 共 42 幀 | TEC=0 REC=0 LEC=7 BO=0 EP=0 EW=0 TxFree=3\r\n")
+            self.emit_cli_line("FDCAN2: 共 18 幀 | TEC=1 REC=0 LEC=0 BO=0 EP=0 EW=0 TxFree=3\r\n")
+        elif kind == "fdcan_warn":
+            self.emit_cli_line("FDCAN1: 共 9 幀 | TEC=112 REC=24 LEC=3 BO=0 EP=1 EW=1 TxFree=1\r\n")
+        elif kind == "utf8_split":
+            long_cn = "MC02 無線終端跨分片測試：底盤閉鏈運動學 [O-A-C-E-F-Q-K-W] 正常運行中，PWM/FOC 電機溫度與母線電流穩態監測完畢。\r\n"
+            self.emit_cli_line(long_cn)
+        else:
+            self.emit_cli_line("[FAULT] IMU gyro variance exceeded guard threshold during bench disturbance\r\n")
+
+    def step(self) -> None:
+        now = time.monotonic()
+        t_sec = now - self._t0
+        uptime_ms = int(t_sec * 1000.0)
+
+        if 0.0 < self.timed_run_end_s <= now:
+            self.timed_run_end_s = 0.0
+            self.armed = False
+        if self.recovery_active and (now - self.recovery_start_s) >= 2.4:
+            self.recovery_active = False
+
+        in_timed = self.timed_run_end_s > now
+        deadman = self.armed and not in_timed and not self.recovery_active and ((int(t_sec) // 4) % 2 == 0)
+        active = self.recovery_active or (self.armed and (in_timed or deadman))
+
+        if active and not self.recovery_active:
+            if self.active_start_s <= 0.0:
+                self.active_start_s = now
+        else:
+            self.active_start_s = 0.0
+
+        if self.recovery_active:
+            standup_phase = proto.STANDUP_PHASE_RECOVERY
+            handoff_dwell_ms = 0
+            blend_weight_pct = 0
+        elif not active:
+            standup_phase = proto.STANDUP_PHASE_IDLE
+            handoff_dwell_ms = 0
+            blend_weight_pct = 0
+        else:
+            elapsed_ms = int((now - self.active_start_s) * 1000.0)
+            if self.standup_mode in (proto.STANDUP_MODE_RL_UNIFIED, proto.STANDUP_MODE_RL_UNIFIED_HEADLESS):
+                if elapsed_ms < 300:
+                    standup_phase = proto.STANDUP_PHASE_RAMP
+                    handoff_dwell_ms = 0
+                    blend_weight_pct = 0
+                else:
+                    standup_phase = proto.STANDUP_PHASE_RL_ACTIVE
+                    handoff_dwell_ms = 300
+                    blend_weight_pct = 100
+            else:
+                if elapsed_ms < 1150:
+                    standup_phase = proto.STANDUP_PHASE_RAMP
+                    handoff_dwell_ms = 0
+                    blend_weight_pct = 0
+                elif elapsed_ms < 1450:
+                    standup_phase = proto.STANDUP_PHASE_GATE_HOLD
+                    handoff_dwell_ms = min(300, max(0, elapsed_ms - 1150))
+                    blend_weight_pct = 0
+                elif elapsed_ms < 1650:
+                    standup_phase = proto.STANDUP_PHASE_BLEND
+                    handoff_dwell_ms = 300
+                    blend_weight_pct = min(100, max(0, ((elapsed_ms - 1450) * 100) // 200))
+                else:
+                    standup_phase = proto.STANDUP_PHASE_RL_ACTIVE
+                    handoff_dwell_ms = 300
+                    blend_weight_pct = 100
+
+        rec_prog = min(1.0, max(0.0, (now - self.recovery_start_s) / 2.4)) if self.recovery_active else 1.0
+        disturbance = 0.28 * math.sin(t_sec * 3.1) if self.scenario == "step" and (int(t_sec) % 6) < 2 else 0.0
+        if self.recovery_active:
+            roll_rad = 0.55 * (1.0 - rec_prog) * math.sin(rec_prog * 6.28)
+            pitch_rad = 0.85 * (1.0 - rec_prog) * math.cos(rec_prog * 3.14)
+        elif active:
+            roll_rad = 0.04 * math.sin(t_sec * 1.9) + disturbance * 0.45
+            pitch_rad = 0.06 * math.sin(t_sec * 2.6) + disturbance
+        else:
+            roll_rad = 0.015 * math.sin(t_sec * 0.7) + disturbance * 0.3
+            pitch_rad = 0.02 * math.cos(t_sec * 0.8) + disturbance * 0.6
+
+        if active and self.chassis_mode == proto.CHASSIS_MODE_SPIN:
+            yaw_rad = ((2.4 * t_sec) % (2.0 * math.pi)) - math.pi
+        else:
+            yaw_rad = 0.35 * math.sin(t_sec * 0.45)
+
+        q = _euler_to_quat(roll_rad, pitch_rad, yaw_rad)
+        up_x = 2.0 * (q[1] * q[3] - q[0] * q[2])
+        up_y = 2.0 * (q[2] * q[3] + q[0] * q[1])
+        up_z = 1.0 - 2.0 * (q[1] * q[1] + q[2] * q[2])
+
+        crouch_bias = -0.18 if self.chassis_mode == proto.CHASSIS_MODE_CROUCH else 0.0
+        if self.scenario == "limit":
+            squat_wave = 0.30 * math.sin(t_sec * 1.5)
+        else:
+            squat_wave = (0.14 * math.sin(t_sec * 2.1) if active else 0.04 * math.sin(t_sec * 0.9)) + crouch_bias
+
+        q_hip = (
+            0.425 + squat_wave,
+            -0.225 - squat_wave * 0.85,
+            0.425 + squat_wave,
+            -0.225 - squat_wave * 0.85,
+        )
+        q_hip_tgt = (
+            0.425 + squat_wave * 1.04,
+            -0.225 - squat_wave * 0.88,
+            0.425 + squat_wave * 1.04,
+            -0.225 - squat_wave * 0.88,
+        )
+        dq_scale = 1.0 if active else 0.25
+        dq_hip = (
+            0.29 * math.cos(t_sec * 2.1) * dq_scale,
+            -0.25 * math.cos(t_sec * 2.1) * dq_scale,
+            0.29 * math.cos(t_sec * 2.1) * dq_scale,
+            -0.25 * math.cos(t_sec * 2.1) * dq_scale,
+        )
+        hip_signs = (-1.0, -1.0, 1.0, 1.0)
+        p_raw = tuple(proto.PRESET_HIP_OFFSETS_RAD[i] + hip_signs[i] * q_hip[i] for i in range(4))
+        if active:
+            tau_hip = (
+                (5.2 + 1.8 * math.sin(t_sec * 2.1)) * self.torque_scale,
+                (-5.7 - 1.9 * math.sin(t_sec * 2.1)) * self.torque_scale,
+                (5.2 + 1.7 * math.sin(t_sec * 2.1)) * self.torque_scale,
+                (-5.7 - 1.8 * math.sin(t_sec * 2.1)) * self.torque_scale,
+            )
+        else:
+            tau_hip = (0.0, 0.0, 0.0, 0.0)
+
+        wheel_base = (
+            4.8 * math.cos(t_sec * 2.6) + (self.timed_vx * 10.0 if in_timed else 0.0)
+            if active
+            else 0.4 * math.sin(t_sec * 1.4)
+        )
+        dq_wheel = (wheel_base, wheel_base - 0.6 * math.sin(t_sec * 1.1))
+        tau_wheel = (
+            (0.85 * math.sin(t_sec * 2.6) * self.torque_scale, 0.82 * math.sin(t_sec * 2.6) * self.torque_scale)
+            if active
+            else (0.0, 0.0)
+        )
+
+        s_flags = (
+            proto.TLM_STATUS_IMU_ONLINE
+            | proto.TLM_STATUS_HIPS_ONLINE
+            | proto.TLM_STATUS_WHEELS_ONLINE
+            | proto.TLM_STATUS_DS5_ONLINE
+        )
+        if self.armed:
+            s_flags |= proto.TLM_STATUS_ARMED
+        if active:
+            s_flags |= proto.TLM_STATUS_HW_ENABLED
+        if deadman:
+            s_flags |= proto.TLM_STATUS_DS5_DEADMAN
+        if self.full_model:
+            s_flags |= proto.TLM_STATUS_FULL_MODEL
+
+        c_flags = (
+            (((self.left_esc - 1) & 0x03) << proto.TLM_CFG_WL_ESC_SHIFT)
+            | (((self.right_esc - 1) & 0x03) << proto.TLM_CFG_WR_ESC_SHIFT)
+            | proto.TLM_CFG_PICO_BT_ONLINE
+        )
+        if self.pure_torque_mit:
+            c_flags |= proto.TLM_CFG_PURE_TORQUE
+        if self.left_sign < 0:
+            c_flags |= proto.TLM_CFG_WL_SIGN_NEG
+        if self.right_sign < 0:
+            c_flags |= proto.TLM_CFG_WR_SIGN_NEG
+
+        tlm = proto.TelemetryFrame(
+            seq=self._seq & 0xFF,
+            uptime_ms=uptime_ms,
+            rl_mode=2 if active else 0,
+            rl_fault=0,
+            status_flags=s_flags,
+            config_flags=c_flags,
+            qw=q[0],
+            qx=q[1],
+            qy=q[2],
+            qz=q[3],
+            gyro_rad_s=(
+                0.08 * math.cos(t_sec * 1.9),
+                0.15 * math.cos(t_sec * 2.6),
+                0.15 * math.cos(t_sec * 0.45),
+            ),
+            acc_mps2=(up_x * 9.81, up_y * 9.81, up_z * 9.81),
+            q_hip_rad=q_hip,
+            p_hip_raw_rad=p_raw,
+            tau_hip_nm=tau_hip,
+            dq_wheel_rad_s=dq_wheel,
+            tau_wheel_nm=tau_wheel,
+            cmd_vx_mps=self.timed_vx if in_timed else (0.35 * math.sin(t_sec * 0.8) if active else 0.0),
+            cmd_wz_rad_s=self.timed_wz if in_timed else (2.4 if active and self.chassis_mode == 1 else 0.0),
+            cmd_dz_m=self.timed_dz if in_timed else (-0.08 if self.chassis_mode == 3 else 0.0),
+            torque_scale_pct=round(self.torque_scale * 100.0),
+            imu_axis_code=0,
+            loop_hz=500,
+            infer_last_us=63 if self.full_model else 57,
+            infer_max_us=81 if self.full_model else 73,
+            motor_online_mask=0x3F,
+            max_motor_temp_c=37 if active else 35,
+            ds5_battery=212,
+            link_meta=1,
+        )
+        self._on_wire(proto.encode_telemetry(tlm))
+
+        nominal_l0 = 0.275 if self.chassis_mode == proto.CHASSIS_MODE_CROUCH else 0.362
+        l0_l = nominal_l0 + 0.016 * math.sin(t_sec * 2.1)
+        l0_r = nominal_l0 + 0.014 * math.sin(t_sec * 2.1 + 0.12)
+        v_est = self.timed_vx if in_timed else (0.33 * math.sin(t_sec * 0.8) if active else 0.012 * math.sin(t_sec))
+        stagger_mm = abs(3.6 * math.sin(t_sec * 1.4)) if active else (1.2 + 0.4 * abs(math.sin(t_sec * 0.6)))
+        bus_i = 5.4 + 2.1 * abs(math.sin(t_sec * 2.1)) * self.torque_scale if active else 1.15 + 0.08 * math.sin(t_sec * 0.9)
+        bat_v = 24.4 - bus_i * 0.03
+        hip_temp_base = 36 if active else 34
+        hip_temp = (hip_temp_base, hip_temp_base + 1, hip_temp_base, min(38, hip_temp_base + 2))
+        wheel_temp = (32, 33) if active else (31, 31)
+
+        g_yaw = 0.014 * math.sin(t_sec * 1.1) if self.gimbal_hold_enabled else -yaw_rad * 0.35
+        g_pitch = 0.010 * math.cos(t_sec * 1.4) if self.gimbal_hold_enabled else -pitch_rad * 0.75
+        g_tau = (
+            (0.18 * math.sin(t_sec * 1.6), -0.14 * math.cos(t_sec * 1.9))
+            if (self.gimbal_hold_enabled and active)
+            else (0.02 * math.sin(t_sec), 0.01 * math.cos(t_sec))
+        )
+        head_rpy = (
+            math.degrees(roll_rad * (0.18 if self.gimbal_hold_enabled else 0.95)),
+            math.degrees(pitch_rad * (0.12 if self.gimbal_hold_enabled else 0.95) + g_pitch),
+            math.degrees(yaw_rad + g_yaw),
+        )
+        rl_act = tuple(
+            max(-1.0, min(1.0, 0.48 * math.sin(t_sec * (1.7 + i * 0.32) + i * 0.7))) if active else 0.0
+            for i in range(6)
+        )
+
+        roll_deg = math.degrees(roll_rad)
+        pitch_deg = math.degrees(pitch_rad)
+        upright = abs(roll_deg) < 20.0 and abs(pitch_deg) < 20.0
+        guard_flags = 0
+        if abs(pitch_deg) < 18.0:
+            guard_flags |= proto.GUARD_PITCH_OK
+        if abs(roll_deg) < 18.0:
+            guard_flags |= proto.GUARD_ROLL_OK
+        if upright:
+            guard_flags |= proto.GUARD_GYRO_OK | proto.GUARD_V_EST_OK | proto.GUARD_HIP_NOM_OK
+        if stagger_mm < 8.0:
+            guard_flags |= proto.GUARD_STAGGER_OK
+        if self.gimbal_hold_enabled:
+            guard_flags |= proto.GUARD_GIMBAL_HOLD_ACTIVE
+        if abs(q_hip[0] - q_hip[1]) > 1.06 or abs(q_hip[2] - q_hip[3]) > 1.06:
+            guard_flags |= proto.GUARD_HIP_DIFF_TRIPPED
+
+        ext = proto.TelemetryExtFrame(
+            seq=self._seq & 0xFF,
+            uptime_ms=uptime_ms,
+            dq_hip_rad_s=dq_hip,
+            q_hip_target_rad=q_hip_tgt,
+            hip_temp_c=hip_temp,
+            wheel_temp_c=wheel_temp,
+            hip_fault_state=(0, 0, 0, 0),
+            gimbal_yaw_rad=g_yaw,
+            gimbal_pitch_rad=g_pitch,
+            gimbal_dyaw_rad_s=0.016 * math.cos(t_sec * 1.1),
+            gimbal_dpitch_rad_s=-0.014 * math.sin(t_sec * 1.4),
+            gimbal_tau_nm=g_tau,
+            head_imu_rpy_deg=head_rpy,
+            rl_action=rl_act,
+            l0_m=(l0_l, l0_r),
+            v_est_mps=v_est,
+            stagger_mm=stagger_mm,
+            battery_v=bat_v,
+            bus_current_a=bus_i,
+            handoff_dwell_ms=handoff_dwell_ms,
+            standup_mode=self.standup_mode,
+            standup_phase=standup_phase,
+            chassis_mode=self.chassis_mode,
+            blend_weight_pct=blend_weight_pct,
+            guard_flags=guard_flags,
+            active_keymap_id=self.active_keymap.preset_id,
+            active_keymap_hash=self.active_keymap.compute_hash(),
+        )
+        self._on_wire(proto.encode_telemetry_ext(ext))
+
+        if self._seq % 5 == 0:
+            b_flags = (
+                proto.BRIDGE_FLAG_BT_CONNECTED
+                | proto.BRIDGE_FLAG_MC02_ALIVE
+                | proto.BRIDGE_FLAG_WIFI_AP_UP
+            )
+            if deadman:
+                b_flags |= proto.BRIDGE_FLAG_DEADMAN_L1
+            if self.mac_locked:
+                b_flags |= proto.BRIDGE_FLAG_MAC_LOCKED
+
+            slot = int(t_sec / 0.4) % 18
+            cycle_btn = {
+                2: proto.BTN_TRIANGLE,
+                5: proto.BTN_CIRCLE,
+                8: proto.BTN_CROSS,
+                11: proto.BTN_SQUARE,
+                14: proto.BTN_R1,
+                17: proto.BTN_UP,
+            }.get(slot, 0)
+            ds5_btns = (proto.BTN_L1 if deadman else 0) | cycle_btn
+            st = proto.BridgeStatusFrame(
+                seq=self._bridge_seq & 0xFF,
+                pico_uptime_ms=uptime_ms,
+                bridge_flags=b_flags,
+                ds5_battery=212,
+                ds5_mac="E8:47:3A:91:C2:15",
+                lx=max(-1.0, min(1.0, 0.24 * math.sin(t_sec * 1.1))),
+                ly=max(-1.0, min(1.0, 0.55 * math.sin(t_sec * 0.8) if deadman else 0.18 * math.cos(t_sec * 0.55))),
+                rx=max(-1.0, min(1.0, 0.36 * math.cos(t_sec * 0.9))),
+                ry=max(-1.0, min(1.0, 0.20 * math.sin(t_sec * 0.7))),
+                l2=max(0.0, min(1.0, 0.48 + 0.45 * math.sin(t_sec * 0.65))),
+                r2=max(0.0, min(1.0, 0.48 + 0.45 * math.cos(t_sec * 0.75))),
+                buttons=ds5_btns,
+                mc02_rx_frames_lo=self._seq & 0xFFFF,
+                uart_tx_frames_lo=(self._seq * 2) & 0xFFFF,
+            )
+            self._bridge_seq = (self._bridge_seq + 1) & 0xFF
+            self._on_wire(proto.encode_bridge_status(st))
+
+        if self._seq == 5:
+            self.emit_cli_line("[MC02] Booted RL wheel-leg controller v3.0 (500Hz inner / 50Hz AI)\r\n")
+            self.emit_cli_line("FDCAN1: 共 16 幀 | TEC=0 REC=0 LEC=7 BO=0 EP=0 EW=0 TxFree=3\r\n")
+        elif self._seq > 0 and self._seq % 150 == 0:
+            self.emit_cli_line(
+                f"FDCAN1: 共 50 幀 | TEC=0 REC=0 LEC=7 BO=0 EP=0 EW=0 TxFree=3 | vEst={v_est:.2f}\r\n"
+            )
+        elif self._seq > 0 and self._seq % 250 == 0:
+            self.emit_cli_line(
+                f"[MC02] 策略遙測快照: standup={proto.standup_mode_code(self.standup_mode)} mode={proto.chassis_mode_label(self.chassis_mode)} bat={bat_v:.2f}V\r\n"
+            )
+
+        self._seq = (self._seq + 1) & 0xFFFF
+
+    def handle_upstream(self, raw: bytes) -> None:
+        if len(raw) < 3 or raw[0] != proto.SOF0 or raw[1] != proto.SOF1:
+            return
+        msg_type = raw[2]
+        if msg_type == proto.MSG_KEYMAP_CFG_UP:
+            if len(raw) < proto.SIZE_KEYMAP_CFG:
+                return
+            seq = raw[3]
+            parsed = km.GamepadProfile.from_wire_frame(raw, km.TEAM_PRESETS)
+            if parsed is None:
+                self._on_wire(proto.encode_ack(proto.AckFrame(seq, proto.ACT_PICO_GET_KEYMAP, proto.ACK_ERR_INVALID_ARG)))
+                return
+            self.active_keymap = parsed
+            down = parsed.encode_wire_frame(proto.MSG_KEYMAP_CFG_DOWN, seq)
+            self._on_wire(down)
+            h = parsed.compute_hash()
+            signed_h = h - 65536 if h >= 32768 else h
+            self._on_wire(
+                proto.encode_ack(
+                    proto.AckFrame(
+                        seq=seq,
+                        cmd_id=proto.ACT_PICO_GET_KEYMAP,
+                        status=proto.ACK_OK,
+                        result_i16=(parsed.preset_id, signed_h, 1 if parsed.persist_to_flash else 0, 0),
+                        detail_u32=h,
+                    )
+                )
+            )
+            self.emit_cli_line(f"[PICO] 鍵位已更新 preset={parsed.preset_id} hash=0x{h:04X}\r\n")
+            return
+
+        if msg_type != proto.MSG_APP_CMD_UP:
+            return
+        cmd = proto.decode_app_command(raw)
+        if cmd is None:
+            return
+        seq = int(cmd["seq"])  # type: ignore[arg-type]
+        cmd_id = int(cmd["cmd_id"])  # type: ignore[arg-type]
+        arg_u8 = int(cmd["arg_u8"])  # type: ignore[arg-type]
+        arg_i16: List[int] = cmd["arg_i16"]  # type: ignore[assignment]
+        arg_f32: List[float] = cmd["arg_f32"]  # type: ignore[assignment]
+
+        if cmd_id == proto.ACT_PICO_GET_KEYMAP:
+            self._on_wire(self.active_keymap.encode_wire_frame(proto.MSG_KEYMAP_CFG_DOWN, seq))
+            h = self.active_keymap.compute_hash()
+            signed_h = h - 65536 if h >= 32768 else h
+            self._on_wire(
+                proto.encode_ack(
+                    proto.AckFrame(seq, cmd_id, proto.ACK_OK, (self.active_keymap.preset_id, signed_h, 0, 0), h)
+                )
+            )
+            return
+
+        if cmd_id == proto.ACT_EMERGENCY_STOP:
+            self.armed = False
+            self.recovery_active = False
+            self.timed_run_end_s = 0.0
+            self._on_wire(proto.encode_ack(proto.AckFrame(seq, cmd_id, proto.ACK_OK)))
+            self.emit_cli_line("[MC02] E-STOP triggered -> outputs disarmed\r\n")
+        elif cmd_id in proto.DEPRECATED_ACT_IDS:
+            self._on_wire(proto.encode_ack(proto.AckFrame(seq, cmd_id, proto.ACK_ERR_UNSUPPORTED)))
+        elif cmd_id == proto.ACT_SET_MODEL_AND_MIT:
+            if self.armed:
+                self._on_wire(proto.encode_ack(proto.AckFrame(seq, cmd_id, proto.ACK_ERR_ARMED)))
+                return
+            self.full_model = (arg_u8 & 0x01) != 0
+            self.pure_torque_mit = (arg_u8 & 0x02) != 0
+            self._on_wire(
+                proto.encode_ack(
+                    proto.AckFrame(seq, cmd_id, proto.ACK_OK, (int(self.full_model), int(self.pure_torque_mit), 0, 0))
+                )
+            )
+        elif cmd_id == proto.ACT_SET_TORQUE_SCALE:
+            self.torque_scale = max(0.0, min(1.0, float(arg_f32[0])))
+            self._on_wire(
+                proto.encode_ack(proto.AckFrame(seq, cmd_id, proto.ACK_OK, (round(self.torque_scale * 100.0), 0, 0, 0)))
+            )
+        elif cmd_id == proto.ACT_SET_TELEOP_LIMITS:
+            self._on_wire(proto.encode_ack(proto.AckFrame(seq, cmd_id, proto.ACK_OK)))
+        elif cmd_id == proto.ACT_ARM_TELEOP:
+            self.armed = arg_u8 != 0
+            if not self.armed:
+                self.timed_run_end_s = 0.0
+            self._on_wire(proto.encode_ack(proto.AckFrame(seq, cmd_id, proto.ACK_OK, (int(self.armed), 0, 0, 0))))
+        elif cmd_id == proto.ACT_TIMED_RUN:
+            if self.armed:
+                self._on_wire(proto.encode_ack(proto.AckFrame(seq, cmd_id, proto.ACK_ERR_ARMED)))
+                return
+            dur = max(500, min(15000, int(arg_i16[0])))
+            self.timed_vx = float(arg_f32[0])
+            self.timed_wz = float(arg_f32[1])
+            self.timed_dz = float(arg_f32[2])
+            self.timed_run_end_s = time.monotonic() + (dur / 1000.0)
+            self.armed = True
+            self._on_wire(proto.encode_ack(proto.AckFrame(seq, cmd_id, proto.ACK_OK, (dur, 0, 0, 0))))
+        elif cmd_id == proto.ACT_RUN_BENCHMARK:
+            if self.armed:
+                self._on_wire(proto.encode_ack(proto.AckFrame(seq, cmd_id, proto.ACK_ERR_ARMED)))
+                return
+            res = (56, 63, 79, arg_i16[0]) if self.full_model else (51, 57, 72, arg_i16[0])
+            self._on_wire(proto.encode_ack(proto.AckFrame(seq, cmd_id, proto.ACK_OK, res)))
+        elif cmd_id == proto.ACT_SET_STANDUP_MODE:
+            if not (0 <= arg_u8 <= 5):
+                self._on_wire(proto.encode_ack(proto.AckFrame(seq, cmd_id, proto.ACK_ERR_INVALID_ARG)))
+                return
+            self.standup_mode = arg_u8
+            self.gimbal_hold_enabled = arg_i16[0] != 0
+            self._on_wire(
+                proto.encode_ack(
+                    proto.AckFrame(seq, cmd_id, proto.ACK_OK, (self.standup_mode, int(self.gimbal_hold_enabled), 0, 0))
+                )
+            )
+        elif cmd_id == proto.ACT_TRIGGER_RECOVERY:
+            if arg_u8 != 0:
+                self.recovery_active = True
+                self.recovery_start_s = time.monotonic()
+                self.armed = True
+            else:
+                self.recovery_active = False
+            self._on_wire(
+                proto.encode_ack(proto.AckFrame(seq, cmd_id, proto.ACK_OK, (int(self.recovery_active), 0, 0, 0)))
+            )
+        elif cmd_id == proto.ACT_SET_CHASSIS_MODE:
+            if not (0 <= arg_u8 <= 3):
+                self._on_wire(proto.encode_ack(proto.AckFrame(seq, cmd_id, proto.ACK_ERR_INVALID_ARG)))
+                return
+            self.chassis_mode = arg_u8
+            self._on_wire(proto.encode_ack(proto.AckFrame(seq, cmd_id, proto.ACK_OK, (self.chassis_mode, 0, 0, 0))))
+        elif cmd_id == proto.ACT_PICO_RUMBLE_LED_TEST:
+            self._on_wire(proto.encode_ack(proto.AckFrame(seq, cmd_id, proto.ACK_OK, tuple(arg_i16[:4]))))
+        elif cmd_id == proto.ACT_PICO_LOCK_DS5_MAC:
+            self.mac_locked = arg_u8 != 0
+            self._on_wire(proto.encode_ack(proto.AckFrame(seq, cmd_id, proto.ACK_OK, (int(self.mac_locked), 0, 0, 0))))
+        elif cmd_id == proto.ACT_PICO_FORGET_BT_KEYS:
+            self.mac_locked = False
+            self._on_wire(proto.encode_ack(proto.AckFrame(seq, cmd_id, proto.ACK_OK)))
+        else:
+            self._on_wire(proto.encode_ack(proto.AckFrame(seq, cmd_id, proto.ACK_ERR_UNSUPPORTED)))

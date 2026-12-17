@@ -1,0 +1,109 @@
+import asyncio
+import json
+import socket
+import struct
+import sys
+import unittest
+from pathlib import Path
+
+PC_CONSOLE_DIR = Path(__file__).resolve().parents[1]
+if str(PC_CONSOLE_DIR) not in sys.path:
+    sys.path.insert(0, str(PC_CONSOLE_DIR))
+
+from mc02_console import protocol as proto
+from mc02_console.bridges import (
+    JUSTFLOAT_TAIL,
+    PlotJugglerBridge,
+    TcpBroadcastServer,
+    VofaBridge,
+)
+from mc02_console.cli_stream import CliStreamProcessor, strip_ansi
+
+
+class CliAndBridgesTest(unittest.TestCase):
+    def test_cli_fragmented_utf8_seq_gap_secret_and_fdcan(self):
+        proc = CliStreamProcessor()
+        line = "\x1b[32mFDCAN1: 共 8 幀 | TEC=3 REC=1 LEC=3 BO=0 EP=0 EW=0 TxFree=2\x1b[0m\r\n".encode("utf-8")
+        # Split mid-UTF-8 across seq 255 -> 0
+        c1 = proto.TerminalChunk(seq=255, data=line[:12])
+        c2 = proto.TerminalChunk(seq=0, data=line[12:])
+        ev1 = proc.feed_chunk(c1)
+        ev2 = proc.feed_chunk(c2)
+        self.assertEqual(ev1, [])
+        self.assertEqual(len(ev2), 1)
+        self.assertEqual(ev2[0].source, "CAN")
+        self.assertEqual(ev2[0].level, "WARN")  # LEC=3 ACK error
+        buses = proc.snapshot_buses()
+        self.assertEqual(len(buses), 1)
+        self.assertEqual(buses[0]["tec"], 3)
+        self.assertIn("ACK 錯誤", buses[0]["summary"])
+
+        # Sequence gap drops partial line safely without splicing
+        proc.feed_chunk(proto.TerminalChunk(seq=1, data=b"FDCAN2: TEC=2 "))
+        gap_evs = proc.feed_chunk(proto.TerminalChunk(seq=3, data=b"REC=9 LEC=0\r\n"))
+        self.assertTrue(any("不連續" in e.text for e in gap_evs))
+        self.assertEqual(len(proc.snapshot_buses()), 1)  # FDCAN2 was NOT spliced!
+
+        # Secret filter
+        secret_evs = proc.feed_chunk(proto.TerminalChunk(seq=4, data=b"wifi password=mc02balance\n"))
+        self.assertEqual(secret_evs, [])
+        self.assertEqual(proc.filtered_secrets, 1)
+
+        # Strip ANSI helper
+        self.assertEqual(strip_ansi("\x1b[31mERR\x1b[0m"), "ERR")
+
+    def test_vofa_tcp_and_plotjuggler_udp_bridges(self):
+        async def _run():
+            tcp_cli = TcpBroadcastServer("cli")
+            await tcp_cli.start("127.0.0.1", 0)
+            vofa = VofaBridge()
+            await vofa.start(tcp_enabled=True, tcp_host="127.0.0.1", tcp_port=0, protocol="justfloat", preset="att_imu")
+
+            # Connect local TCP readers
+            cli_r, cli_w = await asyncio.open_connection("127.0.0.1", tcp_cli.port)
+            vofa_r, vofa_w = await asyncio.open_connection("127.0.0.1", vofa.tcp.port)
+            await asyncio.sleep(0.05)
+
+            # PlotJuggler local UDP receiver
+            pj_rx = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+            pj_rx.bind(("127.0.0.1", 0))
+            pj_rx.settimeout(2.0)
+            pj_port = pj_rx.getsockname()[1]
+
+            pj = PlotJugglerBridge()
+            pj.start("127.0.0.1", pj_port)
+
+            tlm = proto.TelemetryFrame(roll_deg=1.5, pitch_deg=-2.5, yaw_deg=10.0, loop_hz=500)
+            ext = proto.TelemetryExtFrame(battery_v=24.2, bus_current_a=3.1, v_est_mps=0.42)
+
+            tcp_cli.broadcast(b"HELLO_CLI\r\n")
+            vofa.publish(tlm, ext, None, None)
+            pj.publish(tlm, ext, None, None)
+
+            cli_got = await asyncio.wait_for(cli_r.readexactly(11), timeout=2.0)
+            self.assertEqual(cli_got, b"HELLO_CLI\r\n")
+
+            # att_imu has 7 float32 channels (28 B) + 4 B JustFloat tail = 32 B
+            vofa_got = await asyncio.wait_for(vofa_r.readexactly(32), timeout=2.0)
+            self.assertTrue(vofa_got.endswith(JUSTFLOAT_TAIL))
+            floats = struct.unpack("<7f", vofa_got[:28])
+            self.assertAlmostEqual(floats[0], 1.5, places=3)
+            self.assertAlmostEqual(floats[1], -2.5, places=3)
+
+            pj_raw, _ = pj_rx.recvfrom(2048)
+            pj_doc = json.loads(pj_raw.decode("utf-8"))
+            self.assertAlmostEqual(pj_doc["imu"]["roll_deg"], 1.5, places=3)
+            self.assertAlmostEqual(pj_doc["power"]["battery_v"], 24.2, places=3)
+
+            cli_w.close()
+            vofa_w.close()
+            pj_rx.close()
+            pj.stop()
+            await vofa.stop()
+            await tcp_cli.stop()
+
+        asyncio.run(_run())
+
+
+if __name__ == "__main__":
+    unittest.main()

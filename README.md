@@ -115,4 +115,13 @@ protocol/include/ds5_remote/protocol.h              Pico (C11)、MC02 (C++20) �
 firmware/pico_bridge/                               Pico 2 W (DS5 经典蓝牙 + 动态键位 Flash + Wi-Fi + BLE) 固件
 firmware/mc02_adapter/include/ds5_remote/           MC02 端滑动重同步解包器与看门狗适配器
 android_app/                                        Android Calm Precision v3 控制台应用与 3D CAD 资产
+pc_console/                                         跨平台轻量化网页调试上位机 (Win 10/11 + Ubuntu 22.04 NUC 零依赖一步部署)
 ```
+
+---
+
+## 七、PC / Ubuntu NUC 跨平台网页调试上位机 (`pc_console/`)
+
+针对桌面调试与车载 Ubuntu 22.04 NUC 场景，提供零强制第三方依赖的纯 Python 3.8+ 标准库后端 + 全离线 LabConsole v3 Web 控制台，详情见 [pc_console/README.md](pc_console/README.md)：
+- **Windows 10/11**：双击 `pc_console/start_windows.bat` 一步启动并自动打开浏览器 (`http://127.0.0.1:8765`)。
+- **Ubuntu 22.04 NUC**：执行 `./pc_console/start_ubuntu.sh` 一步启动（默认监听 `0.0.0.0:8765` 并开启 `/tmp/mc02-wireless-uart` POSIX PTY，支持远程浏览器访问、`VOFA+` JustFloat/FireWater、`PlotJuggler` UDP JSON、`systemd` 开机自启及 134 列磁盘无上限录制）。

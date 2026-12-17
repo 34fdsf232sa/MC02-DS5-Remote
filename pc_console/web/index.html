@@ -1,0 +1,74 @@
+<!doctype html>
+<html lang="zh-Hant">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>MC02 LabConsole v3 // PC</title>
+  <link rel="stylesheet" href="/style.css">
+</head>
+<body>
+  <div class="app-shell">
+    <!-- Persistent Top Telemetry Bar -->
+    <header id="chrome">
+      <div id="telemetry">
+        <div class="brand-cell">
+          <div id="beacon" aria-hidden="true"></div>
+          <div>
+            <output style="font-size:13px">MC02 / V3</output>
+            <small style="display:block">PC CONSOLE</small>
+          </div>
+        </div>
+        <div>
+          <small>LINK</small>
+          <output id="top-link">OFFLINE</output>
+        </div>
+        <div>
+          <small>RX / UP</small>
+          <output id="top-rx">0 / 00:00</output>
+        </div>
+        <div>
+          <small>STATE</small>
+          <output id="top-state" class="badge knock">LOCKED</output>
+        </div>
+        <div>
+          <small>LOOP / DWT</small>
+          <output id="top-loop">-- / -- us</output>
+        </div>
+        <div>
+          <small>BAT / TEMP</small>
+          <output id="top-bat">-- V / -- C</output>
+        </div>
+        <canvas id="beat"></canvas>
+      </div>
+      <div id="safety">
+        <span id="lan-badge" class="lan-chip" hidden>LAN</span>
+        <button id="stop" type="button" aria-label="緊急停機 (Space)" title="緊急停機 (快捷鍵: Space)">
+          <span class="stop-actuator">STOP</span>
+          <span class="stop-label">E-STOP<br>[SPACE]</span>
+        </button>
+      </div>
+    </header>
+
+    <div id="fault-strip" role="alert" hidden></div>
+    <button id="ack-strip" type="button" hidden></button>
+
+    <!-- Nav Rail + Stage -->
+    <div id="below">
+      <nav id="nav" aria-label="控制台分頁"></nav>
+      <div id="stage-wrap">
+        <main id="view"></main>
+        <footer id="status-footer">
+          <span id="footer-left">MC02 PC CONSOLE v3.0.0 // PROTOCOL 0xA55A // PASSIVE BUS</span>
+          <span id="footer-right">WS: CONNECTING // SPACE = E-STOP</span>
+        </footer>
+      </div>
+    </div>
+  </div>
+
+  <script src="/cad_viewer.js"></script>
+  <script src="/scope.js"></script>
+  <script src="/keymap_ui.js"></script>
+  <script src="/console_ui.js"></script>
+  <script src="/app.js"></script>
+</body>
+</html>

@@ -1,0 +1,705 @@
+/* UI View Builders & Targeted DOM Updaters for LabConsole v3 (6 Modules) */
+"use strict";
+
+(function (global) {
+  function esc(s) {
+    return String(s ?? "")
+      .replace(/&/g, "&amp;")
+      .replace(/</g, "&lt;")
+      .replace(/>/g, "&gt;")
+      .replace(/"/g, "&quot;");
+  }
+
+  function fmtBytes(b) {
+    const n = Number(b || 0);
+    if (n < 1024) return `${n} B`;
+    if (n < 1048576) return `${(n / 1024).toFixed(1)} KB`;
+    if (n < 1073741824) return `${(n / 1048576).toFixed(2)} MB`;
+    return `${(n / 1073741824).toFixed(2)} GB`;
+  }
+
+  function fmtClockMs(ms) {
+    const total = Math.max(0, Math.floor((ms || 0) / 1000));
+    const h = String(Math.floor(total / 3600)).padStart(2, "0");
+    const m = String(Math.floor((total % 3600) / 60)).padStart(2, "0");
+    const s = String(total % 60).padStart(2, "0");
+    return `${h}:${m}:${s}`;
+  }
+
+  function panel(idx, title, tag, body, full = false) {
+    return `<article class="panel ${full ? "full" : ""}">
+      <header><output class="idx">${String(idx).padStart(2, "0")}</output><h3>${esc(title)}</h3><code>${esc(tag)}</code></header>
+      <section>${body}</section>
+    </article>`;
+  }
+
+  function bandHtml(idx, title, tag, rightHtml = "") {
+    return `<div id="band">
+      <div class="band-idx">${String(idx).padStart(2, "0")}</div>
+      <div class="band-meta"><h2>${esc(title)}</h2><code>${esc(tag)}</code></div>
+      <div class="band-right">${rightHtml}</div>
+    </div>`;
+  }
+
+  // ---- 01 LINK ----
+  function renderLinkTab(st) {
+    const status = st.status || {};
+    const mode = st.uiLinkMode || (status.link_mode === "disconnected" ? "udp" : status.link_mode) || "udp";
+    const connected = Boolean(status.link_connected);
+    const activeMode = status.link_mode || "disconnected";
+    const pyserialOk = Boolean(status.pyserial_available);
+
+    let modeForm = "";
+    if (mode === "udp") {
+      modeForm = `<div class="grid-2">
+        <label class="stack"><small>PICO 2 W HOST IP</small><input type="text" id="inp-pico-host" value="${esc(st.picoHostInput)}"></label>
+        <label class="stack"><small>UDP PORT</small><input type="number" id="inp-pico-port" value="${esc(st.picoPortInput)}" min="1" max="65535"></label>
+      </div>
+      <p>Pico 2 W SoftAP 預設熱點 <code>MC02-RL-XXXX</code>，密碼 <code>mc02balance</code>，閘道 <code>192.168.4.1:14550</code>。</p>`;
+    } else if (mode === "demo") {
+      const scen = st.demoScenario || "nominal";
+      modeForm = `<div class="stack">
+        <small>OFFLINE PHYSICS SCENARIO // 50HZ</small>
+        <div class="group">
+          <button type="button" data-act="demo-scen:nominal" aria-pressed="${scen === "nominal"}">NOMINAL STAND</button>
+          <button type="button" data-act="demo-scen:step" aria-pressed="${scen === "step"}">STEP DISTURBANCE</button>
+          <button type="button" data-act="demo-scen:limit" aria-pressed="${scen === "limit"}">JOINT LIMIT TEST</button>
+        </div>
+      </div>`;
+    } else {
+      const opts = (st.serialPorts || []).map((p) =>
+        `<option value="${esc(p.device)}" ${p.device === st.serialPortInput ? "selected" : ""}>${esc(p.device)} ${p.description ? "- " + esc(p.description) : ""}</option>`
+      ).join("");
+      modeForm = `<div class="stack">
+        ${pyserialOk
+          ? `<span class="badge">PYSERIAL READY</span>`
+          : `<span class="badge warn">未安裝 pyserial (可選依賴)</span><p>UDP 與 Demo 模式無需安裝任何套件；若需有線 USB-UART 調試，請執行 <code>pip install pyserial</code>。</p>`}
+        <div class="row">
+          <select id="inp-serial-port" aria-label="串口裝置">${opts || '<option value="">-- 未偵測到串口裝置 --</option>'}</select>
+          <button type="button" data-act="refresh-serial" style="flex:0 0 110px">重新掃描</button>
+        </div>
+        <label class="stack"><small>BAUDRATE</small><input type="number" id="inp-serial-baud" value="${esc(st.serialBaudInput || 921600)}"></label>
+      </div>`;
+    }
+
+    const transportBody = `
+      <div class="group">
+        <button type="button" data-act="link-mode:udp" aria-pressed="${mode === "udp"}">Wi-Fi UDP 14550</button>
+        <button type="button" data-act="link-mode:demo" aria-pressed="${mode === "demo"}">Demo 物理模擬</button>
+        <button type="button" data-act="link-mode:serial" aria-pressed="${mode === "serial"}">USB-UART 串口</button>
+      </div>
+      ${modeForm}
+      <div class="row">
+        <button type="button" data-act="connect-link" class="primary">${activeMode === mode && (connected || mode === "udp") ? "重新連線" : "啟動連線"}</button>
+        <button type="button" data-act="disconnect-link" ${activeMode === "disconnected" ? "disabled" : ""}>斷開連線</button>
+      </div>
+      <div class="well mono" id="link-msg-box">${esc(status.link_message || "待命")}</div>
+    `;
+
+    const healthBody = `
+      <div class="matrix" style="--cols:3">
+        <div><label>遙測速率</label><output id="lk-hz">-- Hz</output></div>
+        <div><label>累計遙測幀</label><output id="lk-rx">0</output></div>
+        <div><label>累計下發指令</label><output id="lk-tx">0</output></div>
+        <div><label>CRC / 幀錯</label><output id="lk-crc">0</output></div>
+        <div><label>CLI 分片/行</label><output id="lk-cli">0 / 0</output></div>
+        <div><label>WS 客戶端</label><output id="lk-ws">1</output></div>
+      </div>
+      <canvas id="link-beat-bar" class="strip"></canvas>
+      <div class="between"><small>STALE THRESHOLD: 500 ms</small><small id="lk-proto">${esc(status.protocol || "MC02-V3")}</small></div>
+    `;
+
+    const ds5Body = `
+      <div class="matrix" style="--cols:2">
+        <div><label>藍牙狀態</label><output id="ds5-bt">--</output></div>
+        <div><label>手柄電量</label><output id="ds5-bat">--%</output></div>
+        <div><label>DS5 MAC</label><output id="ds5-mac" style="font-size:13px">--</output></div>
+        <div><label>Pico Uptime / MC02</label><output id="ds5-up" style="font-size:13px">--</output></div>
+      </div>
+      <div class="grid-3">
+        <button type="button" data-act="pico-mac-lock:1">鎖定當前 MAC (0x21)</button>
+        <button type="button" data-act="pico-mac-lock:0">解除 MAC 白名單</button>
+        <button type="button" data-act="pico-forget-bt" class="caution-btn">清除藍牙金鑰 (0x22)</button>
+      </div>
+      <div class="well stack">
+        <small>DS5 燈條與雙馬達震動測試 (0x20)</small>
+        <div class="grid-4">
+          <label class="stack"><small>R</small><input type="number" id="led-r" min="0" max="255" value="0"></label>
+          <label class="stack"><small>G</small><input type="number" id="led-g" min="0" max="255" value="200"></label>
+          <label class="stack"><small>B</small><input type="number" id="led-b" min="0" max="255" value="255"></label>
+          <label class="stack"><small>RUMBLE</small><input type="number" id="led-rumble" min="0" max="255" value="120"></label>
+        </div>
+        <button type="button" data-act="pico-led-test">發送燈條與震動測試</button>
+      </div>
+    `;
+
+    const prefBody = `
+      <div class="stack">
+        <small>介面色板 (LABCONSOLE V3)</small>
+        <div class="group">
+          <button type="button" data-act="theme:0" aria-pressed="${!st.daylight}">VOID LAB (深色)</button>
+          <button type="button" data-act="theme:1" aria-pressed="${st.daylight}">PAPER DAYLIGHT (高對比白底)</button>
+        </div>
+        <small>HUD 重繪更新率</small>
+        <div class="group">
+          <button type="button" data-act="hud:50" aria-pressed="${st.hudHz === 50}">50 Hz (實時)</button>
+          <button type="button" data-act="hud:20" aria-pressed="${st.hudHz === 20}">20 Hz (省電)</button>
+        </div>
+        <div class="row">
+          <button type="button" data-act="toggle-sound" aria-pressed="${st.sound}">按鍵提示音: ${st.sound ? "開" : "關"}</button>
+        </div>
+      </div>
+    `;
+
+    return bandHtml(1, "無線鏈路與手柄橋接", "TRANSPORT // UDP-14550 // SERIAL // SIM")
+      + `<div class="panels">
+        ${panel(1, "傳輸模式選擇", activeMode.toUpperCase(), transportBody)}
+        ${panel(2, "鏈路健康與統計", "RX // 50HZ", healthBody)}
+        ${panel(3, "Pico 2 W 與 DualSense", "0x84 // 0x20..0x22", ds5Body)}
+        ${panel(4, "工作站偏好設定", "HUD // THEME", prefBody)}
+      </div>`;
+  }
+
+  // ---- 02 INPUT (KEYMAP) ----
+  function renderInputTab(st) {
+    const km = global.MC02Keymap;
+    const draft = st.keymapDraft;
+    if (!draft) {
+      return bandHtml(2, "DualSense 動態鍵位與曲線", "0x04 // 0x87 KEYMAP") + `<div class="well">等待鍵位資料初始化…</div>`;
+    }
+    const conflicts = km.detectConflicts(draft);
+    const hasErr = conflicts.some((c) => c.severity === "ERROR");
+
+    const presetBtns = (st.presets || []).map((p) =>
+      `<button type="button" data-act="km-preset:${p.presetId}" aria-pressed="${draft.presetId === p.presetId && !st.keymapDirty}">
+        <div>${esc(p.name)}</div><small>${esc(p.teamTag)}</small>
+      </button>`
+    ).join("");
+
+    const presetBody = `
+      <div class="grid-3">${presetBtns}</div>
+      <div class="row">
+        <button type="button" data-act="km-pull">從 Pico 讀取 (0x23)</button>
+        <button type="button" data-act="km-push" class="primary" ${hasErr ? "disabled" : ""}>下發並同步至 Pico (0x04)</button>
+      </div>
+      <div class="row">
+        <button type="button" data-act="km-toggle-persist" aria-pressed="${draft.persistToFlash}">寫入 Pico Flash: ${draft.persistToFlash ? "開" : "關"}</button>
+        <button type="button" data-act="km-toggle-latch" aria-pressed="${draft.deadmanLatchMode}">Deadman 鎖存 (Latch): ${draft.deadmanLatchMode ? "開" : "關"}</button>
+      </div>
+      <div class="row">
+        <button type="button" data-act="km-export">匯出 JSON</button>
+        <button type="button" data-act="km-import-toggle">匯入 JSON</button>
+      </div>
+      <div id="km-json-box" ${st.kmJsonOpen ? "" : "hidden"} class="stack">
+        <textarea id="km-json-text" rows="5" placeholder="貼上 Android / PC 匯出之 Keymap JSON">${esc(st.kmJsonText || "")}</textarea>
+        <button type="button" data-act="km-import-apply">套用匯入 JSON</button>
+      </div>
+    `;
+
+    const btnPills = km.DS5_BUTTONS.map((b) =>
+      `<button type="button" class="btn-pill" id="ds5-btn-${b.bit}" disabled>${esc(b.short)}</button>`
+    ).join("");
+
+    const radarBody = `
+      <canvas id="ds5-radar" class="stage"></canvas>
+      <div class="grid-4">${btnPills}</div>
+      <small>即時顯示 Pico 0x84 回報之 DualSense 原始輸入，支援於右側按「抓包」直接重綁。</small>
+    `;
+
+    const axesHtml = km.ROBOT_AXES.map((ax) => {
+      const bind = draft.axes[ax.idx] || { sourceId: 0, invert: false, deadzonePct: 0, expoPct: 0, scalePct: 100 };
+      const srcOpts = km.PHYSICAL_SOURCES.map((s) =>
+        `<option value="${s.id}" ${s.id === bind.sourceId ? "selected" : ""}>${esc(s.label)}</option>`
+      ).join("");
+      return `<details class="axis-card" data-axis-idx="${ax.idx}" ${st.openedAxes.has(ax.idx) ? "open" : ""}>
+        <summary>
+          <div><strong>AX0${ax.idx + 1} ${esc(ax.code)}</strong><br><small>${esc(ax.label)}</small></div>
+          <div class="stack" style="gap:4px">
+            <div class="between"><small>RAW</small><output id="ax-raw-${ax.idx}">0.00</output></div>
+            <div class="between"><small>OUT</small><output id="ax-out-${ax.idx}">0.00</output></div>
+          </div>
+          <canvas id="ax-curve-${ax.idx}" class="curve-mini stage"></canvas>
+        </summary>
+        <div class="axis-body">
+          <div class="row">
+            <label class="stack"><small>物理輸入源</small><select data-km-axis="${ax.idx}" data-km-field="sourceId">${srcOpts}</select></label>
+            <button type="button" data-act="km-invert:${ax.idx}" aria-pressed="${bind.invert}">極性反轉: ${bind.invert ? "是 (-1)" : "否 (+1)"}</button>
+          </div>
+          <div class="grid-3">
+            <label class="fader-row"><div class="between"><small>死區 Deadzone</small><output id="ax-dzv-${ax.idx}">${bind.deadzonePct}%</output></div>
+              <input type="range" min="0" max="40" step="1" value="${bind.deadzonePct}" data-km-axis="${ax.idx}" data-km-field="deadzonePct"></label>
+            <label class="fader-row"><div class="between"><small>指數 Expo</small><output id="ax-exv-${ax.idx}">${bind.expoPct}%</output></div>
+              <input type="range" min="0" max="100" step="2" value="${bind.expoPct}" data-km-axis="${ax.idx}" data-km-field="expoPct"></label>
+            <label class="fader-row"><div class="between"><small>倍率 Scale</small><output id="ax-scv-${ax.idx}">${bind.scalePct}%</output></div>
+              <input type="range" min="0" max="200" step="5" value="${bind.scalePct}" data-km-axis="${ax.idx}" data-km-field="scalePct"></label>
+          </div>
+        </div>
+      </details>`;
+    }).join("");
+
+    const conflictHtml = conflicts.length
+      ? conflicts.map((c) => `<div class="${c.severity === "ERROR" ? "failText" : "warnText"}">[${c.severity}] ${esc(c.message)}</div>`).join("")
+      : `<div class="passText">無按鍵安全衝突，可安全下發至 Pico 2 W</div>`;
+
+    const bindingsHtml = km.ROBOT_ACTIONS.map((act) => {
+      const mask = draft.actionMasks[act.idx] || 0;
+      const isArmed = st.captureActionIdx === act.idx;
+      const pickerOpen = st.editingMaskIdx === act.idx;
+      const errCls = conflicts.some((c) => c.severity === "ERROR" && (act.idx === 0 || act.idx === 1))
+        ? "conflict-err"
+        : (mask !== 0 && draft.actionMasks.filter((m) => m === mask).length > 1 ? "conflict-warn" : "");
+
+      const maskChecks = pickerOpen ? `<div class="grid-4 well" style="grid-column:1/-1">${km.DS5_BUTTONS.map((b) =>
+        `<label class="row" style="gap:4px;cursor:pointer"><input type="checkbox" data-km-mask="${act.idx}" data-btn-mask="${b.mask}" ${(mask & b.mask) ? "checked" : ""}><span>${esc(b.short)}</span></label>`
+      ).join("")}</div>` : "";
+
+      return `<div class="binding-row ${errCls}">
+        <div><strong>${esc(act.label)}</strong><br><small>${esc(act.code)}</small></div>
+        <output class="mono">${esc(km.formatButtonMask(mask))}</output>
+        <button type="button" data-act="km-edit-mask:${act.idx}" aria-pressed="${pickerOpen}">勾選組合</button>
+        <button type="button" data-act="km-capture:${act.idx}" aria-pressed="${isArmed}">${isArmed ? "等待按下手柄..." : "抓包綁定"}</button>
+        ${maskChecks}
+      </div>`;
+    }).join("");
+
+    const tagRight = `HASH #${esc(draft.hashHex || "----")} ${st.keymapDirty ? "// 已修改未下發" : "// 已同步"}`;
+    return bandHtml(2, "DualSense 動態鍵位與 6 軸曲率", "0x04 // 0x87 // FLASH PERSIST", `<span class="badge ${st.keymapDirty ? "warn" : ""}">${esc(tagRight)}</span>`)
+      + `<div class="panels">
+        ${panel(1, "戰隊預設與 Pico 雙向同步", draft.teamTag || "CUSTOM", presetBody)}
+        ${panel(2, "DualSense 原始輸入雷達", "0x84 LIVE", radarBody)}
+        ${panel(3, "6 軸死區 / Expo / 倍率編輯器", "AX01..06", `<div class="stack">${axesHtml}</div>`, true)}
+        ${panel(4, "12 路數位動作與安全衝突檢查", "12-CH BINDINGS", `<div class="well">${conflictHtml}</div><div class="stack">${bindingsHtml}</div>`, true)}
+      </div>`;
+  }
+
+  // ---- 03 POSE ----
+  function renderPoseTab(st) {
+    const tare = st.cadTare || "none";
+    const cam = st.cadCam || "iso";
+    const cadBody = `
+      <canvas id="cad-canvas" class="stage"></canvas>
+      <div class="between" style="flex-wrap:wrap;gap:8px">
+        <div class="group" style="flex:1">
+          <button type="button" data-act="cad-cam:iso" aria-pressed="${cam === "iso"}">ISO</button>
+          <button type="button" data-act="cad-cam:side" aria-pressed="${cam === "side"}">SIDE</button>
+          <button type="button" data-act="cad-cam:front" aria-pressed="${cam === "front"}">FRONT</button>
+          <button type="button" data-act="cad-cam:top" aria-pressed="${cam === "top"}">TOP</button>
+          <button type="button" data-act="cad-cam:reset">RESET</button>
+        </div>
+        <div class="group" style="flex:1">
+          <button type="button" data-act="cad-tare:none" aria-pressed="${tare === "none"}">原始姿態</button>
+          <button type="button" data-act="cad-tare:yaw" aria-pressed="${tare === "yaw"}">UI 航向歸零</button>
+          <button type="button" data-act="cad-tare:full" aria-pressed="${tare === "full"}">UI 全姿態歸零</button>
+        </div>
+      </div>
+      <small>左鍵拖曳旋轉、滾輪縮放。Display Tare 僅於前端疊加參考系，絕不改動下位機標定。</small>
+    `;
+
+    const legsBody = `
+      <div class="grid-2">
+        <div class="stack">
+          <div class="between"><strong>左腿閉鏈 (O-A-C-E-F-Q-K-W)</strong><small id="leg-valid-0">--</small></div>
+          <canvas id="leg-canvas-0" class="stage leg-canvas"></canvas>
+          <div class="matrix" style="--cols:2">
+            <div><label>q_LF / q_LR</label><output id="leg-q-0">--</output></div>
+            <div><label>虛擬腿長 L0</label><output id="leg-l0-0">--</output></div>
+            <div><label>髖差角 (LF-LR)</label><output id="leg-diff-0">--</output></div>
+            <div><label>輪速 / 力矩</label><output id="leg-w-0">--</output></div>
+          </div>
+        </div>
+        <div class="stack">
+          <div class="between"><strong>右腿閉鏈 (O-A-C-E-F-Q-K-W)</strong><small id="leg-valid-1">--</small></div>
+          <canvas id="leg-canvas-1" class="stage leg-canvas"></canvas>
+          <div class="matrix" style="--cols:2">
+            <div><label>q_RF / q_RR</label><output id="leg-q-1">--</output></div>
+            <div><label>虛擬腿長 L0</label><output id="leg-l0-1">--</output></div>
+            <div><label>髖差角 (RF-RR)</label><output id="leg-diff-1">--</output></div>
+            <div><label>輪速 / 力矩</label><output id="leg-w-1">--</output></div>
+          </div>
+        </div>
+      </div>
+    `;
+
+    const guardsBody = `
+      <div class="stack">
+        <div class="between"><strong>左髖差動限位 (-1.16 .. +1.06 rad)</strong><output id="guard-txt-0">--</output></div>
+        <canvas id="guard-bar-0" class="bar stage"></canvas>
+        <div class="between"><strong>右髖差動限位 (-1.16 .. +1.06 rad)</strong><output id="guard-txt-1">--</output></div>
+        <canvas id="guard-bar-1" class="bar stage"></canvas>
+        <small>距硬限位 0.10 rad 內顯示琥珀色預警；觸及限位標記為 LIMIT。</small>
+      </div>
+    `;
+
+    const adiBody = `
+      <canvas id="adi-canvas" class="stage"></canvas>
+      <div class="matrix" style="--cols:3">
+        <div><label>Pitch</label><output id="pose-pitch">--</output></div>
+        <div><label>Roll</label><output id="pose-roll">--</output></div>
+        <div><label>Yaw</label><output id="pose-yaw">--</output></div>
+        <div><label>Gimbal Yaw/Pitch</label><output id="pose-gimbal">--</output></div>
+        <div><label>Est VX / Stagger</label><output id="pose-vest">--</output></div>
+        <div><label>Bus V / I / P</label><output id="pose-pwr">--</output></div>
+      </div>
+    `;
+
+    return bandHtml(3, "38 連桿全車 3D 姿態與閉鏈運動學", "3D CAD // SAGITTAL // ADI")
+      + `<div class="panels">
+        ${panel(1, "全車 3D CAD 實時視口", "38-LINK WEBGL", cadBody)}
+        ${panel(2, "左右閉鏈矢狀面解算", "O-A-C-E-F-Q-K-W", legsBody)}
+        ${panel(3, "關節差動限位守衛", "(-1.16, +1.06) RAD", guardsBody)}
+        ${panel(4, "姿態儀 (ADI) 與雲台/供電遙測", "IMU // GIMBAL // POWER", adiBody)}
+      </div>`;
+  }
+
+  // ---- 04 SCOPE ----
+  function renderScopeTab(st) {
+    const sc = global.MC02Scope;
+    const eng = st.scope;
+    const gBtns = sc.PRESET_GROUPS.map((g, i) =>
+      `<button type="button" data-act="sc-group:${i}" aria-pressed="${eng.groupIdx === i}">${esc(g.name)}</button>`
+    ).join("");
+
+    const customPickers = eng.groupIdx === 5
+      ? `<div class="grid-4 well">${[0, 1, 2, 3].map((slot) =>
+          `<select data-sc-custom="${slot}">${sc.CHANNELS.map((c, ci) =>
+            `<option value="${ci}" ${eng.customCols[slot] === ci ? "selected" : ""}>CH${slot + 1}: ${esc(c.label)} (${esc(c.unit)})</option>`
+          ).join("")}</select>`
+        ).join("")}</div>`
+      : "";
+
+    const winBtns = [2, 5, 10, 20].map((sec) =>
+      `<button type="button" data-act="sc-win:${sec}" aria-pressed="${eng.windowSec === sec}">${sec}s</button>`
+    ).join("");
+
+    const toolbar = `
+      <div class="group">${gBtns}</div>
+      ${customPickers}
+      <div class="row" style="flex-wrap:wrap">
+        <div class="group" style="flex:1.2">${winBtns}</div>
+        <button type="button" data-act="sc-autoscale" aria-pressed="${eng.autoScale}">Tek 1-2-5 自動量程</button>
+        <button type="button" data-act="sc-ema" aria-pressed="${eng.emaEnabled}">EMA 低通: ${eng.emaEnabled ? "開" : "關"}</button>
+        <label class="row" style="flex:0 0 170px;gap:6px"><small>α=${eng.emaAlpha.toFixed(2)}</small>
+          <input type="range" id="sc-alpha" min="0.10" max="0.98" step="0.02" value="${eng.emaAlpha}" style="min-height:24px"></label>
+      </div>
+      <div class="row">
+        <button type="button" data-act="sc-freeze" aria-pressed="${eng.frozen}">${eng.frozen ? "恢復取樣 (LIVE)" : "凍結波形 (FREEZE)"}</button>
+        <button type="button" data-act="sc-follow" aria-pressed="${eng.follow}">跟隨最新 (FOLLOW)</button>
+        <button type="button" data-act="sc-clear">清屏 (CLEAR)</button>
+      </div>
+    `;
+
+    const specs = eng.activeSpecs();
+    const traceColors = ["var(--trace1)", "var(--trace2)", "var(--trace3)", "var(--trace4)"];
+    const legendHtml = specs.map((sp, i) => {
+      const muted = (eng.mutedMask & (1 << i)) !== 0;
+      return `<div class="legend-row ${muted ? "muted" : ""}" data-act="sc-mute:${i}" title="點擊靜音/顯示通道">
+        <span style="width:12px;height:12px;background:${traceColors[i]};display:inline-block"></span>
+        <div><strong>CH${i + 1} ${esc(sp.label)}</strong><br><small>${esc(sp.unit)}</small></div>
+        <canvas id="sc-swatch-${i}"></canvas>
+        <output id="sc-cur-${i}" class="mono">--</output>
+        <small id="sc-stats-${i}" class="stats-col mono">MIN -- / MAX --</small>
+      </div>`;
+    }).join("");
+
+    const recActive = Boolean(st.status?.recorder?.active);
+    const markerStrip = `
+      <div class="grid-4">
+        <button type="button" data-act="rec-mark:M1 標稱" ${recActive ? "" : "disabled"}>+M1 標稱</button>
+        <button type="button" data-act="rec-mark:M2 階躍" ${recActive ? "" : "disabled"}>+M2 階躍</button>
+        <button type="button" data-act="rec-mark:M3 打滑" ${recActive ? "" : "disabled"}>+M3 打滑</button>
+        <button type="button" data-act="rec-mark:M4 異常" ${recActive ? "" : "disabled"}>+M4 異常</button>
+      </div>
+      ${recActive ? "" : `<div class="between"><small>目前未在錄製中，可點擊右側快速開錄</small><button type="button" data-act="rec-start">立即開始 134 欄錄製</button></div>`}
+    `;
+
+    return bandHtml(4, "Tek 1-2-5 多通道即時示波器", "50HZ // EMA // RING-1000 // CURSOR")
+      + `<div class="panels">
+        ${panel(1, "通道群組與濾波控制", "CONTROL", toolbar, true)}
+        ${panel(2, "即時波形繪圖區", eng.frozen ? "FROZEN" : "LIVE // 50HZ",
+          `<div class="between"><output id="sc-div">-- /div</output><output id="sc-cursor">點擊或左右鍵量測游標；雙擊回 Follow</output><span class="badge ${eng.frozen ? "ble" : ""}" id="sc-badge">${eng.frozen ? "FROZEN" : "NOW"}</span></div>
+          <canvas id="scope-canvas" class="stage" tabindex="0"></canvas>`, true)}
+        ${panel(3, "通道讀數與統計 (CUR / MIN / MAX / AVG / STD)", "STATS", `<div id="sc-legend">${legendHtml}</div>`)}
+        ${panel(4, "同步錄製打點標記", recActive ? "REC ACTIVE" : "IDLE", markerStrip)}
+      </div>`;
+  }
+
+  // ---- 05 POLICY ----
+  function renderPolicyTab(st) {
+    const tlm = st.tlm || {};
+    const ext = st.ext || {};
+    const modes = st.standupModes || [];
+    const activeStandup = ext.standup_mode ?? st.uiStandupMode ?? 0;
+    const gimbalHold = ext.is_gimbal_hold_active ?? st.uiGimbalHold ?? true;
+    const chassisMode = ext.chassis_mode ?? st.uiChassisMode ?? 0;
+    const isFullModel = Boolean(tlm.is_full_model);
+    const isPureTorque = Boolean(tlm.is_pure_torque_mit);
+    const isArmed = Boolean(tlm.is_armed);
+
+    const modeCards = modes.map((m) => `
+      <button type="button" class="mode-card" data-act="pol-standup:${m.id}" aria-pressed="${activeStandup === m.id}">
+        <div class="mc-left"><strong>${esc(m.label)}</strong><small>${esc(m.desc)}</small></div>
+        <div class="mc-right">${esc(m.code)}</div>
+      </button>
+    `).join("");
+
+    const standupBody = `
+      <div class="grid-3">${modeCards}</div>
+      <div class="row">
+        <button type="button" data-act="pol-gimbal-hold" aria-pressed="${gimbalHold}">主動雲台保持 PD (0x0F): ${gimbalHold ? "開啟" : "關閉"}</button>
+      </div>
+      <div class="well stack">
+        <div class="between"><strong>360° 倒地自扶正 [0x10]</strong><span class="badge warn">${st.recovery250N ? "250N 氣彈簧" : "0N 無氣彈簧"}</span></div>
+        <div class="row">
+          <div class="group">
+            <button type="button" data-act="pol-rec-spring:0" aria-pressed="${!st.recovery250N}">0N 無氣彈簧</button>
+            <button type="button" data-act="pol-rec-spring:1" aria-pressed="${st.recovery250N}">250N 氣彈簧</button>
+          </div>
+          <button type="button" data-act="pol-recovery:1" class="caution-btn">觸發 360° 自扶正</button>
+          <button type="button" data-act="pol-recovery:0" class="danger">取消自扶正</button>
+        </div>
+      </div>
+    `;
+
+    const nodeNames = ["BMI088", "LF", "LR", "RF", "RR", "WL", "WR"];
+    const passiveBody = `
+      <div class="between">
+        <span class="badge" id="pol-phase-badge">IDLE</span>
+        <output id="pol-blend-val">BLEND 0%</output>
+      </div>
+      <canvas id="pol-blend-bar" class="bar stage"></canvas>
+      <small>7/7 被動總線節點狀態 (由 0x82 被動解析，絕不主動發送輪詢幀)</small>
+      <div class="grid-6" style="grid-template-columns:repeat(7,1fr)">
+        ${nodeNames.map((n, i) => `<div class="node-tile" id="pol-node-${i}"><span class="lamp"></span><span>${n}</span></div>`).join("")}
+      </div>
+      <div class="stack" id="pol-gates">
+        <div class="check-row"><span>|pitch| &lt; 5°</span><output id="gate-v-0">--</output><span class="badge" id="gate-b-0">--</span></div>
+        <div class="check-row"><span>|roll| &lt; 5°</span><output id="gate-v-1">--</output><span class="badge" id="gate-b-1">--</span></div>
+        <div class="check-row"><span>|gyro_xy| &lt; 0.40 rad/s</span><output id="gate-v-2">--</output><span class="badge" id="gate-b-2">--</span></div>
+        <div class="check-row"><span>|vEst| &lt; 0.25 m/s</span><output id="gate-v-3">--</output><span class="badge" id="gate-b-3">--</span></div>
+        <div class="check-row"><span>|q - nom| &lt; 0.08 rad</span><output id="gate-v-4">--</output><span class="badge" id="gate-b-4">--</span></div>
+        <div class="check-row"><span>stagger &lt; 9 mm</span><output id="gate-v-5">--</output><span class="badge" id="gate-b-5">--</span></div>
+      </div>
+      <div class="between"><small>HANDOFF DWELL</small><output id="pol-dwell">0 / 300 ms</output></div>
+      <div class="stack" id="pol-rl-bars">
+        ${[0,1,2,3,4,5].map((i) => `<div class="row"><small style="flex:0 0 56px">ACT ${i}</small><canvas id="rl-act-${i}" class="bar stage"></canvas><output id="rl-act-v-${i}" style="flex:0 0 56px;text-align:right">0.00</output></div>`).join("")}
+      </div>
+    `;
+
+    const chassisLabels = ["底盤跟隨", "小陀螺", "分離獨立", "低姿過洞"];
+    const modelBody = `
+      <small>CHASSIS MODE // 底盤運動模態 [0x11]</small>
+      <div class="group">
+        ${chassisLabels.map((lbl, i) => `<button type="button" data-act="pol-chassis:${i}" aria-pressed="${chassisMode === i}">${lbl}</button>`).join("")}
+      </div>
+      <small>RL POLICY NETWORK [0x09]</small>
+      <div class="group">
+        <button type="button" data-act="pol-model:0" aria-pressed="${!isFullModel}">chassis_actor (125D)</button>
+        <button type="button" data-act="pol-model:1" aria-pressed="${isFullModel}">full_actor (145D)</button>
+      </div>
+      <small>MIT 驅動模式 [0x09]</small>
+      <div class="group">
+        <button type="button" data-act="pol-mit:0" aria-pressed="${!isPureTorque}">Impedance 20kHz</button>
+        <button type="button" data-act="pol-mit:1" aria-pressed="${isPureTorque}">Pure Torque</button>
+      </div>
+      <div class="row">
+        <button type="button" data-act="pol-arm:1" class="${isArmed ? "" : "primary"}">解鎖遙控 (0x0C ARM)</button>
+        <button type="button" data-act="pol-arm:0" class="danger">上鎖停機 (0x0C DISARM)</button>
+      </div>
+    `;
+
+    const limitsBody = `
+      <div class="well stack">
+        <div class="between"><label for="pol-torque">安全力矩總增益 (0x0A)</label><output id="pol-torque-v">${st.uiTorquePct}%</output></div>
+        <div class="row">
+          <input type="range" id="pol-torque" min="0" max="100" step="1" value="${st.uiTorquePct}">
+          <button type="button" data-act="pol-apply-torque" style="flex:0 0 110px">套用力矩</button>
+        </div>
+      </div>
+      <div class="grid-3">
+        <label class="stack"><small>MAX VX (m/s)</small><input type="number" id="pol-vx" step="0.05" min="0" max="3.0" value="${st.uiMaxVx}"></label>
+        <label class="stack"><small>MAX WZ (rad/s)</small><input type="number" id="pol-wz" step="0.1" min="0" max="6.0" value="${st.uiMaxWz}"></label>
+        <label class="stack"><small>MAX DZ (m)</small><input type="number" id="pol-dz" step="0.005" min="0" max="0.15" value="${st.uiMaxDz}"></label>
+      </div>
+      <button type="button" data-act="pol-apply-limits">下發遙控限幅 [0x0B]</button>
+    `;
+
+    const benchBody = `
+      <div class="grid-4">
+        <label class="stack"><small>時長 ms</small><input type="number" id="tr-dur" min="500" max="15000" step="100" value="3000"></label>
+        <label class="stack"><small>vx (m/s)</small><input type="number" id="tr-vx" step="0.05" value="0.00"></label>
+        <label class="stack"><small>wz (rad/s)</small><input type="number" id="tr-wz" step="0.1" value="0.0"></label>
+        <label class="stack"><small>dz (m)</small><input type="number" id="tr-dz" step="0.01" value="0.00"></label>
+      </div>
+      <div class="row">
+        <button type="button" data-act="pol-timed-run" class="caution-btn">吊架定時試運行 [0x0D]</button>
+        <button type="button" data-act="pol-bench" style="flex:0 0 180px">Cortex-M7 推論測試 [0x0E]</button>
+      </div>
+      <canvas id="pol-dwt-bar" class="bar stage"></canvas>
+      <div class="matrix" style="--cols:4">
+        <div><label>Last us</label><output id="dwt-last">--</output></div>
+        <div><label>Max us</label><output id="dwt-max">--</output></div>
+        <div><label>Loop Hz</label><output id="dwt-hz">--</output></div>
+        <div><label>Benchmark</label><output id="dwt-bench">--</output></div>
+      </div>
+    `;
+
+    return bandHtml(5, "策略參數、模態與被動門控監視", "0x09..0x11 // PASSIVE BUS // NO CLIENT INTERLOCK")
+      + `<div class="panels">
+        ${panel(1, "起身模式與 360° 自扶正", "0x0F // 0x10", standupBody, true)}
+        ${panel(2, "被動總線節點、門控與 6D 輸出", "0x82 + 0x86", passiveBody)}
+        ${panel(3, "底盤模態、網路模型與解鎖", "0x11 // 0x09 // 0x0C", modelBody)}
+        ${panel(4, "力矩縮放與遙控限幅", "0x0A // 0x0B", limitsBody)}
+        ${panel(5, "定時試運行與 DWT 算力負載", "0x0D // 0x0E", benchBody, true)}
+      </div>`;
+  }
+
+  // ---- 06 SERIAL & REC ----
+  function renderSerialRecTab(st) {
+    const status = st.status || {};
+    const rec = status.recorder || {};
+    const bridges = status.bridges || {};
+    const tcpCli = bridges.tcp_cli || {};
+    const pty = bridges.pty || {};
+    const vofa = bridges.vofa || {};
+    const pj = bridges.plotjuggler || {};
+
+    const cliPanel = `
+      <div class="row" style="flex-wrap:wrap">
+        <div class="group" style="flex:1.4">
+          ${["ALL", "CLI", "CAN", "ACK", "WARN"].map((lv, i) =>
+            `<button type="button" data-act="cli-filter:${lv}" aria-pressed="${st.cliFilter === lv}">${lv}</button>`
+          ).join("")}
+        </div>
+        <input type="text" id="cli-search" value="${esc(st.cliSearch || "")}" placeholder="關鍵字搜尋 (如 FDCAN / ACK / fault)" style="flex:1.2">
+      </div>
+      <div class="row" style="flex-wrap:wrap">
+        <button type="button" data-act="cli-pause" aria-pressed="${st.cliPaused}">${st.cliPaused ? "恢復捲動" : "暫停捲動"}</button>
+        <button type="button" data-act="cli-clear">清空終端視窗</button>
+        <a href="/api/cli/export" download="mc02_cli_log.txt" style="flex:1;text-decoration:none"><button type="button" style="width:100%">匯出文字日誌 (.txt)</button></a>
+        ${status.link_mode === "demo" ? `<button type="button" data-act="cli-demo-inj:fdcan_warn">注入 FDCAN 告警測試</button><button type="button" data-act="cli-demo-inj:utf8_split">注入 UTF-8 分片測試</button>` : ""}
+      </div>
+      <div id="cli-buses" class="grid-3"></div>
+      <div id="cli-terminal"></div>
+      <div class="between"><small id="cli-stats-line">Chunks: 0 | Lines: 0 | Seq Gaps: 0</small><small>0x85 只讀串流 (57 B/幀)</small></div>
+    `;
+
+    const vofaOpts = (vofa.presets || ["att_imu", "hips", "wheels_vel", "rl_gimbal", "all_core"]).map((p) =>
+      `<option value="${esc(p)}" ${p === vofa.preset ? "selected" : ""}>${esc(p)}</option>`
+    ).join("");
+
+    const bridgesPanel = `
+      <div class="stack">
+        <div class="well stack">
+          <div class="between"><strong>1. TCP 原始無線串口透傳 (0x85)</strong><span class="badge ${tcpCli.enabled ? "" : "outline"}">${tcpCli.enabled ? `LISTENING :${tcpCli.port}` : "STOPPED"}</span></div>
+          <div class="row">
+            <input type="number" id="br-tcp-port" value="${tcpCli.port || 14551}" style="flex:0 0 110px">
+            <button type="button" data-act="br-tcp-toggle" aria-pressed="${Boolean(tcpCli.enabled)}">${tcpCli.enabled ? "停止 TCP 橋接" : "啟動 TCP 串口"}</button>
+            <small>Clients: ${tcpCli.clients || 0} | TX: ${fmtBytes(tcpCli.bytes_sent)}</small>
+          </div>
+        </div>
+
+        <div class="well stack">
+          <div class="between"><strong>2. Linux POSIX PTY 虛擬串口</strong><span class="badge ${pty.enabled ? "" : (pty.supported ? "outline" : "warn")}">${pty.enabled ? esc(pty.symlink_path) : (pty.supported ? "IDLE" : "WINDOWS N/A")}</span></div>
+          <div class="row">
+            <button type="button" data-act="br-pty-toggle" aria-pressed="${Boolean(pty.enabled)}" ${pty.supported ? "" : "disabled"}>${pty.enabled ? "關閉 PTY" : "建立 /tmp/mc02-wireless-uart"}</button>
+            <small>${pty.enabled ? esc(`minicom -D ${pty.symlink_path}`) : esc(pty.error || "供 minicom / screen 直接開啟")}</small>
+          </div>
+        </div>
+
+        <div class="well stack">
+          <div class="between"><strong>3. VOFA+ 即時波形串流</strong><span class="badge ${vofa.enabled ? "" : "outline"}">${vofa.enabled ? `${String(vofa.protocol).toUpperCase()} :${vofa.tcp_port}` : "STOPPED"}</span></div>
+          <div class="row">
+            <select id="br-vofa-proto">
+              <option value="justfloat" ${vofa.protocol === "justfloat" ? "selected" : ""}>JustFloat (二進制浮點)</option>
+              <option value="firewater" ${vofa.protocol === "firewater" ? "selected" : ""}>FireWater (CSV 字串)</option>
+            </select>
+            <select id="br-vofa-preset">${vofaOpts}</select>
+            <input type="number" id="br-vofa-port" value="${vofa.tcp_port || 14552}" style="flex:0 0 96px">
+          </div>
+          <div class="row">
+            <button type="button" data-act="br-vofa-toggle" aria-pressed="${Boolean(vofa.tcp_enabled)}">${vofa.tcp_enabled ? "停止 VOFA+ TCP" : "啟動 VOFA+ TCP Server"}</button>
+            <small>通道: ${esc((vofa.channels || []).join(", "))}</small>
+          </div>
+        </div>
+
+        <div class="well stack">
+          <div class="between"><strong>4. PlotJuggler UDP JSON 推流</strong><span class="badge ${pj.enabled ? "" : "outline"}">${pj.enabled ? `UDP -> ${pj.host}:${pj.port}` : "STOPPED"}</span></div>
+          <div class="row">
+            <input type="text" id="br-pj-host" value="${esc(pj.host || "127.0.0.1")}">
+            <input type="number" id="br-pj-port" value="${pj.port || 9870}" style="flex:0 0 96px">
+            <button type="button" data-act="br-pj-toggle" aria-pressed="${Boolean(pj.enabled)}">${pj.enabled ? "停止推流" : "啟動 PlotJuggler UDP"}</button>
+          </div>
+        </div>
+      </div>
+    `;
+
+    const isRec = Boolean(rec.active);
+    const sessionsHtml = (rec.sessions || []).map((s) => `
+      <div class="well stack" style="gap:6px">
+        <div class="between">
+          <strong class="mono">${esc(s.id)}</strong>
+          ${s.active ? `<span class="badge fail">RECORDING</span>` : `<span class="badge outline">${s.rows} rows</span>`}
+        </div>
+        <div class="between">
+          <small>總大小 ${fmtBytes(s.bytes)} (CSV ${fmtBytes(s.csv_bytes)})</small>
+          <div class="row" style="flex:0 0 auto">
+            ${s.has_csv ? `<a href="/api/recordings/${encodeURIComponent(s.id)}/csv" download><button type="button">下載 CSV</button></a>` : ""}
+            <a href="/api/recordings/${encodeURIComponent(s.id)}/log" download><button type="button">下載 LOG</button></a>
+            <button type="button" data-act="rec-del:${esc(s.id)}" ${s.active ? "disabled" : ""} class="${st.pendingDel === s.id ? "danger" : ""}">${st.pendingDel === s.id ? "確認刪除" : "刪除"}</button>
+          </div>
+        </div>
+      </div>
+    `).join("") || "<p>尚無本機錄製檔案</p>";
+
+    const recPanel = `
+      <div class="between">
+        <span class="badge knock">134-COL SCHEMA</span>
+        <span class="badge ${isRec ? "fail" : "warn"}">${isRec ? "REC STREAMING" : "IDLE"}</span>
+      </div>
+      <div class="matrix" style="--cols:5">
+        <div><label>錄製時長</label><output id="rc-elapsed">${fmtClockMs(rec.elapsed_ms)}</output></div>
+        <div><label>樣本列數</label><output id="rc-rows">${rec.samples || 0}</output></div>
+        <div><label>檔案大小</label><output id="rc-bytes">${fmtBytes(rec.bytes_written)}</output></div>
+        <div><label>寫盤速率</label><output id="rc-rate">${rec.write_hz || 0}Hz / ${fmtBytes(rec.write_bps)}/s</output></div>
+        <div><label>磁碟剩餘</label><output id="rc-free">${fmtBytes(rec.free_bytes)}</output></div>
+      </div>
+      <div class="row">
+        <button type="button" data-act="${isRec ? "rec-stop" : "rec-start"}" class="${isRec ? "danger" : "primary"}">${isRec ? "停止錄製並落盤 (STOP & FLUSH)" : "開始 134 欄無上限錄製 (START STREAM)"}</button>
+      </div>
+      <div class="grid-4">
+        <button type="button" data-act="rec-opt:auto_record" aria-pressed="${Boolean(rec.auto_record)}">連線自動錄製: ${rec.auto_record ? "開" : "關"}</button>
+        <button type="button" data-act="rec-opt:record_sim" aria-pressed="${Boolean(rec.record_sim)}">錄製 Demo 模擬: ${rec.record_sim ? "開" : "關"}</button>
+        <button type="button" data-act="rec-opt:slim_log_only" aria-pressed="${Boolean(rec.slim_log_only)}">精簡 LOG 模式: ${rec.slim_log_only ? "開" : "關"}</button>
+        <button type="button" data-act="rec-opt:split_100mb" aria-pressed="${Boolean(rec.split_100mb)}">100 MB 自動切檔: ${rec.split_100mb ? "開" : "關"}</button>
+      </div>
+      <div class="row">
+        <button type="button" data-act="rec-mark:M1 標稱" ${isRec ? "" : "disabled"}>+M1 標稱</button>
+        <button type="button" data-act="rec-mark:M2 階躍" ${isRec ? "" : "disabled"}>+M2 階躍</button>
+        <button type="button" data-act="rec-mark:M3 打滑" ${isRec ? "" : "disabled"}>+M3 打滑</button>
+        <input type="text" id="rec-custom-mark" placeholder="自訂打點標籤...">
+        <button type="button" data-act="rec-mark-custom" ${isRec ? "" : "disabled"}>寫入打點</button>
+      </div>
+      <small>儲存目錄: <code>${esc(rec.recordings_dir || "pc_console/recordings")}</code></small>
+      <div class="stack" id="rec-sessions">${sessionsHtml}</div>
+    `;
+
+    return bandHtml(6, "無線串口中心、外部橋接與 134 欄錄製", "0x85 CLI // FDCAN // PTY // VOFA+ // CSV")
+      + `<div class="panels">
+        ${panel(1, "0x85 無線串口終端與 FDCAN 總線監視", "READ ONLY // UTF-8", cliPanel)}
+        ${panel(2, "外部工具橋接中心 (VOFA+ / PTY / TCP / PlotJuggler)", "BRIDGE", bridgesPanel)}
+        ${panel(3, "134 欄本機磁碟無上限串流錄製", "UNLIMITED CSV // O(1) RAM", recPanel, true)}
+      </div>`;
+  }
+
+  global.MC02Ui = {
+    esc,
+    fmtBytes,
+    fmtClockMs,
+    renderLinkTab,
+    renderInputTab,
+    renderPoseTab,
+    renderScopeTab,
+    renderPolicyTab,
+    renderSerialRecTab,
+  };
+})(window);

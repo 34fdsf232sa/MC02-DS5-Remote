@@ -17,3 +17,10 @@ android_app/local.properties
 *.apk
 *.aab
 
+# PC Web Console runtime outputs
+pc_console/recordings/
+pc_console/logs/
+**/__pycache__/
+*.pyc
+.pytest_cache/
+

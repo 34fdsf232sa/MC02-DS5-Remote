@@ -1,0 +1,768 @@
+"""Main coordinator wiring transports, protocol parser, kinematics, recorder, bridges, and web server."""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import time
+from datetime import datetime
+from pathlib import Path
+from typing import Any, Dict, List, Optional, Tuple
+from urllib.parse import parse_qs
+
+from . import PROTOCOL_TAG, VERSION
+from . import keymap as km
+from . import kinematics as kin
+from . import protocol as proto
+from .bridges import (
+    VOFA_PRESETS,
+    LinuxPtyBridge,
+    PlotJugglerBridge,
+    TcpBroadcastServer,
+    VofaBridge,
+)
+from .cli_stream import CliStreamProcessor, ConsoleEvent
+from .recorder import LinkDiagnosticsLogger, SessionRecorder
+from .transports import (
+    BaseTransport,
+    DemoTransport,
+    SerialTransport,
+    UdpPicoTransport,
+    is_pyserial_available,
+    list_serial_ports,
+)
+from .ws_server import HttpRequest, HttpResponse, HttpWsServer, WebSocketClient
+
+
+class Mc02ConsoleApp:
+    """Orchestrates live telemetry, wireless CLI, external bridges, disk recording, and Web UI."""
+
+    def __init__(
+        self,
+        web_dir: Path,
+        assets_dir: Optional[Path],
+        data_dir: Path,
+        bind_host: str = "127.0.0.1",
+        http_port: int = 8765,
+        initial_mode: str = "udp",
+        pico_host: str = proto.DEFAULT_WIFI_HOST,
+        pico_port: int = proto.DEFAULT_UDP_PORT,
+        serial_port: str = "",
+        baudrate: int = proto.DEFAULT_BAUDRATE,
+        enable_tcp_cli: bool = False,
+        tcp_cli_port: int = 14551,
+        enable_pty: bool = False,
+        enable_vofa: bool = False,
+        vofa_port: int = 14552,
+        vofa_proto: str = "justfloat",
+        plotjuggler_target: Optional[Tuple[str, int]] = None,
+    ) -> None:
+        self.web_dir = Path(web_dir)
+        self.assets_dir = Path(assets_dir) if assets_dir else None
+        self.data_dir = Path(data_dir)
+        self.bind_host = bind_host
+        self.http_port = int(http_port)
+
+        self.initial_mode = initial_mode
+        self.pico_host = pico_host
+        self.pico_port = int(pico_port)
+        self.serial_port = serial_port
+        self.baudrate = int(baudrate)
+
+        self._init_tcp_cli = enable_tcp_cli
+        self._init_tcp_cli_port = int(tcp_cli_port)
+        self._init_pty = enable_pty
+        self._init_vofa = enable_vofa
+        self._init_vofa_port = int(vofa_port)
+        self._init_vofa_proto = vofa_proto
+        self._init_pj_target = plotjuggler_target
+
+        self.parser = proto.StreamFrameParser()
+        self.cli = CliStreamProcessor()
+        self.recorder = SessionRecorder(self.data_dir)
+        self.link_diag = LinkDiagnosticsLogger(self.data_dir)
+
+        self.tcp_cli_bridge = TcpBroadcastServer("cli")
+        self.pty_bridge = LinuxPtyBridge()
+        self.vofa_bridge = VofaBridge()
+        self.pj_bridge = PlotJugglerBridge()
+
+        self.server = HttpWsServer(
+            web_dir=self.web_dir,
+            assets_dir=self.assets_dir,
+            api_handler=self._handle_http_api,
+            on_ws_connect=self._on_ws_connect,
+            on_ws_message=self._on_ws_message,
+            on_ws_disconnect=self._on_ws_disconnect,
+        )
+
+        self.transport: Optional[BaseTransport] = None
+        self.link_mode: str = "disconnected"
+        self.link_connected: bool = False
+        self.link_message: str = "尚未連線"
+        self.is_stale: bool = False
+        self.telemetry_hz: int = 0
+        self.rx_tlm_count: int = 0
+        self.tx_cmd_count: int = 0
+        self._rx_hz_window: int = 0
+        self._last_tlm_rx_mono: Optional[float] = None
+        self._cmd_seq: int = 1
+        self._pending_requests: Dict[Tuple[int, int], int] = {}
+
+        self.last_tlm: Optional[proto.TelemetryFrame] = None
+        self.last_ext: Optional[proto.TelemetryExtFrame] = None
+        self.last_left_pose: Optional[kin.ClosedChainLegPose] = None
+        self.last_right_pose: Optional[kin.ClosedChainLegPose] = None
+        self.last_bridge: Optional[proto.BridgeStatusFrame] = None
+        self.last_ack: Optional[Dict[str, object]] = None
+        self.active_keymap: km.GamepadProfile = km.MC02_DEFAULT
+        self.presets: List[km.GamepadProfile] = list(km.TEAM_PRESETS)
+
+        self._cli_batch: List[Dict[str, object]] = []
+        self._bg_task: Optional[asyncio.Task] = None
+        self._cli_flush_task: Optional[asyncio.Task] = None
+        self._stopping = False
+
+    async def start(self) -> Tuple[str, int]:
+        host, port = await self.server.start(self.bind_host, self.http_port)
+        self.bind_host = host
+        self.http_port = port
+
+        if self._init_tcp_cli:
+            await self.tcp_cli_bridge.start(self.bind_host, self._init_tcp_cli_port)
+        if self._init_pty and self.pty_bridge.supported:
+            self.pty_bridge.start()
+        if self._init_vofa:
+            await self.vofa_bridge.start(
+                tcp_enabled=True,
+                tcp_host=self.bind_host,
+                tcp_port=self._init_vofa_port,
+                protocol=self._init_vofa_proto,
+            )
+        if self._init_pj_target is not None:
+            self.pj_bridge.start(self._init_pj_target[0], self._init_pj_target[1])
+
+        self._bg_task = asyncio.create_task(self._maintenance_loop())
+        self._cli_flush_task = asyncio.create_task(self._cli_batch_loop())
+
+        if self.initial_mode in ("udp", "demo", "serial"):
+            await self.connect(
+                self.initial_mode,
+                host=self.pico_host,
+                port=self.pico_port,
+                serial_port=self.serial_port,
+                baud=self.baudrate,
+            )
+        return host, port
+
+    async def stop(self) -> None:
+        self._stopping = True
+        for t in (self._cli_flush_task, self._bg_task):
+            if t is not None:
+                t.cancel()
+                try:
+                    await t
+                except asyncio.CancelledError:
+                    pass
+        await self.disconnect(reason="Server shutting down")
+        self.recorder.stop()
+        self.link_diag.close()
+        await self.tcp_cli_bridge.stop()
+        self.pty_bridge.stop()
+        await self.vofa_bridge.stop()
+        self.pj_bridge.stop()
+        await self.server.stop()
+
+    async def connect(
+        self,
+        mode: str,
+        host: Optional[str] = None,
+        port: Optional[int] = None,
+        serial_port: Optional[str] = None,
+        baud: Optional[int] = None,
+    ) -> None:
+        await self.disconnect()
+        mode_clean = (mode or "udp").lower()
+        if host:
+            self.pico_host = host.strip()
+        if port:
+            self.pico_port = int(port)
+        if serial_port is not None:
+            self.serial_port = serial_port.strip()
+        if baud:
+            self.baudrate = int(baud)
+
+        self.parser.reset()
+        self.cli.reset(keep_events=True)
+        self.rx_tlm_count = 0
+        self._rx_hz_window = 0
+        self._last_tlm_rx_mono = None
+        self.is_stale = False
+        self.telemetry_hz = 0
+        self.link_mode = mode_clean
+
+        if mode_clean == "udp":
+            self.transport = UdpPicoTransport(
+                self.pico_host,
+                self.pico_port,
+                on_rx_bytes=self._on_rx_bytes,
+                on_connection_changed=self._on_connection_changed,
+            )
+        elif mode_clean == "demo":
+            self.transport = DemoTransport(
+                on_rx_bytes=self._on_rx_bytes,
+                on_connection_changed=self._on_connection_changed,
+            )
+        elif mode_clean == "serial":
+            self.transport = SerialTransport(
+                self.serial_port,
+                self.baudrate,
+                on_rx_bytes=self._on_rx_bytes,
+                on_connection_changed=self._on_connection_changed,
+            )
+        else:
+            self.link_mode = "disconnected"
+            self.link_connected = False
+            self.link_message = "已斷開連線"
+            self._broadcast_status()
+            return
+
+        await self.transport.start()
+        self._broadcast_status()
+
+    async def disconnect(self, reason: str = "已中斷連線") -> None:
+        old_mode = self.link_mode
+        if self.transport is not None:
+            await self.transport.stop()
+            self.transport = None
+        self.link_mode = "disconnected"
+        self.link_connected = False
+        self.is_stale = False
+        self.telemetry_hz = 0
+        self._rx_hz_window = 0
+        self._last_tlm_rx_mono = None
+        self.link_message = reason
+        if old_mode != "disconnected":
+            ev = self.cli.add_event("LINK", f"{old_mode.upper()} {reason}")
+            self._cli_batch.append(ev.to_dict())
+            self.recorder.record_event_line(f"LINK {old_mode} disconnected")
+        self._broadcast_status()
+
+    def _on_connection_changed(self, connected: bool, message: str) -> None:
+        self.link_connected = connected
+        self.link_message = message
+        if not connected:
+            self._last_tlm_rx_mono = None
+            self.is_stale = False
+            self.telemetry_hz = 0
+        elif self.recorder.should_auto_record(self.link_mode) and self.recorder.state_dict()["active"] is None:
+            self.recorder.start(self.link_mode)
+        ev = self.cli.add_event("LINK", message, level="INFO" if connected else "WARN")
+        self._cli_batch.append(ev.to_dict())
+        self.recorder.record_event_line(f"LINK {self.link_mode} {message}")
+        self._broadcast_status()
+
+    def _on_rx_bytes(self, data: bytes) -> None:
+        err_before = self.parser.crc_errors
+        frames = self.parser.feed(data)
+        self.link_diag.on_rx(len(data), len(frames))
+        if self.parser.crc_errors > err_before:
+            delta = self.parser.crc_errors - err_before
+            ev = self.cli.add_event(
+                "SYS",
+                f"幀解析校驗失敗 +{delta} (累計 {self.parser.crc_errors})",
+                level="WARN",
+            )
+            self._cli_batch.append(ev.to_dict())
+
+        has_tlm_update = False
+        for frame in frames:
+            if isinstance(frame, proto.TelemetryFrame):
+                self.last_tlm = frame
+                self.last_left_pose = kin.solve_left(frame.q_hip_rad[0], frame.q_hip_rad[1])
+                self.last_right_pose = kin.solve_right(frame.q_hip_rad[2], frame.q_hip_rad[3])
+                self.recorder.update_kinematics(self.last_left_pose, self.last_right_pose)
+                self.recorder.append_frame(frame)
+                self.rx_tlm_count += 1
+                self._rx_hz_window += 1
+                self._last_tlm_rx_mono = time.monotonic()
+                if not self.link_connected:
+                    self.link_connected = True
+                self.is_stale = False
+                has_tlm_update = True
+
+                self.vofa_bridge.publish(frame, self.last_ext, self.last_left_pose, self.last_right_pose)
+                self.pj_bridge.publish(frame, self.last_ext, self.last_left_pose, self.last_right_pose)
+
+            elif isinstance(frame, proto.TelemetryExtFrame):
+                self.last_ext = frame
+                self.recorder.append_frame(frame)
+                has_tlm_update = True
+
+            elif isinstance(frame, proto.BridgeStatusFrame):
+                self.last_bridge = frame
+                self.recorder.append_frame(frame)
+                self.server.broadcast_json({"type": "bridge", "data": frame.to_dict()}, droppable=True)
+
+            elif isinstance(frame, proto.TerminalChunk):
+                self.tcp_cli_bridge.broadcast(frame.data)
+                self.pty_bridge.write(frame.data)
+                new_events = self.cli.feed_chunk(frame)
+                for ev in new_events:
+                    self._cli_batch.append(ev.to_dict())
+                    self.recorder.record_event_line(f"{ev.source} {ev.text}")
+
+            elif isinstance(frame, proto.AckFrame):
+                req_ns = self._pending_requests.pop((frame.seq, frame.cmd_id), None)
+                rtt_ms = round((time.monotonic_ns() - req_ns) / 1e6, 1) if req_ns else None
+                ack_dict = frame.to_dict()
+                ack_dict["rtt_ms"] = rtt_ms
+                ack_dict["ts"] = datetime.now().strftime("%H:%M:%S.%f")[:-3]
+                self.last_ack = ack_dict
+                self.recorder.append_frame(frame)
+                rtt_txt = f" ({rtt_ms} ms)" if rtt_ms is not None else ""
+                ev = self.cli.add_event(
+                    "ACK",
+                    f"seq={frame.seq} {ack_dict['cmd_name']} -> {ack_dict['status_message']}{rtt_txt}",
+                    level="INFO" if frame.is_ok else "FAULT",
+                )
+                self._cli_batch.append(ev.to_dict())
+                self.server.broadcast_json({"type": "ack", "data": ack_dict}, droppable=False)
+
+            elif isinstance(frame, proto.KeymapWirePayload):
+                decoded = km.GamepadProfile.from_wire_frame(frame.payload64, self.presets)
+                if decoded is not None:
+                    self.active_keymap = decoded
+                    ev = self.cli.add_event(
+                        "SYS",
+                        f"已同步鍵位：{decoded.name} (#{decoded.compute_hash():04X})",
+                    )
+                    self._cli_batch.append(ev.to_dict())
+                    self.server.broadcast_json(
+                        {"type": "keymap", "data": decoded.to_dict()}, droppable=False
+                    )
+
+        if has_tlm_update and self.last_tlm is not None:
+            self.server.broadcast_json(self._build_tlm_packet(), droppable=True)
+
+    def _build_tlm_packet(self) -> Dict[str, Any]:
+        return {
+            "type": "tlm",
+            "tlm": self.last_tlm.to_dict() if self.last_tlm else None,
+            "ext": self.last_ext.to_dict() if self.last_ext else None,
+            "left_leg": self.last_left_pose.to_dict() if self.last_left_pose else None,
+            "right_leg": self.last_right_pose.to_dict() if self.last_right_pose else None,
+        }
+
+    def _next_seq(self) -> int:
+        seq = self._cmd_seq
+        self._cmd_seq = 1 if seq >= 255 else seq + 1
+        return seq
+
+    def _dispatch_raw(self, raw: bytes, seq: int, cmd_id: int, label: str) -> bool:
+        if self.transport is None:
+            ev = self.cli.add_event("SYS", f"未連線，無法發送 {label}", level="WARN")
+            self._cli_batch.append(ev.to_dict())
+            self.server.broadcast_json(
+                {
+                    "type": "ack",
+                    "data": {
+                        "seq": seq,
+                        "cmd_id": cmd_id,
+                        "cmd_name": label,
+                        "status": -1,
+                        "status_message": "尚未連線目標設備（請先啟動 UDP / 串口 / Demo 模擬器）",
+                        "ok": False,
+                        "rtt_ms": None,
+                    },
+                },
+                droppable=False,
+            )
+            return False
+
+        self._pending_requests[(seq & 0xFF, cmd_id & 0xFF)] = time.monotonic_ns()
+        self.tx_cmd_count += 1
+        self.link_diag.on_tx(1)
+        self.recorder.record_request(seq, cmd_id, label)
+        ev = self.cli.add_event("REQ", f"seq={seq} 0x{cmd_id:02X} {label}")
+        self._cli_batch.append(ev.to_dict())
+        self.transport.send_raw(raw)
+        return True
+
+    def send_app_command(
+        self,
+        cmd_id: int,
+        arg_u8: int = 0,
+        arg_i16: Tuple[int, int, int, int] = (0, 0, 0, 0),
+        arg_f32: Tuple[float, float, float] = (0.0, 0.0, 0.0),
+    ) -> bool:
+        if cmd_id in proto.DEPRECATED_ACT_IDS:
+            ev = self.cli.add_event(
+                "SYS", f"已拒絕對廢棄校準指令 0x{cmd_id:02X} 的上行調用", level="WARN"
+            )
+            self._cli_batch.append(ev.to_dict())
+            return False
+        seq = self._next_seq()
+        raw = proto.encode_app_command(seq, cmd_id, arg_u8, arg_i16, arg_f32)
+        return self._dispatch_raw(raw, seq, cmd_id, proto.cmd_name(cmd_id))
+
+    async def trigger_estop(self) -> None:
+        """Dispatches 3 high-priority E-STOP frames spaced by 15 ms."""
+        for idx in range(3):
+            self.send_app_command(proto.ACT_EMERGENCY_STOP)
+            if idx < 2:
+                await asyncio.sleep(0.015)
+
+    def push_keymap(self, profile_dict: Dict[str, Any], persist: bool = True) -> bool:
+        try:
+            profile = km.GamepadProfile.from_dict(profile_dict)
+        except ValueError as exc:
+            ev = self.cli.add_event("SYS", f"鍵位格式錯誤: {exc}", level="FAULT")
+            self._cli_batch.append(ev.to_dict())
+            return False
+        errors = [c for c in profile.detect_conflicts() if c.severity == "ERROR"]
+        if errors:
+            ev = self.cli.add_event("SYS", f"鍵位安全衝突已攔截: {errors[0].message}", level="FAULT")
+            self._cli_batch.append(ev.to_dict())
+            return False
+        from dataclasses import replace
+
+        to_send = replace(profile, persist_to_flash=bool(persist))
+        seq = self._next_seq()
+        raw = to_send.to_wire_frame(seq)
+        return self._dispatch_raw(raw, seq, proto.ACT_PICO_GET_KEYMAP, f"下發鍵位 ({to_send.name})")
+
+    def status_dict(self) -> Dict[str, Any]:
+        return {
+            "version": VERSION,
+            "protocol": PROTOCOL_TAG,
+            "bind_host": self.bind_host,
+            "http_port": self.http_port,
+            "link_mode": self.link_mode,
+            "link_connected": self.link_connected,
+            "link_message": self.link_message,
+            "is_stale": self.is_stale,
+            "telemetry_hz": self.telemetry_hz,
+            "rx_tlm_count": self.rx_tlm_count,
+            "tx_cmd_count": self.tx_cmd_count,
+            "crc_errors": self.parser.crc_errors,
+            "valid_frames": self.parser.valid_frames,
+            "pico_host": self.pico_host,
+            "pico_port": self.pico_port,
+            "serial_port": self.serial_port,
+            "baudrate": self.baudrate,
+            "pyserial_available": is_pyserial_available(),
+            "ws_clients": self.server.client_count,
+            "cli_stats": {
+                "chunks": self.cli.total_chunks,
+                "lines": self.cli.total_lines,
+                "bytes": self.cli.total_bytes,
+                "seq_gaps": self.cli.seq_gaps,
+                "buses": self.cli.snapshot_buses(),
+            },
+            "recorder": self.recorder.state_dict(),
+            "bridges": {
+                "tcp_cli": self.tcp_cli_bridge.status_dict(),
+                "pty": self.pty_bridge.status_dict(),
+                "vofa": self.vofa_bridge.status_dict(),
+                "plotjuggler": self.pj_bridge.status_dict(),
+            },
+        }
+
+    def _broadcast_status(self) -> None:
+        self.server.broadcast_json({"type": "status", "data": self.status_dict()}, droppable=False)
+
+    async def _cli_batch_loop(self) -> None:
+        try:
+            while not self._stopping:
+                await asyncio.sleep(0.05)
+                if self._cli_batch:
+                    batch = self._cli_batch[:80]
+                    del self._cli_batch[:80]
+                    self.server.broadcast_json(
+                        {
+                            "type": "cli",
+                            "events": batch,
+                            "buses": self.cli.snapshot_buses(),
+                            "stats": {
+                                "chunks": self.cli.total_chunks,
+                                "lines": self.cli.total_lines,
+                                "bytes": self.cli.total_bytes,
+                                "seq_gaps": self.cli.seq_gaps,
+                            },
+                        },
+                        droppable=False,
+                    )
+        except asyncio.CancelledError:
+            pass
+
+    async def _maintenance_loop(self) -> None:
+        tick = 0
+        try:
+            while not self._stopping:
+                await asyncio.sleep(0.25)
+                tick += 1
+                now = time.monotonic()
+                stale_now = (
+                    self.link_connected
+                    and self._last_tlm_rx_mono is not None
+                    and (now - self._last_tlm_rx_mono) > 0.5
+                )
+                if stale_now and not self.is_stale:
+                    ev = self.cli.add_event("LINK", "遙測接收逾時 (>500 ms)", level="WARN")
+                    self._cli_batch.append(ev.to_dict())
+                self.is_stale = stale_now
+                self.link_diag.check_gap(self.link_connected)
+
+                if tick % 4 == 0:
+                    self.telemetry_hz = self._rx_hz_window
+                    self._rx_hz_window = 0
+                    self.recorder.flush_and_update_rates()
+                    self._broadcast_status()
+                if tick % 20 == 0:
+                    self.link_diag.flush_summary(
+                        self.link_mode, self.telemetry_hz, self.parser.crc_errors
+                    )
+        except asyncio.CancelledError:
+            pass
+
+    async def _on_ws_connect(self, client: WebSocketClient) -> None:
+        init_payload = {
+            "type": "init",
+            "status": self.status_dict(),
+            "tlm": self.last_tlm.to_dict() if self.last_tlm else None,
+            "ext": self.last_ext.to_dict() if self.last_ext else None,
+            "left_leg": self.last_left_pose.to_dict() if self.last_left_pose else None,
+            "right_leg": self.last_right_pose.to_dict() if self.last_right_pose else None,
+            "bridge": self.last_bridge.to_dict() if self.last_bridge else None,
+            "ack": self.last_ack,
+            "keymap": self.active_keymap.to_dict(),
+            "presets": [p.to_dict() for p in self.presets],
+            "standup_modes": [
+                {"id": mid, "code": code, "label": lbl, "desc": desc}
+                for mid, code, lbl, desc in proto.STANDUP_MODES
+            ],
+            "cli_events": self.cli.recent_events(250),
+            "cli_buses": self.cli.snapshot_buses(),
+            "serial_ports": list_serial_ports(),
+            "vofa_presets": {k: list(v) for k, v in VOFA_PRESETS.items()},
+        }
+        client.send_text(json.dumps(init_payload, ensure_ascii=False, separators=(",", ":")))
+
+    async def _on_ws_disconnect(self, client: WebSocketClient) -> None:
+        pass
+
+    async def _on_ws_message(self, client: WebSocketClient, text: str) -> None:
+        try:
+            msg = json.loads(text)
+        except json.JSONDecodeError:
+            return
+        if not isinstance(msg, dict):
+            return
+        mtype = msg.get("type")
+
+        if mtype == "ping":
+            client.send_text(json.dumps({"type": "pong", "ts": msg.get("ts")}))
+            return
+        if mtype == "estop":
+            asyncio.create_task(self.trigger_estop())
+            return
+        if mtype == "connect":
+            await self.connect(
+                str(msg.get("mode", "udp")),
+                host=msg.get("host"),
+                port=msg.get("port"),
+                serial_port=msg.get("serial_port"),
+                baud=msg.get("baud"),
+            )
+            return
+        if mtype == "disconnect":
+            await self.disconnect()
+            return
+        if mtype == "refresh_serial":
+            client.send_text(
+                json.dumps(
+                    {
+                        "type": "serial_ports",
+                        "pyserial": is_pyserial_available(),
+                        "ports": list_serial_ports(),
+                    },
+                    ensure_ascii=False,
+                )
+            )
+            return
+        if mtype == "cmd":
+            cmd_id = int(msg.get("cmd_id", 0))
+            arg_u8 = int(msg.get("arg_u8", 0))
+            i16 = list(msg.get("arg_i16") or [])
+            f32 = list(msg.get("arg_f32") or [])
+            arg_i16 = tuple(int(i16[k]) if k < len(i16) else 0 for k in range(4))
+            arg_f32 = tuple(float(f32[k]) if k < len(f32) else 0.0 for k in range(3))
+            self.send_app_command(cmd_id, arg_u8, arg_i16, arg_f32)  # type: ignore[arg-type]
+            return
+        if mtype == "keymap_push":
+            prof = msg.get("profile")
+            if isinstance(prof, dict):
+                self.push_keymap(prof, persist=bool(msg.get("persist", True)))
+            return
+        if mtype == "keymap_get":
+            self.send_app_command(proto.ACT_PICO_GET_KEYMAP)
+            return
+        if mtype == "demo_scenario":
+            if isinstance(self.transport, DemoTransport):
+                self.transport.simulator.set_scenario(str(msg.get("scenario", "nominal")))
+            return
+        if mtype == "cli_inject_demo":
+            if isinstance(self.transport, DemoTransport):
+                self.transport.simulator.inject_cli_sample(str(msg.get("kind", "fdcan_ok")))
+            return
+        if mtype == "cli_clear":
+            self.cli.events.clear()
+            self._cli_batch.clear()
+            self.server.broadcast_json(
+                {"type": "cli_reset", "buses": self.cli.snapshot_buses()}, droppable=False
+            )
+            return
+        if mtype == "recorder_start":
+            self.recorder.start(self.link_mode if self.link_mode != "disconnected" else "MANUAL")
+            self._broadcast_status()
+            return
+        if mtype == "recorder_stop":
+            self.recorder.stop()
+            self._broadcast_status()
+            return
+        if mtype == "recorder_marker":
+            lbl = str(msg.get("label", "")).strip()
+            if lbl:
+                self.recorder.add_marker(lbl)
+                ev = self.cli.add_event("REC", f"MARKER {lbl}")
+                self._cli_batch.append(ev.to_dict())
+                self._broadcast_status()
+            return
+        if mtype == "recorder_settings":
+            self.recorder.set_settings(
+                auto_record=msg.get("auto_record"),
+                record_sim=msg.get("record_sim"),
+                slim_log_only=msg.get("slim_log_only"),
+                split_100mb=msg.get("split_100mb"),
+            )
+            self._broadcast_status()
+            return
+        if mtype == "recorder_delete":
+            self.recorder.delete_session(str(msg.get("id", "")))
+            self._broadcast_status()
+            return
+        if mtype == "bridge_config":
+            await self._configure_bridge(msg)
+            self._broadcast_status()
+
+    async def _configure_bridge(self, msg: Dict[str, Any]) -> None:
+        target = str(msg.get("target", ""))
+        enabled = bool(msg.get("enabled", False))
+        if target == "tcp_cli":
+            if enabled:
+                port = int(msg.get("port", 14551))
+                host = str(msg.get("host", self.bind_host))
+                await self.tcp_cli_bridge.start(host, port)
+            else:
+                await self.tcp_cli_bridge.stop()
+        elif target == "pty":
+            if enabled:
+                self.pty_bridge.start(msg.get("symlink"))
+            else:
+                self.pty_bridge.stop()
+        elif target == "vofa":
+            proto_name = str(msg.get("protocol", self.vofa_bridge.protocol))
+            preset_name = str(msg.get("preset", self.vofa_bridge.preset))
+            tcp_en = bool(msg.get("tcp_enabled", enabled))
+            tcp_port = int(msg.get("tcp_port", 14552))
+            udp_en = bool(msg.get("udp_enabled", False))
+            udp_host = str(msg.get("udp_host", "127.0.0.1"))
+            udp_port = int(msg.get("udp_port", 1347))
+            await self.vofa_bridge.start(
+                tcp_enabled=tcp_en,
+                tcp_host=str(msg.get("tcp_host", self.bind_host)),
+                tcp_port=tcp_port,
+                protocol=proto_name,
+                preset=preset_name,
+            )
+            self.vofa_bridge.set_udp_target(udp_en, udp_host, udp_port)
+        elif target == "plotjuggler":
+            if enabled:
+                self.pj_bridge.start(
+                    str(msg.get("host", "127.0.0.1")), int(msg.get("port", 9870))
+                )
+            else:
+                self.pj_bridge.stop()
+
+    async def _handle_http_api(self, req: HttpRequest) -> Optional[HttpResponse]:
+        if req.path == "/api/health" and req.method == "GET":
+            payload = {
+                "ok": True,
+                "version": VERSION,
+                "protocol": PROTOCOL_TAG,
+                "mode": self.link_mode,
+                "connected": self.link_connected,
+                "hz": self.telemetry_hz,
+            }
+            return HttpResponse(body=json.dumps(payload).encode("utf-8"))
+
+        if req.path == "/api/state" and req.method == "GET":
+            return HttpResponse(body=json.dumps(self.status_dict(), ensure_ascii=False).encode("utf-8"))
+
+        if req.path == "/api/serial/ports" and req.method == "GET":
+            payload = {"pyserial": is_pyserial_available(), "ports": list_serial_ports()}
+            return HttpResponse(body=json.dumps(payload, ensure_ascii=False).encode("utf-8"))
+
+        if req.path == "/api/cli/export" and req.method == "GET":
+            text = self.cli.export_text().encode("utf-8")
+            return HttpResponse(
+                content_type="text/plain; charset=utf-8",
+                body=text,
+                headers={"Content-Disposition": 'attachment; filename="mc02_cli_log.txt"'},
+            )
+
+        if req.path == "/api/recordings" and req.method == "GET":
+            return HttpResponse(
+                body=json.dumps(self.recorder.state_dict(), ensure_ascii=False).encode("utf-8")
+            )
+
+        if req.path.startswith("/api/recordings/"):
+            rest = req.path[len("/api/recordings/") :]
+            parts = [p for p in rest.split("/") if p]
+            if len(parts) == 2 and req.method == "GET":
+                sid, kind = parts[0], parts[1]
+                p = self.recorder.get_session_path(sid, kind)
+                if p is None:
+                    return HttpResponse(status=404, reason="Not Found", body=b'{"error":"Not found"}')
+                ctype = "text/csv; charset=utf-8" if kind == "csv" else "text/plain; charset=utf-8"
+                return HttpResponse(
+                    content_type=ctype,
+                    file_path=p,
+                    headers={"Content-Disposition": f'attachment; filename="{p.name}"'},
+                )
+            if len(parts) == 1 and req.method == "DELETE":
+                ok, msg = self.recorder.delete_session(parts[0])
+                return HttpResponse(
+                    status=200 if ok else 400,
+                    reason="OK" if ok else "Bad Request",
+                    body=json.dumps({"ok": ok, "message": msg}, ensure_ascii=False).encode("utf-8"),
+                )
+
+        if req.path == "/api/keymap/validate" and req.method == "POST":
+            try:
+                obj = json.loads(req.body.decode("utf-8"))
+                prof = km.GamepadProfile.from_dict(obj)
+                return HttpResponse(
+                    body=json.dumps({"ok": True, "profile": prof.to_dict()}, ensure_ascii=False).encode("utf-8")
+                )
+            except Exception as exc:
+                return HttpResponse(
+                    status=400,
+                    reason="Bad Request",
+                    body=json.dumps({"ok": False, "error": str(exc)}, ensure_ascii=False).encode("utf-8"),
+                )
+
+        qs = parse_qs(req.query)
+        _ = qs
+        return None
