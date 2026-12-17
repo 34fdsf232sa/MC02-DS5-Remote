@@ -959,7 +959,6 @@ private fun AxisCurvesPanel(
 ) {
     val p = Mc02Theme.palette
     val hairline = Mc02Dimens.hairlineDp()
-    val latestOnCommitActionMask by rememberUpdatedState(onCommitActionMask)
     var expandedAxisIdx by rememberSaveable { mutableIntStateOf(0) }
 
     Panel(
