@@ -12,6 +12,7 @@ import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
@@ -20,6 +21,7 @@ import java.io.InputStreamReader
 import java.net.HttpURLConnection
 import java.net.Proxy
 import java.net.URL
+import java.util.concurrent.atomic.AtomicLong
 import kotlin.math.roundToLong
 
 data class WpmPowerTelemetry(
@@ -65,10 +67,11 @@ interface WpmListener {
  * Pure-Kotlin JSON parser for WPM-PRO-V2 `GET /api/state` (no `org.json` dependency, safe in JUnit4).
  */
 object WpmPowerParser {
+    private val SCHEME_PREFIX_REGEX = Regex("(?i)^https?://")
+
     fun normalizeHost(raw: String): String {
         val trimmed = raw.trim()
-            .removePrefix("http://")
-            .removePrefix("https://")
+            .replace(SCHEME_PREFIX_REGEX, "")
             .substringBefore('/')
             .substringBefore('?')
             .substringBefore('#')
@@ -361,7 +364,9 @@ class WpmPowerTransport(
         appContext.getSystemService(ConnectivityManager::class.java)
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    @Volatile
     private var pollJob: Job? = null
+    private val sessionGen = AtomicLong(0L)
 
     @Volatile
     private var trackedWifiNetwork: Network? = null
@@ -373,23 +378,30 @@ class WpmPowerTransport(
 
     fun startAutoDiscover(pollHz: Double = DEFAULT_POLL_HZ) {
         stopInternal(notify = false)
+        val gen = sessionGen.incrementAndGet()
         registerWifiNetworkTracker()
         val periodMs = computePeriodMs(pollHz)
         listener.onWpmStatusChanged(true, "正在自动探测 WPM-PRO (192.168.4.100~107 / .1)...")
 
         pollJob = scope.launch {
-            while (isActive) {
-                val found = discoverFirstHost()
-                if (!isActive) break
+            while (currentCoroutineContext().isActive && sessionGen.get() == gen) {
+                val found = discoverFirstHost(gen)
+                if (!currentCoroutineContext().isActive || sessionGen.get() != gen) break
                 if (found != null) {
                     val (host, initialTelemetry) = found
-                    synchronized(stateLock) {
-                        latestTelemetry = initialTelemetry
+                    val accepted = synchronized(stateLock) {
+                        if (sessionGen.get() == gen) {
+                            latestTelemetry = initialTelemetry
+                            true
+                        } else {
+                            false
+                        }
                     }
+                    if (!accepted) break
                     listener.onWpmStatusChanged(true, "WPM-PRO 在线 ($host · HTTP GET)")
                     listener.onWpmTelemetry(initialTelemetry)
-                    pollLockedHost(host, periodMs)
-                    if (!isActive) break
+                    pollLockedHost(host, periodMs, expectedGen = gen)
+                    if (!currentCoroutineContext().isActive || sessionGen.get() != gen) break
                     listener.onWpmStatusChanged(true, "WPM-PRO 连接丢失，重新探测 192.168.4.x...")
                 } else {
                     listener.onWpmStatusChanged(true, "未发现 WPM-PRO，继续探测 192.168.4.x...")
@@ -406,6 +418,7 @@ class WpmPowerTransport(
             return
         }
         stopInternal(notify = false)
+        val gen = sessionGen.incrementAndGet()
         registerWifiNetworkTracker()
         val periodMs = computePeriodMs(pollHz)
         synchronized(stateLock) {
@@ -414,7 +427,7 @@ class WpmPowerTransport(
         listener.onWpmStatusChanged(true, "正在连接 WPM-PRO ($cleanHost)...")
 
         pollJob = scope.launch {
-            pollLockedHost(cleanHost, periodMs, continueOnOffline = true)
+            pollLockedHost(cleanHost, periodMs, expectedGen = gen, continueOnOffline = true)
         }
     }
 
@@ -449,6 +462,7 @@ class WpmPowerTransport(
     }
 
     private fun stopInternal(notify: Boolean) {
+        sessionGen.incrementAndGet()
         pollJob?.cancel()
         pollJob = null
         unregisterWifiNetworkTracker()
@@ -464,20 +478,31 @@ class WpmPowerTransport(
         }
     }
 
-    private suspend fun discoverFirstHost(): Pair<String, WpmPowerTelemetry>? {
-        val primaryFound = probeHostGroup(PRIMARY_CANDIDATE_HOSTS)
+    private suspend fun discoverFirstHost(expectedGen: Long): Pair<String, WpmPowerTelemetry>? {
+        val primaryFound = probeHostGroup(PRIMARY_CANDIDATE_HOSTS, expectedGen)
         if (primaryFound != null) return primaryFound
-        return probeHostGroup(FALLBACK_CANDIDATE_HOSTS)
+        if (sessionGen.get() != expectedGen) return null
+        return probeHostGroup(FALLBACK_CANDIDATE_HOSTS, expectedGen)
     }
 
-    private suspend fun probeHostGroup(hosts: List<String>): Pair<String, WpmPowerTelemetry>? = coroutineScope {
+    private suspend fun probeHostGroup(
+        hosts: List<String>,
+        expectedGen: Long
+    ): Pair<String, WpmPowerTelemetry>? = coroutineScope {
         val results = hosts.map { candidate ->
             async(Dispatchers.IO) {
-                if (!isActive) return@async null
+                if (!currentCoroutineContext().isActive || sessionGen.get() != expectedGen) return@async null
                 val raw = httpGetState(candidate) ?: return@async null
+                if (!currentCoroutineContext().isActive || sessionGen.get() != expectedGen) return@async null
                 val prev = synchronized(stateLock) {
-                    if (latestTelemetry.host == candidate) latestTelemetry else WpmPowerTelemetry(host = candidate)
-                }
+                    if (sessionGen.get() != expectedGen) {
+                        null
+                    } else if (latestTelemetry.host == candidate) {
+                        latestTelemetry
+                    } else {
+                        WpmPowerTelemetry(host = candidate)
+                    }
+                } ?: return@async null
                 val parsed = WpmPowerParser.parseStateJson(candidate, raw, prev) ?: return@async null
                 candidate to parsed
             }
@@ -488,22 +513,31 @@ class WpmPowerTransport(
     private suspend fun pollLockedHost(
         host: String,
         periodMs: Long,
+        expectedGen: Long,
         continueOnOffline: Boolean = false
     ) {
         var consecutiveErrors = 0
         var wasOnline = synchronized(stateLock) { latestTelemetry.online && latestTelemetry.host == host }
 
-        while (pollJob?.isActive == true) {
+        while (currentCoroutineContext().isActive && sessionGen.get() == expectedGen) {
             val startedMs = android.os.SystemClock.elapsedRealtime()
             val raw = httpGetState(host)
+            if (!currentCoroutineContext().isActive || sessionGen.get() != expectedGen) return
+
             val parsed = if (raw != null) {
                 synchronized(stateLock) {
-                    val base = if (latestTelemetry.host == host) latestTelemetry else WpmPowerTelemetry(host = host)
-                    WpmPowerParser.parseStateJson(host, raw, base)?.also { latestTelemetry = it }
+                    if (sessionGen.get() != expectedGen) {
+                        null
+                    } else {
+                        val base = if (latestTelemetry.host == host) latestTelemetry else WpmPowerTelemetry(host = host)
+                        WpmPowerParser.parseStateJson(host, raw, base)?.also { latestTelemetry = it }
+                    }
                 }
             } else {
                 null
             }
+
+            if (!currentCoroutineContext().isActive || sessionGen.get() != expectedGen) return
 
             if (parsed != null) {
                 consecutiveErrors = 0
@@ -518,8 +552,12 @@ class WpmPowerTransport(
                     if (wasOnline) {
                         wasOnline = false
                         val offline = synchronized(stateLock) {
-                            latestTelemetry.copy(online = false).also { latestTelemetry = it }
-                        }
+                            if (sessionGen.get() != expectedGen) {
+                                null
+                            } else {
+                                latestTelemetry.copy(online = false).also { latestTelemetry = it }
+                            }
+                        } ?: return
                         listener.onWpmTelemetry(offline)
                         listener.onWpmStatusChanged(true, "WPM-PRO 离线重连中 ($host)...")
                     }

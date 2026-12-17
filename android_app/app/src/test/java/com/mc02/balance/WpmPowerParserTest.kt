@@ -123,7 +123,9 @@ class WpmPowerParserTest {
     @Test
     fun normalizesHostUrls() {
         assertEquals("192.168.4.100", WpmPowerParser.normalizeHost(" http://192.168.4.100/api/state?raw=1 "))
+        assertEquals("192.168.4.100", WpmPowerParser.normalizeHost("HTTP://192.168.4.100/api/state"))
         assertEquals("192.168.4.1", WpmPowerParser.normalizeHost("https://192.168.4.1/"))
+        assertEquals("192.168.4.1", WpmPowerParser.normalizeHost("HtTpS://192.168.4.1/"))
         assertEquals("", WpmPowerParser.normalizeHost("   "))
     }
 }
