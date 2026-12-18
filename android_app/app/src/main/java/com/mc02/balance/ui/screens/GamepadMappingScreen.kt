@@ -254,6 +254,21 @@ fun GamepadMappingScreen(
     val onLatchModeChange: (Boolean) -> Unit = { latch ->
         applyProfileMutation { it.copy(deadmanLatchMode = latch) }
     }
+    val onSetStickDeadzone: (Boolean, Int) -> Unit = { isRightStick, deadzonePct ->
+        val clamped = deadzonePct.coerceIn(0, 40)
+        val targets = if (isRightStick) {
+            setOf(PhysicalAxisSource.RX, PhysicalAxisSource.RY)
+        } else {
+            setOf(PhysicalAxisSource.LX, PhysicalAxisSource.LY)
+        }
+        applyProfileMutation { prof ->
+            val updated = prof.axes.map { axis ->
+                if (axis.source in targets) axis.copy(deadzonePct = clamped) else axis
+            }
+            prof.copy(axes = updated)
+        }
+    }
+    }
     val onCommitAxis: (Int, AxisBinding) -> Unit = { axisIdx, updated ->
         applyProfileMutation { prof ->
             val nextAxes = prof.axes.toMutableList()
@@ -314,7 +329,11 @@ fun GamepadMappingScreen(
                     onDeleteConfirm = { viewModel.deleteCustomKeymap(it.id) },
                     onLatchModeChange = onLatchModeChange
                 )
-                DualSenseSchematicPanel(bs = state.bridgeStatus)
+                DualSenseSchematicPanel(
+                    bs = state.bridgeStatus,
+                    active = active,
+                    onSetStickDeadzone = onSetStickDeadzone
+                )
                 AxisCurvesPanel(
                     active = active,
                     bs = state.bridgeStatus,
@@ -365,7 +384,11 @@ fun GamepadMappingScreen(
                         onDeleteConfirm = { viewModel.deleteCustomKeymap(it.id) },
                         onLatchModeChange = onLatchModeChange
                     )
-                    DualSenseSchematicPanel(bs = state.bridgeStatus)
+                    DualSenseSchematicPanel(
+                    bs = state.bridgeStatus,
+                    active = active,
+                    onSetStickDeadzone = onSetStickDeadzone
+                )
                     PicoSyncAndJsonPanel(
                         state = state,
                         active = active,
@@ -770,18 +793,41 @@ private fun readPhysicalAxis(bs: BridgeStatusFrame, source: PhysicalAxisSource):
 }
 
 @Composable
-private fun DualSenseSchematicPanel(bs: BridgeStatusFrame) {
+private fun DualSenseSchematicPanel(
+    bs: BridgeStatusFrame,
+    active: GamepadProfile,
+    onSetStickDeadzone: (isRightStick: Boolean, deadzonePct: Int) -> Unit
+) {
     val p = Mc02Theme.palette
     val density = LocalDensity.current.density
     val dashEffect = remember(density) {
         PathEffect.dashPathEffect(floatArrayOf(3f * density, 3f * density))
     }
 
+    val leftStickBindingDz = remember(active) {
+        active.axes.firstOrNull {
+            it.source == PhysicalAxisSource.LX || it.source == PhysicalAxisSource.LY
+        }?.deadzonePct ?: 5
+    }
+    val rightStickBindingDz = remember(active) {
+        active.axes.firstOrNull {
+            it.source == PhysicalAxisSource.RX || it.source == PhysicalAxisSource.RY
+        }?.deadzonePct ?: 5
+    }
+    var draftLeftDz by remember(active.id, leftStickBindingDz) {
+        mutableFloatStateOf(leftStickBindingDz.toFloat())
+    }
+    var draftRightDz by remember(active.id, rightStickBindingDz) {
+        mutableFloatStateOf(rightStickBindingDz.toFloat())
+    }
+    val leftDzPct = draftLeftDz.roundToInt().coerceIn(0, 40)
+    val rightDzPct = draftRightDz.roundToInt().coerceIn(0, 40)
+
     Panel(
         index = 2,
         title = "DualSense 实时输入图谱",
         tag = "STICK WELLS // 4x4 MATRIX",
-        subtitle = "左/右摇杆方形轨迹井、L2/R2 模拟扳机行程条及 16 路数字按键实时高亮。"
+        subtitle = "左/右摇杆方形轨迹井（含实时死区框）、L2/R2 模拟扳机行程条及 16 路数字按键实时高亮。"
     ) {
         InstrumentViewport(
             modifier = Modifier
@@ -806,7 +852,7 @@ private fun DualSenseSchematicPanel(bs: BridgeStatusFrame) {
                 val wellTop = (size.height - wellSize) * 0.5f
 
                 // Helper to draw a square stick well + crosshair + dashed deadzone box + square reticle
-                fun drawStickWell(left: Float, xVal: Float, yVal: Float, accent: Color) {
+                fun drawStickWell(left: Float, xVal: Float, yVal: Float, accent: Color, deadzonePct: Int) {
                     val half = wellSize * 0.5f
                     val cx = left + half
                     val cy = wellTop + half
@@ -837,10 +883,10 @@ private fun DualSenseSchematicPanel(bs: BridgeStatusFrame) {
                         strokeWidth = 1f
                     )
 
-                    // 10% deadzone dashed square box (zero circles)
-                    val dzHalf = half * 0.12f
+                    // Live deadzone dashed square box (zero circles)
+                    val dzHalf = half * (deadzonePct.coerceIn(0, 40) / 100f)
                     drawRect(
-                        color = p.ink3,
+                        color = accent.copy(alpha = 0.72f),
                         topLeft = Offset(cx - dzHalf, cy - dzHalf),
                         size = Size(dzHalf * 2f, dzHalf * 2f),
                         style = Stroke(width = 1f, pathEffect = dashEffect)
@@ -905,8 +951,8 @@ private fun DualSenseSchematicPanel(bs: BridgeStatusFrame) {
                 val r2X = rStickX + wellSize + gap
 
                 drawTriggerBar(l2X, bs.l2, p.cobaltInk)
-                drawStickWell(lStickX, bs.lx, bs.ly, p.cobaltInk)
-                drawStickWell(rStickX, bs.rx, bs.ry, p.mintInk)
+                drawStickWell(lStickX, bs.lx, bs.ly, p.cobaltInk, leftDzPct)
+                drawStickWell(rStickX, bs.rx, bs.ry, p.mintInk, rightDzPct)
                 drawTriggerBar(r2X, bs.r2, p.mintInk)
             }
         }
@@ -924,6 +970,54 @@ private fun DualSenseSchematicPanel(bs: BridgeStatusFrame) {
             MatrixCell("RY", "%+.2f".format(bs.ry), valueColor = p.mintInk, valueStyle = Mc02TextStyles.metricCompact, modifier = Modifier.weight(1f))
             MatrixCell("L2", "%02d%%".format((bs.l2 * 100f).roundToInt()), valueColor = p.ink, valueStyle = Mc02TextStyles.metricCompact, modifier = Modifier.weight(1f))
             MatrixCell("R2", "%02d%%".format((bs.r2 * 100f).roundToInt()), valueColor = p.ink, valueStyle = Mc02TextStyles.metricCompact, modifier = Modifier.weight(1f))
+        }
+
+        // Separate Left / Right stick deadzone faders (0..40%, synced to LX/LY & RX/RY bindings)
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .background(p.surfaceRaised)
+                .border(1.dp, p.matrixLine)
+                .padding(horizontal = 10.dp, vertical = 8.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
+            Text(
+                text = "STICK DEADZONE // 左右摇杆独立死区调节 (LX/LY · RX/RY)",
+                color = p.ink3,
+                style = Mc02TextStyles.microLabel
+            )
+            LabeledAxisFader(
+                label = "左摇杆死区 LEFT STICK (LX/LY)",
+                valueText = "${leftDzPct}%",
+                value = draftLeftDz,
+                valueRange = 0f..40f,
+                referenceValue = leftStickBindingDz.toFloat(),
+                accent = p.cobaltInk,
+                majorDivisions = 8,
+                onValueChange = { draftLeftDz = it },
+                onValueChangeFinished = {
+                    val committed = draftLeftDz.roundToInt().coerceIn(0, 40)
+                    if (committed != leftStickBindingDz) {
+                        onSetStickDeadzone(false, committed)
+                    }
+                }
+            )
+            LabeledAxisFader(
+                label = "右摇杆死区 RIGHT STICK (RX/RY)",
+                valueText = "${rightDzPct}%",
+                value = draftRightDz,
+                valueRange = 0f..40f,
+                referenceValue = rightStickBindingDz.toFloat(),
+                accent = p.mintInk,
+                majorDivisions = 8,
+                onValueChange = { draftRightDz = it },
+                onValueChangeFinished = {
+                    val committed = draftRightDz.roundToInt().coerceIn(0, 40)
+                    if (committed != rightStickBindingDz) {
+                        onSetStickDeadzone(true, committed)
+                    }
+                }
+            )
         }
 
         // 4x4 rectangular exposedMatrix for all 16 Ds5Button.entries
