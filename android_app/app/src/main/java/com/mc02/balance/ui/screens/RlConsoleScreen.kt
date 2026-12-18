@@ -313,22 +313,30 @@ private fun FloorZeroPanel(
 
     Panel(
         index = 8,
-        title = "FLAT-FLOOR ZERO // 平地髋关节归零与调试",
-        tag = if (columns == 4) "0x12 // LF LR RF RR" else "",
+        title = "小腿垂直标定与起身准备",
+        tag = "0x14 // RAM",
         subtitle = "双侧小腿垂直标定",
         accentShardColor = p.mint
     ) {
         Text(
             "保持底盘完全失能、松开 L1。在硬质水平地面正放车身，让机腹导轮和两个主轮同时贴地。" +
-                "用直角尺将左右两侧的膝轴到主轮轴连线分别对齐地面垂线，放稳后点 CHECK。",
+                "用直角尺将左右两侧的膝轴到主轮轴连线分别对齐地面垂线，放稳后预览。",
             color = p.ink,
             style = Mc02TextStyles.bodyUi
         )
         Text(
-            "该姿态的模型参考角约为前髋 +0.724 rad、后髋 +1.188 rad。校验通过后，保持同一姿态提交。",
+            "该姿态的模型参考角约为前髋 +0.724 rad、后髋 +1.188 rad。保持同一姿态写入 RAM，重启后需核对零偏。",
             color = p.ink2,
             style = Mc02TextStyles.bodyUi
         )
+        SecondaryKey(text = "垂直标定预览", enabled = state.isDisarmedForFloorZero && !state.measuredZeroPending,
+            onClick = { viewModel.verticalHipCalibration(false) }, modifier = Modifier.fillMaxWidth())
+        HoldToConfirmKey(text = "垂直标定写入 RAM", sublabel = "保持垂直姿态，长按提交", durationMs = 1200,
+            enabled = state.isDisarmedForFloorZero && !state.measuredZeroPending,
+            onConfirm = { viewModel.verticalHipCalibration(true) }, modifier = Modifier.fillMaxWidth())
+        if (state.measuredZeroMessage.isNotEmpty()) Text(state.measuredZeroMessage, color = p.amberInk, style = Mc02TextStyles.bodyUi)
+        PrimaryKey("打开起身准备引导", viewModel::openStandupGuide, Modifier.fillMaxWidth())
+        Text("旧版 0x12 持久化诊断 · 当前 NUC 缺参考和存储，操作将被拒绝", color = p.ink2, style = Mc02TextStyles.bodyUi)
         if (floor.unknownOutcome) {
             Text(
                 "OUTCOME UNKNOWN — 请点击 SHOW 查询",
@@ -1158,6 +1166,7 @@ private fun TetheredDwtAndArmPanel(
         title = "吊架平衡试运行、DWT 监控与主控开关",
         tag = "0x0D // 0x0E // 0x0C"
     ) {
+        PrimaryKey("起身准备引导", viewModel::openStandupGuide, Modifier.fillMaxWidth())
         // Timed Bench & Round 1 Ground Runs [0x0D]
         Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
             Text(

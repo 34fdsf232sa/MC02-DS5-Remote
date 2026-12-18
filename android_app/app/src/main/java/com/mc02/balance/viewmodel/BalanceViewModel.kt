@@ -116,6 +116,9 @@ internal fun GamepadProfile.virtualAxis(source: PhysicalAxisSource): AxisBinding
 }
 
 data class BalanceUiState(
+    val standupGuide: StandupGuideState = StandupGuideState(),
+    val measuredZeroPending: Boolean = false,
+    val measuredZeroMessage: String = "",
     val virtualPadOpen: Boolean = false,
     val virtualPadActive: Boolean = false,
     val linkMode: LinkMode = LinkMode.DISCONNECTED,
@@ -175,6 +178,81 @@ data class BalanceUiState(
 }
 
 class BalanceViewModel(application: Application) : AndroidViewModel(application), TransportListener, WpmListener {
+    private var connectionGeneration = 0L
+    private var guideConfigRevision = 0L
+    private val measuredZeroRequests = GuideRequestTracker()
+    private val startRequests = GuideRequestTracker()
+
+    private fun guideConfig(state: BalanceUiState): String =
+        "$guideConfigRevision/${state.telemetry.configFlags}/${state.telemetry.torqueScalePct}/" +
+            "${state.activeStandupMode}/${state.selectedGroundProfile}/${state.telemetry.imuAxisCode}"
+
+    private fun refreshStandupGuide() {
+        _uiState.update { state -> state.copy(standupGuide = StandupGuideFlow.observe(
+            state.standupGuide,
+            state.linkMode == LinkMode.WIFI_UDP || state.linkMode == LinkMode.BLE_GATT,
+            BusMonitor.fresh(state.linkConnected, state.lastTelemetryRxMs, SystemClock.elapsedRealtime()),
+            state.rxTelemetryCount, connectionGeneration, guideConfig(state), state.telemetry
+        )) }
+    }
+
+    @Synchronized fun openStandupGuide() {
+        setVirtualPadOpen(false)
+        _uiState.update { it.copy(standupGuide = StandupGuideState(stage = GuideStage.PLACEMENT)) }
+        refreshStandupGuide()
+    }
+
+    @Synchronized fun closeStandupGuide() {
+        _uiState.update { it.copy(standupGuide = StandupGuideState()) }
+    }
+
+    @Synchronized fun setGuideConfirmation(supported: Boolean, peopleClear: Boolean, tipProtected: Boolean) {
+        _uiState.update { it.copy(standupGuide = it.standupGuide.copy(
+            stage = GuideStage.PLACEMENT, supported = supported, peopleClear = peopleClear,
+            tipProtected = tipProtected, confirmedAtMs = null
+        )) }
+        refreshStandupGuide()
+    }
+
+    @Synchronized fun confirmGuidePlacement() {
+        _uiState.update { it.copy(standupGuide = StandupGuideFlow.confirm(
+            it.standupGuide, it.rxTelemetryCount, connectionGeneration, guideConfig(it),
+            SystemClock.elapsedRealtime(), it.telemetry
+        )) }
+        refreshStandupGuide()
+    }
+
+    @Synchronized fun enterGuideMenu() {
+        refreshStandupGuide()
+        _uiState.update { if (it.standupGuide.confirmedAtMs != null && it.standupGuide.allVerified)
+            it.copy(standupGuide = it.standupGuide.copy(stage = GuideStage.MENU)) else it }
+    }
+
+    @Synchronized fun verticalHipCalibration(apply: Boolean) {
+        val state = _uiState.value
+        if (!state.isDisarmedForFloorZero || state.measuredZeroPending) return
+        val op = if (apply) 3 else 2
+        val now = SystemClock.elapsedRealtime()
+        var seq: Int? = null
+        repeat(256) {
+            if (seq == null) {
+                val candidate = cmdSeq.getAndIncrement() and 255
+                if (measuredZeroRequests.begin(candidate, BridgeProtocol.ACT_ZERO_HIPS_MEASURED, op, connectionGeneration, now)) seq = candidate
+            }
+        }
+        val requestSeq = seq ?: return
+        guideConfigRevision++
+        closeStandupGuide()
+        _uiState.update { it.copy(measuredZeroPending = true, measuredZeroMessage = "等待垂直标定${if (apply) "写 RAM" else "预览"}应答") }
+        dispatchRawCommand(BridgeProtocol.encodeAction(requestSeq, BridgeProtocol.ACT_ZERO_HIPS_MEASURED, op))
+        viewModelScope.launch {
+            delay(6000L)
+            if (measuredZeroRequests.pending?.seq == requestSeq) {
+                measuredZeroRequests.cancel()
+                _uiState.update { it.copy(measuredZeroPending = false, measuredZeroMessage = "应答超时，写入结果未知，请重新读取零偏核对") }
+            }
+        }
+    }
     companion object {
         const val MAX_SCOPE_SAMPLES = 240
         private const val PREFS_NAME = "mc02_prefs"
@@ -249,6 +327,7 @@ class BalanceViewModel(application: Application) : AndroidViewModel(application)
         if (!fresh) diagnostics.feedback(BusMonitor.waitingFor(false, s.telemetry))
         val hz = if (updateHz) rxWindowCount.getAndSet(0) else s.telemetryHz
         _uiState.update { it.copy(isTelemetryStale = !fresh, telemetryHz = hz) }
+        refreshStandupGuide()
     }
 
     private fun loadSavedThemeMode(): Mc02ThemeMode {
@@ -270,6 +349,11 @@ class BalanceViewModel(application: Application) : AndroidViewModel(application)
     override fun onFrameErrors(count: Long) = diagnostics.frameErrors(count)
 
     @Synchronized override fun onConnectionChanged(connected: Boolean, message: String) {
+        connectionGeneration++
+        measuredZeroRequests.cancel()
+        startRequests.cancel()
+        _uiState.update { it.copy(measuredZeroPending = false, measuredZeroMessage =
+            if (it.measuredZeroPending) "连接已变化，标定应答归属失效，写入结果未知" else it.measuredZeroMessage) }
         if (!connected && _uiState.value.linkConnected) {
             setVirtualPadOpen(false)
             clearDispatchQueue()
@@ -285,6 +369,7 @@ class BalanceViewModel(application: Application) : AndroidViewModel(application)
                 floorZero = if (!connected && it.floorZero.checkPassed) FloorZeroState() else it.floorZero
             )
         }
+        refreshStandupGuide()
     }
 
     @Synchronized override fun onDownlinkFrame(frame: ParsedDownlinkFrame) {
@@ -292,6 +377,11 @@ class BalanceViewModel(application: Application) : AndroidViewModel(application)
         when (frame) {
             is TerminalChunk -> Unit
             is TelemetryFrame -> {
+                if (_uiState.value.lastTelemetryRxMs != null && frame.uptimeMs < _uiState.value.telemetry.uptimeMs) {
+                    connectionGeneration++
+                    measuredZeroRequests.cancel()
+                    startRequests.cancel()
+                }
                 val rxMs = android.os.SystemClock.elapsedRealtime()
                 rxWindowCount.incrementAndGet()
                 val nowMs = System.currentTimeMillis()
@@ -466,9 +556,26 @@ class BalanceViewModel(application: Application) : AndroidViewModel(application)
 
             is AckFrame -> handleAckFrame(frame)
         }
+        refreshStandupGuide()
     }
 
     private fun handleAckFrame(ack: AckFrame) {
+        if (ack.cmdId == BridgeProtocol.ACT_ZERO_HIPS_MEASURED) {
+            val request = measuredZeroRequests.take(ack, connectionGeneration, SystemClock.elapsedRealtime()) ?: return
+            val wrote = isGuideCalibrationWrite(request, ack)
+            _uiState.update { it.copy(measuredZeroPending = false, measuredZeroMessage = when {
+                wrote -> "垂直标定已写入 RAM，重启后需核对零偏"
+                ack.isOk && request.op == 2 -> "垂直标定预览 · 候选偏置 mrad ${ack.resultI16.joinToString()}"
+                ack.isOk -> "应答语义不符，写入状态未验证"
+                else -> "垂直标定拒绝 status=${ack.status} detail=0x${ack.detailU32.toString(16)}"
+            }) }
+            if (wrote) openStandupGuide()
+            return
+        }
+        if (ack.cmdId == BridgeProtocol.ACT_ARM_TELEOP || ack.cmdId == BridgeProtocol.ACT_TIMED_RUN) {
+            startRequests.take(ack, connectionGeneration, SystemClock.elapsedRealtime()) ?: return
+            _uiState.update { it.copy(standupGuide = it.standupGuide.copy(commandOutcome = startAckOutcome(ack))) }
+        }
         val floorZero = if (ack.cmdId == BridgeProtocol.ACT_ZERO_HIPS_FLOOR) {
             // A late ACK must never finish a newer SHOW or replace a timeout banner.
             if (ack.seq != pendingFloorZeroSeq) return
@@ -830,6 +937,19 @@ class BalanceViewModel(application: Application) : AndroidViewModel(application)
     }
 
     private fun transmit(bytes: ByteArray, emergency: Boolean = false) {
+        val start = bytes.size == BridgeProtocol.SIZE_APP_CMD_UP &&
+            (bytes[4].toInt() == BridgeProtocol.ACT_TIMED_RUN ||
+                bytes[4].toInt() == BridgeProtocol.ACT_ARM_TELEOP && bytes[5].toInt() != 0)
+        if (start) {
+            refreshStandupGuide()
+            val state = _uiState.value
+            if (state.standupGuide.stage != GuideStage.MENU || !state.standupGuide.allVerified) {
+                openStandupGuide()
+                return
+            }
+            if (!startRequests.begin(bytes[3].toInt() and 255, bytes[4].toInt() and 255, bytes[5].toInt(), connectionGeneration, SystemClock.elapsedRealtime())) return
+            closeStandupGuide()
+        }
         diagnostics.request(bytes, _uiState.value.linkMode.name)
         when (_uiState.value.linkMode) {
             LinkMode.WIFI_UDP -> wifiTransport.sendCommand(bytes)
@@ -854,6 +974,15 @@ class BalanceViewModel(application: Application) : AndroidViewModel(application)
         argI16: IntArray = IntArray(4),
         argF32: FloatArray = FloatArray(3)
     ) {
+        val start = cmdId == BridgeProtocol.ACT_TIMED_RUN || cmdId == BridgeProtocol.ACT_ARM_TELEOP && argU8 != 0
+        if (start && (_uiState.value.standupGuide.stage != GuideStage.MENU || !_uiState.value.standupGuide.allVerified)) {
+            openStandupGuide()
+            return
+        }
+        if (!start) {
+            guideConfigRevision++
+            refreshStandupGuide()
+        }
         val raw = BridgeProtocol.encodeAppCommand(
             seq = cmdSeq.getAndIncrement(),
             cmdId = cmdId,
@@ -868,6 +997,9 @@ class BalanceViewModel(application: Application) : AndroidViewModel(application)
      * Submit three stop packets 15 ms apart, bypassing normal command pacing.
      */
     @Synchronized fun triggerEmergencyStop() {
+        closeStandupGuide()
+        startRequests.cancel()
+        measuredZeroRequests.cancel()
         // Never replay a queued pre-stop command after the stop burst.
         clearDispatchQueue()
         fun sendStop() = transmit(

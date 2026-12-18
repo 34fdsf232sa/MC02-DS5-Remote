@@ -75,6 +75,7 @@ object BridgeProtocol {
     const val ACT_TRIGGER_RECOVERY = 0x10
     const val ACT_SET_CHASSIS_MODE = 0x11
     const val ACT_ZERO_HIPS_FLOOR = 0x12
+    const val ACT_ZERO_HIPS_MEASURED = 0x14
 
     const val ZERO_FLOOR_OP_CHECK = 0
     const val ZERO_FLOOR_OP_COMMIT = 1
@@ -369,7 +370,8 @@ object BridgeProtocol {
         val qxRaw = buf.short / 32767f
         val qyRaw = buf.short / 32767f
         val qzRaw = buf.short / 32767f
-        val qNorm = sqrt(qwRaw * qwRaw + qxRaw * qxRaw + qyRaw * qyRaw + qzRaw * qzRaw)
+        val rawNorm = sqrt(qwRaw * qwRaw + qxRaw * qxRaw + qyRaw * qyRaw + qzRaw * qzRaw)
+        val qNorm = rawNorm
             .let { if (it > 1e-4f) it else 1f }
         val qw = qwRaw / qNorm
         val qx = qxRaw / qNorm
@@ -422,6 +424,7 @@ object BridgeProtocol {
             rlFault = rlFault,
             statusFlags = statusFlags,
             configFlags = configFlags,
+            attitudeValid = rawNorm.isFinite() && rawNorm > 1e-4f,
             qw = qw,
             qx = qx,
             qy = qy,
@@ -471,7 +474,8 @@ object BridgeProtocol {
         val status = buf.get().toInt() and 0xFF
         val results = IntArray(4) { buf.short.toInt() }
         val detail = buf.int.toLong() and 0xFFFFFFFFL
-        return AckFrame(seq = seq, cmdId = cmdId, status = status, resultI16 = results, detailU32 = detail)
+        val reserved = buf.int.toLong() and 0xFFFFFFFFL
+        return AckFrame(seq = seq, cmdId = cmdId, status = status, resultI16 = results, detailU32 = detail, reservedU32 = reserved)
     }
 
     fun decodeBridgeStatus(raw: ByteArray, offset: Int = 0): BridgeStatusFrame? {
@@ -732,6 +736,7 @@ data class TelemetryExtFrame(
 }
 
 data class TelemetryFrame(
+    val attitudeValid: Boolean = false,
     val seq: Int = 0,
     val uptimeMs: Long = 0L,
     val rlMode: Int = 0,
@@ -795,7 +800,8 @@ data class AckFrame(
     val cmdId: Int,
     val status: Int,
     val resultI16: IntArray,
-    val detailU32: Long
+    val detailU32: Long,
+    val reservedU32: Long = 0L
 ) : ParsedDownlinkFrame {
     val isOk: Boolean get() = status == BridgeProtocol.ACK_OK
 

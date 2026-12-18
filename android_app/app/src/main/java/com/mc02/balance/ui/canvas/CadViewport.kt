@@ -15,7 +15,7 @@ import javax.microedition.khronos.opengles.GL10
 import kotlin.math.PI
 import kotlin.math.sqrt
 
-private data class Frame(val root: FloatArray, val angles: FloatArray, val az: Float, val el: Float, val zoom: Float)
+private data class Frame(val root: FloatArray, val angles: FloatArray, val az: Float, val el: Float, val zoom: Float, val chassisOnly: Boolean = false)
 
 internal class CadViewport(context: Context) : GLSurfaceView(context) {
     private val scene = Scene(context.assets)
@@ -29,6 +29,21 @@ internal class CadViewport(context: Context) : GLSurfaceView(context) {
         renderMode = RENDERMODE_WHEN_DIRTY
     }
 
+    fun submitPreview(row: FloatArray) {
+        require(row.size == 26 && row.all { it.isFinite() })
+        val w = row[4]; val x = row[5]; val y = row[6]; val z = row[7]
+        val root = floatArrayOf(
+            1-2*(y*y+z*z), 2*(x*y+w*z), 2*(x*z-w*y), 0f,
+            2*(x*y-w*z), 1-2*(x*x+z*z), 2*(y*z+w*x), 0f,
+            2*(x*z+w*y), 2*(y*z-w*x), 1-2*(x*x+y*y), 0f,
+            row[1], row[2], row[3]-.16f, 1f
+        )
+        val angles = FloatArray(16)
+        row.copyInto(angles, 0, 8, 22)
+        scene.frame = Frame(root, angles, 90f, 0f, 1.7f, chassisOnly = true)
+        requestRender()
+    }
+
     fun submit(
         t: TelemetryFrame,
         l: ClosedChainLegPose,
@@ -38,7 +53,8 @@ internal class CadViewport(context: Context) : GLSurfaceView(context) {
         el: Float,
         zoom: Float,
         gimbalYawRad: Float = 0f,
-        gimbalPitchRad: Float = 0f
+        gimbalPitchRad: Float = 0f,
+        chassisOnly: Boolean = false
     ) {
         val norm = sqrt(t.qw*t.qw + t.qx*t.qx + t.qy*t.qy + t.qz*t.qz)
         if (l.valid && r.valid && norm.isFinite() && norm > 1e-5f) {
@@ -71,7 +87,7 @@ internal class CadViewport(context: Context) : GLSurfaceView(context) {
             }
             angles[14] = if (gimbalYawRad.isFinite()) gimbalYawRad else 0f
             angles[15] = if (gimbalPitchRad.isFinite()) gimbalPitchRad else 0f
-            pose = Frame(root, angles, az, el, zoom)
+            pose = Frame(root, angles, az, el, zoom, chassisOnly)
         } else {
             previous = 0L
             pose = pose.copy(az = az, el = el, zoom = zoom)
@@ -232,6 +248,7 @@ private class Scene(private val assets: AssetManager) : GLSurfaceView.Renderer {
         for (pass in 0..1) {
             if (pass == 0) glEnable(GL_POLYGON_OFFSET_FILL) else glDisable(GL_POLYGON_OFFSET_FILL)
             for (i in models.indices) {
+                if (f.chassisOnly && linkKinds[i] in KIND_GIMBAL_YAW..KIND_MONITOR) continue
                 Matrix.multiplyMM(mvp,0,view,0,models[i],0)
                 glUniformMatrix4fv(matrix,1,false,mvp,0)
                 if (pass == 0) {

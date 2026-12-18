@@ -18,6 +18,7 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.platform.LocalContext
 import com.mc02.balance.ui.components.VirtualGamepadOverlay
+import com.mc02.balance.ui.components.StandupGuideDialog
 import com.mc02.balance.ui.screens.GamepadMappingScreen
 import com.mc02.balance.ui.screens.LinkAndDs5Screen
 import com.mc02.balance.ui.screens.RecordingsScreen
@@ -97,6 +98,7 @@ private fun Mc02CompanionApp(viewModel: BalanceViewModel) {
     if (state.virtualPadOpen) {
         VirtualGamepadOverlay(state, viewModel)
     }
+    StandupGuideDialog(state, viewModel)
 
     Mc02AdaptiveScaffold(
         state = state,
