@@ -1,6 +1,6 @@
-# MC02-DS5-Remote (v3.1.0)
+# MC02-DS5-Remote (v3.1.1)
 
-基于 **Raspberry Pi Pico W / Pico 2 W (Bluepad32 + CYW43 Wi-Fi SoftAP + BLE GATT)**、**达妙 DM-MC02 (STM32H723VGT6)** 与 **Android Calm Precision v3 控制台应用 (`versionName 3.1.0`)** 的三模无线遥控、开放键位映射、WPM-PRO 无线功率遥测、全车 3D 数字孪生与无上限 153 列流式遥测系统。
+基于 **Raspberry Pi Pico W / Pico 2 W (Bluepad32 + CYW43 Wi-Fi SoftAP + BLE GATT)**、**达妙 DM-MC02 (STM32H723VGT6)** 与 **Android Calm Precision v3 控制台应用 (`versionName 3.1.1`)** 的三模无线遥控、开放键位映射、WPM-PRO 无线功率遥测、全车 3D 数字孪生与无上限 153 列流式遥测系统。
 
 适用车型（共用同一份 Pico 2 W 桥接固件，MC02 端按车型映射）：
 1. **串联/闭链轮腿步兵 (`MC02-Infantry`)**：500 Hz 平衡内环 + 50 Hz X-CUBE-AI 双模型推理 + `0x82`/`0x86` 全传感器扩展遥测 + 板上自校准 IMU 与控制器自起身/360° 自扶正状态机
@@ -9,8 +9,9 @@
 
 ---
 
-## 一、v3.1.0 & v3.0.x 核心演进
+## 一、v3.1.1 & v3.1.0 & v3.0.x 核心演进
 
+- **v3.1.1 手机虚拟手柄**：顶部状态栏或链路页打开「虚拟手柄 PAD」，支持多点触控双摇杆、左右独立死区、L1 使能和急停。Android 以 50 Hz 通过 Wi-Fi UDP 或 BLE GATT 发送控制帧，Pico 2 W 优先使用实体 DS5，虚拟控制超时 300 ms 自动归零。实车使用需更新 Pico 桥接固件。
 - **v3.1.0 适配 `MC02-Infantry @ f3aeb4b` 实车试验闭环**：
   - **WPM-PRO-V2 无线功率计只读接入**：严格只读 HTTP `GET /api/state`（绑定 `TRANSPORT_WIFI`、`Proxy.NO_PROXY`，自动扫描 Pico SoftAP DHCP 网段 `192.168.4.100..107` 及自定义 IP，绝不发送任何写控制指令），实时统计母线电压/最低跌落 `MinV`/峰值电流功率/`busSagPct` 压降与 `OTP/OVP/UVP/OCP` 保护跳脱状态。
   - **153 列融合无上限 CSV**：在原有 133 列车端全量遥测（`0x82` + `0x86` + 闭链运动学）后追加 19 列 `wpm_*` 实时功率遥测，总计 **153 列**同步流式写盘，并保留末列 `event_marker`。
