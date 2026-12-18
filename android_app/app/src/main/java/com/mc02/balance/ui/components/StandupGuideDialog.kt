@@ -17,6 +17,7 @@ import androidx.compose.ui.viewinterop.AndroidView
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
 import com.mc02.balance.kinematics.GuideAnimation
+import com.mc02.balance.transport.LinkMode
 import com.mc02.balance.ui.canvas.CadViewport
 import com.mc02.balance.ui.theme.Mc02TextStyles
 import com.mc02.balance.ui.theme.Mc02Theme
@@ -39,7 +40,8 @@ fun StandupGuideDialog(state: BalanceUiState, viewModel: BalanceViewModel) {
                 GuideAnimationPlayer()
                 Text("目标参考 LF −0.370 / LR +0.559 / RF −0.370 / RR +0.560 rad", color = p.ink2, style = Mc02TextStyles.metricCompact)
                 Text("摆角=(前髋+后髋)/2−0.100；折叠量=0.325−(前髋−后髋)/2。允许范围见下方逐项检查。", color = p.ink2, style = Mc02TextStyles.bodyUi)
-                val live = state.hasFreshTelemetry && state.telemetry.areHipsOnline
+                val live = (state.linkMode == LinkMode.WIFI_UDP || state.linkMode == LinkMode.BLE_GATT) &&
+                    state.hasFreshTelemetry && state.telemetry.attitudeValid && state.telemetry.areHipsOnline
                 Text("实车姿态", color = p.ink, style = Mc02TextStyles.labelUi)
                 if (live && state.leftLegPose.valid && state.rightLegPose.valid) {
                     AndroidView(factory = { CadViewport(it) }, modifier = Modifier.fillMaxWidth().height(170.dp),
