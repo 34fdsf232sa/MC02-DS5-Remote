@@ -28,7 +28,11 @@ static const uint8_t kNusServiceUuid128Le[16] = {
     0x93, 0xF3, 0xA3, 0xB5, 0x01, 0x00, 0x40, 0x6E,
 };
 
-#define BLE_TX_RING_CAPACITY 1024u
+// Keep space for responses even at telemetry saturation. A partly sent frame
+// must stay intact in the byte stream, including when the ATT MTU is only 23.
+#define BLE_RESPONSE_RESERVE (2u * DS5_MAX_FRAME_SIZE)
+#define BLE_TX_RING_CAPACITY (1024u + BLE_RESPONSE_RESERVE)
+#define BLE_NOTIFY_RETRY_MS 10u
 
 static hci_con_handle_t g_ble_con_handle = HCI_CON_HANDLE_INVALID;
 static bool g_ble_notify_enabled = false;
@@ -135,6 +139,32 @@ static void ble_feed_rx_bytes(const uint8_t* data, uint16_t len) {
 }
 
 static void ble_schedule_notify(void);
+static btstack_timer_source_t g_notify_retry;
+static bool g_retry_armed = false;
+
+static void ble_retry_timer(btstack_timer_source_t* timer) {
+  (void)timer;
+  g_retry_armed = false;
+  ble_schedule_notify();
+}
+
+static void ble_defer_notify(void) {
+  if (g_retry_armed) return;
+  g_retry_armed = true;
+  g_notify_retry.process = &ble_retry_timer;
+  btstack_run_loop_set_timer(&g_notify_retry, BLE_NOTIFY_RETRY_MS);
+  btstack_run_loop_add_timer(&g_notify_retry);
+}
+
+static void ble_reset_tx(void) {
+  if (g_retry_armed) {
+    btstack_run_loop_remove_timer(&g_notify_retry);
+    g_retry_armed = false;
+  }
+  g_ble_notify_pending = false;
+  g_tx_head = 0;
+  g_tx_count = 0;
+}
 
 static void ble_on_can_send_now(void* context) {
   (void)context;
@@ -157,6 +187,10 @@ static void ble_on_can_send_now(void* context) {
   if (att_server_notify(g_ble_con_handle, g_tx_value_handle, chunk, send_len) == 0u) {
     g_tx_head = (uint16_t)((g_tx_head + send_len) % BLE_TX_RING_CAPACITY);
     g_tx_count = (uint16_t)(g_tx_count - send_len);
+  } else {
+    // A synchronous can-send callback must not recursively spin on BUSY.
+    ble_defer_notify();
+    return;
   }
 
   if (g_tx_count > 0u) {
@@ -165,7 +199,7 @@ static void ble_on_can_send_now(void* context) {
 }
 
 static void ble_schedule_notify(void) {
-  if (g_ble_notify_pending || !g_ble_notify_enabled ||
+  if (g_retry_armed || g_ble_notify_pending || !g_ble_notify_enabled ||
       g_ble_con_handle == HCI_CON_HANDLE_INVALID || g_tx_count == 0u) {
     return;
   }
@@ -176,6 +210,7 @@ static void ble_schedule_notify(void) {
       att_server_request_to_send_notification(&g_notify_cb_reg, g_ble_con_handle);
   if (status != ERROR_CODE_SUCCESS) {
     g_ble_notify_pending = false;
+    ble_defer_notify();
   }
 }
 
@@ -195,12 +230,12 @@ static int ble_att_write_cb(hci_con_handle_t connection_handle, uint16_t att_han
   (void)transaction_mode;
   (void)offset;
   if (att_handle == g_tx_cccd_handle && buffer_size >= 2u) {
+    const bool enabled = (little_endian_read_16(buffer, 0) & 0x01u) != 0u;
+    if (connection_handle != g_ble_con_handle || enabled != g_ble_notify_enabled) {
+      ble_reset_tx();
+    }
     g_ble_con_handle = connection_handle;
-    g_ble_notify_enabled = (little_endian_read_16(buffer, 0) & 0x01u) != 0u;
-    g_tx_head = 0;
-    g_tx_count = 0;
-    printf("[ble_gatt] client handle=0x%04x notify=%d mtu=%u\n", connection_handle,
-           g_ble_notify_enabled ? 1 : 0, (unsigned)att_server_get_mtu(connection_handle));
+    g_ble_notify_enabled = enabled;
     return 0;
   }
   if (att_handle == g_rx_value_handle && buffer != NULL && buffer_size > 0u) {
@@ -234,12 +269,9 @@ static void ble_hci_packet_handler(uint8_t packet_type, uint16_t channel, uint8_
       if (h == g_ble_con_handle) {
         g_ble_con_handle = HCI_CON_HANDLE_INVALID;
         g_ble_notify_enabled = false;
-        g_ble_notify_pending = false;
-        g_tx_head = 0;
-        g_tx_count = 0;
+        ble_reset_tx();
         g_rx_len = 0;
         gap_advertisements_enable(1);
-        printf("[ble_gatt] client disconnected, restarting BLE advertisements\n");
       }
       break;
     }
@@ -317,17 +349,10 @@ bool ble_gatt_bridge_is_connected(void) {
 void ble_gatt_bridge_send(const uint8_t* data, size_t len) {
   if (!ble_gatt_bridge_is_connected() || data == NULL || len == 0u) return;
 
-  // 若队列剩余空间不足以容纳整帧，整帧丢弃以保证接收端不会拼出半截坏帧（控制应答帧体积小优先放行）
-  const uint16_t free_space = (uint16_t)(BLE_TX_RING_CAPACITY - g_tx_count);
-  if (len > free_space) {
-    if ((data[2] == DS5_MSG_ACK_DOWN || data[2] == DS5_MSG_KEYMAP_CFG_DOWN) &&
-        len <= BLE_TX_RING_CAPACITY) {
-      g_tx_head = 0;
-      g_tx_count = 0;
-    } else {
-      return;
-    }
-  }
+  if (len < 3u || len > DS5_MAX_FRAME_SIZE) return;
+  const bool response = data[2] == DS5_MSG_ACK_DOWN || data[2] == DS5_MSG_KEYMAP_CFG_DOWN;
+  const size_t limit = response ? BLE_TX_RING_CAPACITY : BLE_TX_RING_CAPACITY - BLE_RESPONSE_RESERVE;
+  if (g_tx_count + len > limit) return;  // Only drop the new, whole frame.
 
   for (size_t i = 0; i < len; ++i) {
     const uint16_t tail = (uint16_t)((g_tx_head + g_tx_count) % BLE_TX_RING_CAPACITY);

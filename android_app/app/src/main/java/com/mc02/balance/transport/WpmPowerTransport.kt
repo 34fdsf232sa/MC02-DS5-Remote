@@ -2,6 +2,7 @@ package com.mc02.balance.transport
 
 import android.content.Context
 import android.net.ConnectivityManager
+import android.net.LinkProperties
 import android.net.Network
 import android.net.NetworkCapabilities
 import android.net.NetworkRequest
@@ -18,10 +19,15 @@ import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import java.io.BufferedReader
 import java.io.InputStreamReader
+import java.net.ConnectException
 import java.net.HttpURLConnection
+import java.net.Inet4Address
+import java.net.NoRouteToHostException
+import java.net.SocketTimeoutException
+import java.net.UnknownHostException
 import java.net.Proxy
 import java.net.URL
-import java.util.concurrent.atomic.AtomicLong
+import java.util.concurrent.ConcurrentHashMap
 import kotlin.math.roundToLong
 
 data class WpmPowerTelemetry(
@@ -56,6 +62,25 @@ data class WpmPowerTelemetry(
         get() = if (baselineVoltageV > 1f) {
             (((baselineVoltageV - voltageV) / baselineVoltageV) * 100f).coerceAtLeast(0f)
         } else 0f
+}
+
+internal fun WpmPowerTelemetry.withHistory(previous: WpmPowerTelemetry): WpmPowerTelemetry {
+    val prev = if (host == previous.host) previous else WpmPowerTelemetry(host = host)
+    return copy(
+        sampleCount = prev.sampleCount + 1L,
+        baselineVoltageV = when {
+            prev.baselineVoltageV > 1f -> prev.baselineVoltageV
+            voltageV > 1f -> voltageV
+            else -> 0f
+        },
+        minVoltageV = when {
+            prev.sampleCount == 0L || prev.minVoltageV <= 0f -> voltageV
+            voltageV > 0f -> minOf(prev.minVoltageV, voltageV)
+            else -> prev.minVoltageV
+        },
+        peakCurrentA = maxOf(prev.peakCurrentA, currentA),
+        peakPowerW = maxOf(prev.peakPowerW, powerW)
+    )
 }
 
 interface WpmListener {
@@ -108,30 +133,6 @@ object WpmPowerParser {
         val protectOcp = (protectObj?.flag("ocp") ?: false) || (root.flag("protect_ocp") ?: false)
 
         val cleanHost = normalizeHost(host).ifBlank { prev.host }
-        val isFirstSample = prev.sampleCount == 0L
-        val nextSampleCount = prev.sampleCount + 1L
-        val nextBaselineV = when {
-            prev.baselineVoltageV > 1f -> prev.baselineVoltageV
-            voltageV > 1f -> voltageV
-            else -> 0f
-        }
-        val nextMinV = when {
-            isFirstSample -> voltageV
-            prev.minVoltageV <= 0f -> voltageV
-            voltageV > 0f -> minOf(prev.minVoltageV, voltageV)
-            else -> prev.minVoltageV
-        }
-        val nextPeakA = if (isFirstSample) {
-            currentA.coerceAtLeast(0f)
-        } else {
-            maxOf(prev.peakCurrentA, currentA)
-        }
-        val nextPeakW = if (isFirstSample) {
-            powerW.coerceAtLeast(0f)
-        } else {
-            maxOf(prev.peakPowerW, powerW)
-        }
-
         return WpmPowerTelemetry(
             online = true,
             host = cleanHost,
@@ -151,13 +152,8 @@ object WpmPowerParser {
             protectOcp = protectOcp,
             wifiMode = wifiMode,
             uptimeMs = uptimeMs,
-            sampleCount = nextSampleCount,
-            baselineVoltageV = nextBaselineV,
-            minVoltageV = nextMinV,
-            peakCurrentA = nextPeakA,
-            peakPowerW = nextPeakW,
             lastUpdateMs = nowMs
-        )
+        ).withHistory(prev)
     }
 
     private fun Map<String, Any?>.finiteFloat(key: String): Float? {
@@ -350,6 +346,36 @@ private class MiniJsonReader(private val input: String) {
     }
 }
 
+internal object WpmNetworkDiagnostics {
+    fun onDiscoverySubnet(ip: String) = ip.startsWith("192.168.4.") &&
+        ip.substringAfterLast('.').toIntOrNull() in 1..254
+
+    fun validHost(host: String): Boolean {
+        val name = host.substringBefore(':')
+        if (name.isEmpty() || name.length > 253) return false
+        if (':' in host && host.substringAfter(':').toIntOrNull() !in 1..65535) return false
+        val labels = name.split('.')
+        if (name.all { it.isDigit() || it == '.' }) {
+            return labels.size == 4 && labels.all { it.toIntOrNull() in 0..255 }
+        }
+        return labels.all { label ->
+            label.length in 1..63 && label.first() != '-' && label.last() != '-' &&
+                label.all { it.isLetterOrDigit() || it == '-' }
+        }
+    }
+
+    fun error(e: Exception): String = when {
+        e is SecurityException -> "无网络访问权限"
+        e is SocketTimeoutException || e.message?.contains("ETIMEDOUT") == true -> "连接或读取超时"
+        e is UnknownHostException -> "无法解析主机名"
+        e is NoRouteToHostException || e.message?.contains("EHOSTUNREACH") == true ||
+            e.message?.contains("ENETUNREACH") == true -> "地址不可达"
+        e is ConnectException && (e.message?.contains("ECONNREFUSED") == true ||
+            e.message?.contains("refused", ignoreCase = true) == true) -> "连接被拒绝"
+        else -> "网络错误 (${e.javaClass.simpleName})"
+    }
+}
+
 /**
  * Strictly read-only HTTP `GET http://<host>/api/state` poller for WPM-PRO-V2 power meters.
  * Explicitly binds HTTP connections to the active `TRANSPORT_WIFI` [Network] via `Proxy.NO_PROXY`.
@@ -364,75 +390,34 @@ class WpmPowerTransport(
         appContext.getSystemService(ConnectivityManager::class.java)
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
-    @Volatile
     private var pollJob: Job? = null
-    private val sessionGen = AtomicLong(0L)
-
-    @Volatile
-    private var trackedWifiNetwork: Network? = null
     private var networkCallback: ConnectivityManager.NetworkCallback? = null
-
-    @Volatile
     private var latestTelemetry = WpmPowerTelemetry()
     private val stateLock = Any()
 
-    fun startAutoDiscover(pollHz: Double = DEFAULT_POLL_HZ) {
-        stopInternal(notify = false)
-        val gen = sessionGen.incrementAndGet()
-        registerWifiNetworkTracker()
-        val periodMs = computePeriodMs(pollHz)
-        listener.onWpmStatusChanged(true, "正在自动探测 WPM-PRO (192.168.4.100~107 / .1)...")
+    fun startAutoDiscover(pollHz: Double = DEFAULT_POLL_HZ) = start(null, pollHz)
 
+    fun startHost(host: String, pollHz: Double = DEFAULT_POLL_HZ) =
+        start(WpmPowerParser.normalizeHost(host), pollHz)
+
+    private fun start(manual: String?, pollHz: Double) = synchronized(stateLock) {
+        stopInternal()
+        if (manual != null && !WpmNetworkDiagnostics.validHost(manual)) {
+            listener.onWpmStatusChanged(false, "WPM-PRO 地址无效，请输入 IP 或域名")
+            return@synchronized
+        }
+        // Each session owns its own tracker. Late callbacks cannot replace a new route.
+        val networks = ConcurrentHashMap<Network, List<String>>()
+        val trackerError = registerWifiNetworkTracker(networks)
+        listener.onWpmStatusChanged(true, "正在检查 Wi-Fi 网络…")
         pollJob = scope.launch {
-            while (currentCoroutineContext().isActive && sessionGen.get() == gen) {
-                val found = discoverFirstHost(gen)
-                if (!currentCoroutineContext().isActive || sessionGen.get() != gen) break
-                if (found != null) {
-                    val (host, initialTelemetry) = found
-                    val accepted = synchronized(stateLock) {
-                        if (sessionGen.get() == gen) {
-                            latestTelemetry = initialTelemetry
-                            true
-                        } else {
-                            false
-                        }
-                    }
-                    if (!accepted) break
-                    listener.onWpmStatusChanged(true, "WPM-PRO 在线 ($host · HTTP GET)")
-                    listener.onWpmTelemetry(initialTelemetry)
-                    pollLockedHost(host, periodMs, expectedGen = gen)
-                    if (!currentCoroutineContext().isActive || sessionGen.get() != gen) break
-                    listener.onWpmStatusChanged(true, "WPM-PRO 连接丢失，重新探测 192.168.4.x...")
-                } else {
-                    listener.onWpmStatusChanged(true, "未发现 WPM-PRO，继续探测 192.168.4.x...")
-                    delay(DISCOVERY_RETRY_MS)
-                }
-            }
+            poll(manual, computePeriodMs(pollHz), networks, trackerError)
         }
     }
 
-    fun startHost(host: String, pollHz: Double = DEFAULT_POLL_HZ) {
-        val cleanHost = WpmPowerParser.normalizeHost(host)
-        if (cleanHost.isBlank()) {
-            listener.onWpmStatusChanged(false, "WPM-PRO 主机地址无效")
-            return
-        }
-        stopInternal(notify = false)
-        val gen = sessionGen.incrementAndGet()
-        registerWifiNetworkTracker()
-        val periodMs = computePeriodMs(pollHz)
-        synchronized(stateLock) {
-            latestTelemetry = latestTelemetry.copy(online = false, host = cleanHost)
-        }
-        listener.onWpmStatusChanged(true, "正在连接 WPM-PRO ($cleanHost)...")
-
-        pollJob = scope.launch {
-            pollLockedHost(cleanHost, periodMs, expectedGen = gen, continueOnOffline = true)
-        }
-    }
-
-    fun stop() {
-        stopInternal(notify = true)
+    fun stop() = synchronized(stateLock) {
+        stopInternal()
+        listener.onWpmStatusChanged(false, "WPM-PRO 已停止轮询")
     }
 
     fun resetExtrema() {
@@ -461,130 +446,105 @@ class WpmPowerTransport(
         }
     }
 
-    private fun stopInternal(notify: Boolean) {
-        sessionGen.incrementAndGet()
+    private fun stopInternal() {
         pollJob?.cancel()
         pollJob = null
-        unregisterWifiNetworkTracker()
-        val offlineSnapshot = synchronized(stateLock) {
-            val wasOnline = latestTelemetry.online
-            val next = latestTelemetry.copy(online = false)
-            latestTelemetry = next
-            if (wasOnline) next else null
-        }
-        if (notify) {
-            offlineSnapshot?.let { listener.onWpmTelemetry(it) }
-            listener.onWpmStatusChanged(false, "WPM-PRO 已停止轮询")
+        networkCallback?.let { cb -> runCatching { connectivityManager?.unregisterNetworkCallback(cb) } }
+        networkCallback = null
+        if (latestTelemetry.online) {
+            latestTelemetry = latestTelemetry.copy(online = false)
+            listener.onWpmTelemetry(latestTelemetry)
         }
     }
 
-    private suspend fun discoverFirstHost(expectedGen: Long): Pair<String, WpmPowerTelemetry>? {
-        val primaryFound = probeHostGroup(PRIMARY_CANDIDATE_HOSTS, expectedGen)
-        if (primaryFound != null) return primaryFound
-        if (sessionGen.get() != expectedGen) return null
-        return probeHostGroup(FALLBACK_CANDIDATE_HOSTS, expectedGen)
-    }
+    private data class WifiRoute(val network: Network, val ip: String)
+    private data class Probe(val sample: WpmPowerTelemetry? = null, val error: String = "")
 
-    private suspend fun probeHostGroup(
-        hosts: List<String>,
-        expectedGen: Long
-    ): Pair<String, WpmPowerTelemetry>? = coroutineScope {
-        val results = hosts.map { candidate ->
-            async(Dispatchers.IO) {
-                if (!currentCoroutineContext().isActive || sessionGen.get() != expectedGen) return@async null
-                val raw = httpGetState(candidate) ?: return@async null
-                if (!currentCoroutineContext().isActive || sessionGen.get() != expectedGen) return@async null
-                val prev = synchronized(stateLock) {
-                    if (sessionGen.get() != expectedGen) {
-                        null
-                    } else if (latestTelemetry.host == candidate) {
-                        latestTelemetry
-                    } else {
-                        WpmPowerTelemetry(host = candidate)
-                    }
-                } ?: return@async null
-                val parsed = WpmPowerParser.parseStateJson(candidate, raw, prev) ?: return@async null
-                candidate to parsed
-            }
-        }.awaitAll()
-        results.firstOrNull { it != null }
-    }
-
-    private suspend fun pollLockedHost(
-        host: String,
+    private suspend fun poll(
+        manual: String?,
         periodMs: Long,
-        expectedGen: Long,
-        continueOnOffline: Boolean = false
+        networks: Map<Network, List<String>>,
+        trackerError: String?
     ) {
-        var consecutiveErrors = 0
-        var wasOnline = synchronized(stateLock) { latestTelemetry.online && latestTelemetry.host == host }
-
-        while (currentCoroutineContext().isActive && sessionGen.get() == expectedGen) {
-            val startedMs = android.os.SystemClock.elapsedRealtime()
-            val raw = httpGetState(host)
-            if (!currentCoroutineContext().isActive || sessionGen.get() != expectedGen) return
-
-            val parsed = if (raw != null) {
-                synchronized(stateLock) {
-                    if (sessionGen.get() != expectedGen) {
-                        null
-                    } else {
-                        val base = if (latestTelemetry.host == host) latestTelemetry else WpmPowerTelemetry(host = host)
-                        WpmPowerParser.parseStateJson(host, raw, base)?.also { latestTelemetry = it }
-                    }
+        val session = currentCoroutineContext()
+        var host = manual
+        var previousRoute: WifiRoute? = null
+        var errors = 0
+        while (session.isActive) {
+            val started = android.os.SystemClock.elapsedRealtime()
+            val route = findActiveWifiNetwork(networks, manual)
+            val changed = route != previousRoute
+            if (changed) {
+                host = manual
+                errors = 0
+                previousRoute = route
+            }
+            val issue = when {
+                route == null -> trackerError ?: "未连接 Wi-Fi 或未取得 IPv4 地址，请连接 MC02-RL-XXXX"
+                manual == null && !WpmNetworkDiagnostics.onDiscoverySubnet(route.ip) ->
+                    "Wi-Fi ${route.ip} 不在 192.168.4.x，请连接 MC02-RL-XXXX 或手动输入同网段地址"
+                else -> null
+            }
+            if (changed || issue != null) synchronized(stateLock) {
+                if (!session.isActive) return
+                if (latestTelemetry.online) {
+                    latestTelemetry = latestTelemetry.copy(online = false)
+                    listener.onWpmTelemetry(latestTelemetry)
                 }
-            } else {
-                null
+                listener.onWpmStatusChanged(true, issue ?: "Wi-Fi ${route?.ip} · 正在连接 WPM-PRO…")
+            }
+            if (route == null || issue != null) {
+                delay(DISCOVERY_RETRY_MS)
+                continue
             }
 
-            if (!currentCoroutineContext().isActive || sessionGen.get() != expectedGen) return
-
-            if (parsed != null) {
-                consecutiveErrors = 0
-                if (!wasOnline) {
-                    wasOnline = true
-                    listener.onWpmStatusChanged(true, "WPM-PRO 在线 ($host · HTTP GET)")
-                }
-                listener.onWpmTelemetry(parsed)
-            } else {
-                consecutiveErrors++
-                if (consecutiveErrors >= OFFLINE_ERROR_THRESHOLD) {
-                    if (wasOnline) {
-                        wasOnline = false
-                        val offline = synchronized(stateLock) {
-                            if (sessionGen.get() != expectedGen) {
-                                null
-                            } else {
-                                latestTelemetry.copy(online = false).also { latestTelemetry = it }
-                            }
-                        } ?: return
-                        listener.onWpmTelemetry(offline)
-                        listener.onWpmStatusChanged(true, "WPM-PRO 离线重连中 ($host)...")
+            val target = host
+            val result = if (target == null) discover(route.network) else httpGetState(route.network, target)
+            if (!session.isActive) return
+            if (findActiveWifiNetwork(networks, manual) != route) continue
+            val sample = result.sample
+            synchronized(stateLock) {
+                if (!session.isActive) return
+                if (sample != null) {
+                    host = sample.host
+                    errors = 0
+                    latestTelemetry = sample.withHistory(latestTelemetry)
+                    listener.onWpmStatusChanged(true, "Wi-Fi ${route.ip} · WPM-PRO ${sample.host} 在线 · HTTP GET")
+                    listener.onWpmTelemetry(latestTelemetry)
+                } else {
+                    errors++
+                    if (errors >= OFFLINE_ERROR_THRESHOLD && latestTelemetry.online) {
+                        latestTelemetry = latestTelemetry.copy(online = false)
+                        listener.onWpmTelemetry(latestTelemetry)
                     }
-                    if (!continueOnOffline && consecutiveErrors >= AUTO_REDISCOVER_THRESHOLD) {
-                        return
-                    }
+                    val label = target ?: ".100–.107 / .1"
+                    listener.onWpmStatusChanged(true, "Wi-Fi ${route.ip} · $label ${result.error}，自动重试中")
+                    if (manual == null && errors >= AUTO_REDISCOVER_THRESHOLD) host = null
                 }
             }
-
-            val elapsedMs = android.os.SystemClock.elapsedRealtime() - startedMs
-            val waitMs = (periodMs - elapsedMs).coerceAtLeast(25L)
-            delay(waitMs)
+            val elapsed = android.os.SystemClock.elapsedRealtime() - started
+            val backoff = sample == null && (target == null || errors >= OFFLINE_ERROR_THRESHOLD)
+            delay(if (backoff) DISCOVERY_RETRY_MS else (periodMs - elapsed).coerceAtLeast(25L))
         }
     }
 
-    private fun httpGetState(host: String): String? {
+    private suspend fun discover(network: Network): Probe = coroutineScope {
+        val results = PRIMARY_CANDIDATE_HOSTS.map { host ->
+            async(Dispatchers.IO) { httpGetState(network, host) }
+        }.awaitAll()
+        results.firstOrNull { it.sample != null } ?: run {
+            if (!isActive) return@coroutineScope Probe()
+            val fallback = httpGetState(network, "192.168.4.1")
+            if (fallback.sample != null) fallback
+            else Probe(error = (results + fallback).map { it.error }.distinct().joinToString(" / "))
+        }
+    }
+
+    private fun httpGetState(network: Network, host: String): Probe {
         var conn: HttpURLConnection? = null
         return try {
             val url = URL("http://$host/api/state")
-            val wifiNet = findActiveWifiNetwork()
-            val opened = if (wifiNet != null) {
-                runCatching { wifiNet.openConnection(url, Proxy.NO_PROXY) }.getOrNull()
-                    ?: url.openConnection(Proxy.NO_PROXY)
-            } else {
-                url.openConnection(Proxy.NO_PROXY)
-            }
-            conn = (opened as? HttpURLConnection) ?: return null
+            conn = network.openConnection(url, Proxy.NO_PROXY) as HttpURLConnection
             conn.requestMethod = "GET"
             conn.connectTimeout = HTTP_TIMEOUT_MS
             conn.readTimeout = HTTP_TIMEOUT_MS
@@ -594,71 +554,78 @@ class WpmPowerTransport(
             conn.instanceFollowRedirects = false
             conn.setRequestProperty("Cache-Control", "no-cache")
             conn.setRequestProperty("Connection", "close")
-            if (conn.responseCode !in 200..299) return null
-
-            BufferedReader(InputStreamReader(conn.inputStream, Charsets.UTF_8)).use { reader ->
+            val code = conn.responseCode
+            if (code !in 200..299) return Probe(error = "HTTP $code")
+            val raw = BufferedReader(InputStreamReader(conn.inputStream, Charsets.UTF_8)).use { reader ->
                 val sb = StringBuilder(512)
                 val buf = CharArray(1024)
-                var total = 0
-                while (total < MAX_RESPONSE_CHARS) {
+                while (true) {
                     val n = reader.read(buf)
                     if (n <= 0) break
+                    if (sb.length + n > MAX_RESPONSE_CHARS) return Probe(error = "响应过大")
                     sb.append(buf, 0, n)
-                    total += n
                 }
                 sb.toString()
             }
-        } catch (_: Exception) {
-            null
+            val sample = WpmPowerParser.parseStateJson(host, raw) ?: return Probe(error = "非 WPM 状态数据")
+            Probe(sample)
+        } catch (e: Exception) {
+            Probe(error = WpmNetworkDiagnostics.error(e))
         } finally {
             runCatching { conn?.disconnect() }
         }
     }
 
+    private fun ipv4(properties: LinkProperties?) = properties?.linkAddresses.orEmpty()
+        .mapNotNull { (it.address as? Inet4Address)?.hostAddress }
+
     @Suppress("DEPRECATION")
-    private fun findActiveWifiNetwork(): Network? {
-        trackedWifiNetwork?.let { return it }
+    private fun findActiveWifiNetwork(networks: Map<Network, List<String>>, manual: String?): WifiRoute? {
         val cm = connectivityManager ?: return null
         return runCatching {
-            cm.allNetworks.firstOrNull { net ->
-                val caps = cm.getNetworkCapabilities(net)
-                caps != null && caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI)
+            // Fall back to a fresh snapshot during callback registration or on registration failure.
+            val candidates = networks.ifEmpty {
+                cm.allNetworks.filter {
+                    cm.getNetworkCapabilities(it)?.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) == true
+                }.associateWith { ipv4(cm.getLinkProperties(it)) }
+            }
+            val routes = candidates.flatMap { (net, ips) -> ips.map { WifiRoute(net, it) } }
+            val active = cm.activeNetwork
+            val target = manual ?: "192.168.4.100"
+            routes.maxByOrNull {
+                when {
+                    target.startsWith(it.ip.substringBeforeLast('.') + ".") -> 2
+                    it.network == active -> 1
+                    else -> 0
+                }
             }
         }.getOrNull()
     }
 
-    private fun registerWifiNetworkTracker() {
-        val cm = connectivityManager ?: return
-        unregisterWifiNetworkTracker()
+    private fun registerWifiNetworkTracker(networks: MutableMap<Network, List<String>>): String? {
+        val cm = connectivityManager ?: return "无法访问 Android 网络服务"
         val req = NetworkRequest.Builder()
             .addTransportType(NetworkCapabilities.TRANSPORT_WIFI)
             .removeCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
             .build()
         val cb = object : ConnectivityManager.NetworkCallback() {
-            override fun onAvailable(network: Network) {
-                trackedWifiNetwork = network
+            override fun onLinkPropertiesChanged(network: Network, linkProperties: LinkProperties) {
+                networks[network] = ipv4(linkProperties)
             }
 
             override fun onLost(network: Network) {
-                if (trackedWifiNetwork == network) {
-                    trackedWifiNetwork = null
-                }
+                networks.remove(network)
             }
         }
-        networkCallback = cb
-        runCatching { cm.requestNetwork(req, cb) }
-            .onFailure {
-                runCatching { cm.registerNetworkCallback(req, cb) }
-            }
-    }
-
-    private fun unregisterWifiNetworkTracker() {
-        val cm = connectivityManager
-        val cb = networkCallback
-        networkCallback = null
-        trackedWifiNetwork = null
-        if (cm != null && cb != null) {
-            runCatching { cm.unregisterNetworkCallback(cb) }
+        return try {
+            // Passive observation includes local-only Wi-Fi without requesting a network change.
+            cm.registerNetworkCallback(req, cb)
+            networkCallback = cb
+            null
+        } catch (_: SecurityException) {
+            "无法读取 Wi-Fi 状态，请检查网络权限"
+        } catch (_: RuntimeException) {
+            "Wi-Fi 监听注册失败，正在重试读取网络状态"
         }
     }
 
@@ -669,10 +636,9 @@ class WpmPowerTransport(
         private const val DEFAULT_POLL_HZ = 5.0
         private const val HTTP_TIMEOUT_MS = 900
         private const val DISCOVERY_RETRY_MS = 1800L
-        private const val OFFLINE_ERROR_THRESHOLD = 5
-        private const val AUTO_REDISCOVER_THRESHOLD = 15
+        private const val OFFLINE_ERROR_THRESHOLD = 2
+        private const val AUTO_REDISCOVER_THRESHOLD = 3
         private const val MAX_RESPONSE_CHARS = 16384
         private val PRIMARY_CANDIDATE_HOSTS = (100..107).map { "192.168.4.$it" }
-        private val FALLBACK_CANDIDATE_HOSTS = listOf("192.168.4.1")
     }
 }

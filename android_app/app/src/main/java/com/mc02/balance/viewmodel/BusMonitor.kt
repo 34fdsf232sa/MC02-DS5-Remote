@@ -15,9 +15,19 @@ object BusMonitor {
         return buildList {
             if (!t.isImuOnline) add("BMI088")
             for (i in 0..3) if (!t.isHipMotorOnline(i)) add(BridgeProtocol.HIP_NAMES[i])
+            if (!t.areHipsOnline) add("四髋主动 MIT 反馈")
+            if (!t.areWheelsOnline) add("轮电机反馈")
             if (!t.isWheelMotorOnline(0)) add("左轮")
             if (!t.isWheelMotorOnline(1)) add("右轮")
         }
+    }
+
+    fun feedbackSummary(fresh: Boolean, t: TelemetryFrame): String {
+        if (!fresh) return "等待 MC02 遥测 · 心跳与主动反馈未知"
+        val mask = t.motorOnlineMask and 0x3F
+        val active = if (t.areHipsOnline) "在线" else "未就绪"
+        return "电机心跳/在线掩码 0x%02X · %d/6（含待机） · 四髋主动 MIT ≤120 ms %s"
+            .format(mask, mask.countOneBits(), active)
     }
 
     /**

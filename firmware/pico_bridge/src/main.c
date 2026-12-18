@@ -48,7 +48,6 @@ static uint8_t g_tx_seq = 0;
 static uint8_t g_bridge_seq = 0;
 static uint32_t g_tx_frames = 0;
 static uint32_t g_rx_mc02_frames = 0;
-static uint32_t g_rx_mc02_bytes = 0;
 static uint32_t g_last_mc02_rx_ms = 0;
 static bool g_has_mc02_rx = false;
 static uint32_t g_led_test_until_ms = 0;
@@ -323,7 +322,6 @@ static void poll_mc02_uart_stream(uint32_t now_ms) {
   while (g_uart_rx_tail != g_uart_rx_head) {
     const uint8_t byte = g_uart_rx_ring[g_uart_rx_tail];
     g_uart_rx_tail = (uint16_t)((g_uart_rx_tail + 1u) % UART_IRQ_RING_SIZE);
-    ++g_rx_mc02_bytes;
 
     if (g_mc02_len == 0u) {
       if (byte == DS5_REMOTE_SOF0) g_mc02_stream[g_mc02_len++] = byte;
@@ -425,13 +423,8 @@ static void bridge_timer_handler(btstack_timer_source_t* ts) {
     broadcast_bridge_status(now_ms);
   }
 
-  if ((tick_count % 200u) == 0u) {
-    printf("[pico_bridge] name=%s tx=%lu rx_mc02=%lu (bytes=%lu) bt=%d wifi_clients=%u ble=%d\n",
-           g_node_name, (unsigned long)g_tx_frames, (unsigned long)g_rx_mc02_frames,
-           (unsigned long)g_rx_mc02_bytes, g_active_dev != NULL ? 1 : 0,
-           (unsigned)wifi_udp_bridge_client_count(now_ms), ble_gatt_bridge_is_connected() ? 1 : 0);
-  }
-
+  // Keep blocking USB CDC logging out of the 5 ms BTstack timer. The 0x84
+  // status frame already publishes the UART and MC02 frame counters.
   btstack_run_loop_set_timer(ts, BRIDGE_TICK_PERIOD_MS);
   btstack_run_loop_add_timer(ts);
 }

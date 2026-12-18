@@ -3,6 +3,9 @@ package com.mc02.balance.viewmodel
 import android.app.Application
 import android.content.Context
 import android.net.Uri
+import android.os.Handler
+import android.os.Looper
+import android.os.SystemClock
 import androidx.core.content.FileProvider
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
@@ -120,6 +123,7 @@ data class BalanceUiState(
     val selectedGroundProfile: GroundSafeProfile = GroundSafeProfile.P2_STAND6_SAFE
 ) {
     val hasFreshTelemetry get() = linkConnected && lastTelemetryRxMs != null && !isTelemetryStale
+    val feedbackSummary get() = BusMonitor.feedbackSummary(hasFreshTelemetry, telemetry)
     val feedbackWait get() = BusMonitor.waitingFor(hasFreshTelemetry, telemetry)
     val hipDiffLeftRad: Float get() = telemetry.qHipRad[0] - telemetry.qHipRad[1]
     val hipDiffRightRad: Float get() = telemetry.qHipRad[2] - telemetry.qHipRad[3]
@@ -226,6 +230,7 @@ class BalanceViewModel(application: Application) : AndroidViewModel(application)
     override fun onFrameErrors(count: Long) = diagnostics.frameErrors(count)
 
     @Synchronized override fun onConnectionChanged(connected: Boolean, message: String) {
+        if (!connected && _uiState.value.linkConnected) clearDispatchQueue()
         diagnostics.connection(_uiState.value.linkMode.name, connected)
         _uiState.update {
             it.copy(
@@ -549,10 +554,13 @@ class BalanceViewModel(application: Application) : AndroidViewModel(application)
     }
 
     @Synchronized private fun disconnectAllInternal() {
+        clearDispatchQueue()
         val wasDemoWpm = _uiState.value.linkMode == LinkMode.DEMO_SIM && !_uiState.value.wpmPollingActive
         _uiState.update {
             it.copy(
                 linkConnected = false,
+                hasTelemetryExt = false,
+                selectedStandupMode = StandupMode.RL_UNIFIED_HEADLESS,
                 lastTelemetryRxMs = null,
                 wpmPower = if (wasDemoWpm) WpmPowerTelemetry(host = it.wpmHostInput) else it.wpmPower,
                 wpmStatusMessage = if (wasDemoWpm) "未连接（支持 WPM-PRO 只读 HTTP GET /api/state）" else it.wpmStatusMessage
@@ -588,7 +596,9 @@ class BalanceViewModel(application: Application) : AndroidViewModel(application)
         _uiState.update { prev ->
             prev.copy(
                 wpmPower = telemetry,
-                wpmHostInput = if (telemetry.online && telemetry.host.isNotBlank()) telemetry.host else prev.wpmHostInput
+                wpmHostInput = if (telemetry.online && (!prev.wpmPower.online || prev.wpmPower.host != telemetry.host)) {
+                    telemetry.host
+                } else prev.wpmHostInput
             )
         }
     }
@@ -607,12 +617,13 @@ class BalanceViewModel(application: Application) : AndroidViewModel(application)
     }
 
     fun startWpmAutoDiscover() {
+        _uiState.update { it.copy(wpmPower = it.wpmPower.copy(online = false)) }
         wpmTransport.startAutoDiscover()
     }
 
     fun connectWpmHost(host: String = _uiState.value.wpmHostInput) {
         val target = host.trim().ifBlank { "192.168.4.100" }
-        _uiState.update { it.copy(wpmHostInput = target) }
+        _uiState.update { it.copy(wpmHostInput = target, wpmPower = it.wpmPower.copy(online = false)) }
         wpmTransport.startHost(target)
     }
 
@@ -646,11 +657,37 @@ class BalanceViewModel(application: Application) : AndroidViewModel(application)
 
     // ---- Command Dispatch ----
 
-    private fun dispatchRawCommand(bytes: ByteArray) {
+    // One drain per link. Space actual dispatches even after a delayed main-loop tick.
+    private val commandHandler = Handler(Looper.getMainLooper())
+    private val pendingCommands = ArrayDeque<ByteArray>()
+    private var nextDispatchMs = 0L
+    private val drain = Runnable { drainCommands() }
+
+    private fun clearDispatchQueue() {
+        commandHandler.removeCallbacksAndMessages(null)
+        pendingCommands.clear()
+        nextDispatchMs = 0L
+    }
+
+    @Synchronized private fun dispatchRawCommand(bytes: ByteArray) {
+        pendingCommands.addLast(bytes.copyOf())
+        if (pendingCommands.size == 1) drainCommands()
+    }
+
+    @Synchronized private fun drainCommands() {
+        if (pendingCommands.isEmpty()) return
+        if (SystemClock.uptimeMillis() >= nextDispatchMs) {
+            transmit(pendingCommands.removeFirst())
+            nextDispatchMs = SystemClock.uptimeMillis() + 35L
+        }
+        if (pendingCommands.isNotEmpty()) commandHandler.postAtTime(drain, nextDispatchMs)
+    }
+
+    private fun transmit(bytes: ByteArray, emergency: Boolean = false) {
         diagnostics.request(bytes, _uiState.value.linkMode.name)
         when (_uiState.value.linkMode) {
             LinkMode.WIFI_UDP -> wifiTransport.sendCommand(bytes)
-            LinkMode.BLE_GATT -> bleTransport.sendCommand(bytes)
+            LinkMode.BLE_GATT -> bleTransport.sendCommand(bytes, emergency)
             LinkMode.DEMO_SIM -> simTransport.sendCommand(bytes)
             LinkMode.DISCONNECTED -> {
                 _uiState.update {
@@ -682,20 +719,22 @@ class BalanceViewModel(application: Application) : AndroidViewModel(application)
     }
 
     /**
-     * Highest-priority emergency stop: sends a 3-packet burst spaced by 15 ms so even lossy RF
-     * links disarm the chassis immediately.
+     * Submit three stop packets 15 ms apart, bypassing normal command pacing.
      */
-    fun triggerEmergencyStop() {
-        viewModelScope.launch(Dispatchers.IO) {
-            repeat(3) { idx ->
-                val raw = BridgeProtocol.encodeAppCommand(
-                    seq = cmdSeq.getAndIncrement(),
-                    cmdId = BridgeProtocol.ACT_EMERGENCY_STOP
-                )
-                dispatchRawCommand(raw)
-                if (idx < 2) delay(15L)
-            }
-        }
+    @Synchronized fun triggerEmergencyStop() {
+        // Never replay a queued pre-stop command after the stop burst.
+        clearDispatchQueue()
+        fun sendStop() = transmit(
+            BridgeProtocol.encodeAppCommand(
+                seq = cmdSeq.getAndIncrement(),
+                cmdId = BridgeProtocol.ACT_EMERGENCY_STOP
+            ),
+            emergency = true
+        )
+        sendStop()
+        commandHandler.postDelayed({ sendStop() }, 15L)
+        commandHandler.postDelayed({ sendStop() }, 30L)
+        nextDispatchMs = SystemClock.uptimeMillis() + 65L
     }
 
     // ---- RL v3 Controls ----
@@ -704,7 +743,8 @@ class BalanceViewModel(application: Application) : AndroidViewModel(application)
         mode: StandupMode,
         gimbalHold: Boolean = _uiState.value.gimbalHoldEnabled
     ) {
-        _uiState.update { it.copy(selectedStandupMode = mode, gimbalHoldEnabled = gimbalHold) }
+        // handleAckFrame / 0x86 owns the active route. A rejected request must not change it.
+        _uiState.update { it.copy(gimbalHoldEnabled = gimbalHold) }
         sendAppCommand(
             cmdId = BridgeProtocol.ACT_SET_STANDUP_MODE,
             argU8 = mode.id.coerceIn(0, 4),
@@ -732,19 +772,27 @@ class BalanceViewModel(application: Application) : AndroidViewModel(application)
         )
     }
 
-    fun applyGroundProfilePreset(profile: GroundSafeProfile) {
-        val gimbalHold = _uiState.value.gimbalHoldEnabled
-        _uiState.update { it.copy(selectedGroundProfile = profile) }
-        applyStandupMode(profile.standupMode, gimbalHold)
-        applyTorqueScale(profile.torqueScalePct)
+    @Synchronized fun applyGroundProfilePreset(profile: GroundSafeProfile) {
+        val state = _uiState.value
+        val changeMode = state.activeStandupMode != profile.standupMode
+        // f3aeb4b also clears the profile name/default duration on a scale write.
+        val changeScale = !state.hasFreshTelemetry || state.telemetry.torqueScalePct != profile.torqueScalePct
+        val note = when {
+            changeMode -> "切换路由会重置车端上限为 custom"
+            changeScale -> "跳过 0x0F，调整比例可能清除车端档位名"
+            else -> "路由与比例一致，未发送 0x0F / 0x0A"
+        }
         _uiState.update {
             it.copy(
-                lastAckBanner = "[地面安全档 ${profile.code}] 已下发 ${profile.standupMode.label} 与力矩 ${profile.torqueScalePct}%（未自动解锁；如需覆盖 MCU 倾角/力矩上限，请在 USB CLI 执行 rl profile ${profile.code}）",
-                lastAckSuccess = true,
+                selectedGroundProfile = profile,
+                lastAckBanner = "[${profile.code}] $note · 目标比例 ${profile.torqueScalePct}% · 请用 rl profile 核实实际档位",
+                lastAckSuccess = false,
                 lastAckTimestamp = nowHms(),
                 ackBannerVisible = true
             )
         }
+        if (changeMode) applyStandupMode(profile.standupMode, state.gimbalHoldEnabled)
+        if (changeScale) applyTorqueScale(profile.torqueScalePct)
     }
 
     // ---- Keymap Mapping & Sync ----
@@ -812,12 +860,6 @@ class BalanceViewModel(application: Application) : AndroidViewModel(application)
             (if (pureTorqueMit) 0x02 else 0x00) or
             (if (current.isLqrRoute) 0x04 else 0x00) or
             (if (current.isLegacyDirect) 0x08 else 0x00)
-        val nextMode = StandupMode.fromFlags(
-            fullVehicle = fullVehicleModel,
-            lqrRoute = current.isLqrRoute,
-            legacyDirect = current.isLegacyDirect
-        )
-        _uiState.update { it.copy(selectedStandupMode = nextMode) }
         sendAppCommand(BridgeProtocol.ACT_SET_MODEL_AND_MIT, argU8 = bits)
     }
 

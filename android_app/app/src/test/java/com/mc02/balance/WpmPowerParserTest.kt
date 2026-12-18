@@ -1,11 +1,39 @@
 package com.mc02.balance
 
+import com.mc02.balance.transport.WpmNetworkDiagnostics
 import com.mc02.balance.transport.WpmPowerParser
 import com.mc02.balance.transport.WpmPowerTelemetry
 import org.junit.Assert.*
 import org.junit.Test
 
 class WpmPowerParserTest {
+    @Test fun discoveryRequiresSoftApSubnetButManualHostsAllowOtherWifi() {
+        assertTrue(WpmNetworkDiagnostics.onDiscoverySubnet("192.168.4.102"))
+        assertFalse(WpmNetworkDiagnostics.onDiscoverySubnet("192.168.40.1"))
+        assertFalse(WpmNetworkDiagnostics.onDiscoverySubnet("192.168.4.255"))
+        assertTrue(WpmNetworkDiagnostics.validHost("10.0.0.2:8080"))
+        assertTrue(WpmNetworkDiagnostics.validHost("wpm.local"))
+        for (bad in listOf("", "user@host", ":80", "bad host", "1.2.3.999", "wpm:0", "wpm:65536")) {
+            assertFalse(bad, WpmNetworkDiagnostics.validHost(bad))
+        }
+    }
+
+    @Test fun separatesTimeoutRefusalRoutingAndPermissions() {
+        assertEquals("连接或读取超时", WpmNetworkDiagnostics.error(java.net.SocketTimeoutException()))
+        assertEquals("连接被拒绝", WpmNetworkDiagnostics.error(java.net.ConnectException("ECONNREFUSED")))
+        assertEquals("地址不可达", WpmNetworkDiagnostics.error(java.net.NoRouteToHostException()))
+        assertEquals("无网络访问权限", WpmNetworkDiagnostics.error(SecurityException()))
+    }
+
+    @Test fun newMeterDoesNotInheritOldPeaks() {
+        val prev = WpmPowerTelemetry(host = "192.168.4.100", sampleCount = 10, peakPowerW = 500f)
+        val next = WpmPowerParser.parseStateJson(
+            "192.168.4.101", """{"voltage_v":25,"output_on":true,"power_w":7}""", prev
+        )!!
+        assertEquals(1L, next.sampleCount)
+        assertEquals(7f, next.peakPowerW, 0f)
+    }
+
     @Test
     fun parsesExactF3aeb4bWpmLatestJson() {
         val rawJson = """

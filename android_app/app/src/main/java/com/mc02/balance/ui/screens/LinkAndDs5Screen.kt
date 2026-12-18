@@ -313,6 +313,11 @@ private fun WifiAndSimPanel(
                 color = if (state.linkConnected) p.mintInk else p.ink2,
                 style = Mc02TextStyles.bodyUi
             )
+            Text(
+                text = state.feedbackSummary,
+                color = if (state.hasFreshTelemetry && state.telemetry.areHipsOnline) p.ink2 else p.amberInk,
+                style = Mc02TextStyles.bodyUi
+            )
         }
 
         // 5-cell Bridge Diagnostics Matrix (previously decoded in 0x84 but unrendered)
@@ -1160,7 +1165,7 @@ private fun WpmPowerPanel(
         index = 6,
         title = "WPM-PRO 无线功率计 (HTTP READ-ONLY)",
         tag = "GET /api/state // READ-ONLY",
-        subtitle = "严格只读 HTTP GET /api/state（自动扫描 Pico SoftAP 192.168.4.100..107），记录母线电压跌落与峰值功率。",
+        subtitle = "仅 GET /api/state。BLE 只连接底盘。请让功率计和手机都加入 MC02-RL-XXXX Wi-Fi，提示无互联网时选择保持连接，再自动扫描 .100–.107 和 .1。其他局域网请手动输入功率计地址。",
         accentShardColor = when {
             wpm.hasAnyProtectTrip -> p.danger
             wpm.online -> p.mint
@@ -1188,7 +1193,7 @@ private fun WpmPowerPanel(
                 showDot = wpm.online || state.wpmPollingActive
             )
             StatusBlock(
-                text = if (wpm.online && wpm.outputOn) "OUTPUT ON" else "OUTPUT OFF",
+                text = if (!wpm.online) "OUTPUT ?" else if (wpm.outputOn) "OUTPUT ON" else "OUTPUT OFF",
                 fillColor = if (wpm.online && wpm.outputOn) p.cobalt else p.surfaceRaised,
                 textColor = if (wpm.online && wpm.outputOn) Color.White else p.ink3,
                 borderColor = if (wpm.online && wpm.outputOn) null else p.matrixLine
@@ -1216,6 +1221,11 @@ private fun WpmPowerPanel(
             }
         }
 
+        Text(
+            text = state.wpmStatusMessage,
+            color = if (wpm.online) p.mintInk else p.ink2,
+            style = Mc02TextStyles.bodyUi
+        )
         MatrixTextField(
             label = "WPM-PRO 主机 IP 或域名 (仅 HTTP GET /api/state)",
             value = state.wpmHostInput,
@@ -1338,22 +1348,6 @@ private fun WpmPowerPanel(
                     Spacer(modifier = Modifier.weight(1f))
                 }
             }
-        }
-
-        Box(
-            modifier = Modifier
-                .fillMaxWidth()
-                .background(p.surfaceRaised)
-                .border(1.dp, p.matrixLine)
-                .padding(horizontal = 10.dp, vertical = 7.dp)
-        ) {
-            Text(
-                text = state.wpmStatusMessage,
-                color = if (wpm.hasAnyProtectTrip) p.danger else if (wpm.online) p.mintInk else p.ink2,
-                style = Mc02TextStyles.codeTag,
-                maxLines = 2,
-                overflow = TextOverflow.Ellipsis
-            )
         }
     }
 }

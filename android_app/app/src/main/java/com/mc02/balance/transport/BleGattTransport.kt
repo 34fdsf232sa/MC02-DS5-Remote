@@ -14,6 +14,9 @@ import android.bluetooth.le.ScanResult
 import android.bluetooth.le.ScanSettings
 import android.content.Context
 import android.os.Build
+import android.os.Handler
+import android.os.Looper
+import android.os.SystemClock
 import android.os.ParcelUuid
 import com.mc02.balance.protocol.StreamFrameParser
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -54,7 +57,33 @@ class BleGattTransport(
 
     @Volatile
     private var gatt: BluetoothGatt? = null
-    @Volatile
+    // GATT session setup, queue mutation, callbacks and deadlines share one looper.
+    private val handler = Handler(Looper.getMainLooper())
+    private fun onMain(block: () -> Unit) {
+        if (Looper.myLooper() == handler.looper) block() else handler.post { block() }
+    }
+
+    private data class Write(val bytes: ByteArray, val emergency: Boolean)
+    private val queue = ArrayDeque<Write>()
+    private var descriptor: BluetoothGattDescriptor? = null
+    private var inFlight = false
+    private var retries = 0
+    private var payloadSize = 20
+    private var offset = 0
+    private var lastChunkSize = 0
+    private var nextNormalMs = 0L
+    private val retry = Runnable { pump() }
+    private var discovering = false
+    private val setupTimeout = Runnable {
+        if (gatt != null && rxCharacteristic == null) {
+            failSession("BLE 连接或服务发现超时，请重新连接")
+        }
+    }
+    private val timeout = Runnable {
+        // Android callbacks lack operation IDs. Never let a late completion release a newer write.
+        if (inFlight) failSession("BLE 写入超时，发送结果未知，请重新连接")
+    }
+
     private var rxCharacteristic: BluetoothGattCharacteristic? = null
     private val parser = StreamFrameParser()
 
@@ -88,55 +117,84 @@ class BleGattTransport(
         }
     }
 
+    private fun discoverServices(g: BluetoothGatt) {
+        if (discovering || rxCharacteristic != null) return
+        discovering = true
+        if (!runCatching { g.discoverServices() }.getOrDefault(false)) {
+            failSession("BLE 服务发现无法启动，请重新连接")
+        }
+    }
+
     private val gattCallback = object : BluetoothGattCallback() {
-        override fun onConnectionStateChange(g: BluetoothGatt, status: Int, newState: Int) {
-            if (g !== gatt) return
+        override fun onConnectionStateChange(g: BluetoothGatt, status: Int, newState: Int) = onMain {
+            if (g !== gatt) return@onMain
             if (newState == BluetoothProfile.STATE_CONNECTED && status == BluetoothGatt.GATT_SUCCESS) {
-                parser.reset()
+                synchronized(parser) { parser.reset() }
                 runCatching { g.requestConnectionPriority(BluetoothGatt.CONNECTION_PRIORITY_HIGH) }
                 listener.onConnectionChanged(false, "BLE 已连接 ${g.device.address}，正在协商 MTU 247...")
                 val mtuRequested = runCatching { g.requestMtu(247) }.getOrDefault(false)
                 if (!mtuRequested) {
-                    runCatching { g.discoverServices() }
+                    discoverServices(g)
                 }
             } else if (newState == BluetoothProfile.STATE_DISCONNECTED) {
-                rxCharacteristic = null
-                runCatching { g.close() }
-                if (gatt === g) gatt = null
-                listener.onConnectionChanged(false, "BLE 已断开 (status=$status)")
+                failSession("BLE 已断开 (status=$status)")
             }
         }
 
-        override fun onMtuChanged(g: BluetoothGatt, mtu: Int, status: Int) {
-            if (g !== gatt) return
-            runCatching { g.discoverServices() }
+        override fun onMtuChanged(g: BluetoothGatt, mtu: Int, status: Int) = onMain {
+            if (g !== gatt) return@onMain
+            if (status == BluetoothGatt.GATT_SUCCESS) payloadSize = (mtu - 3).coerceIn(20, 244)
+            discoverServices(g)
         }
 
-        override fun onServicesDiscovered(g: BluetoothGatt, status: Int) {
-            if (g !== gatt) return
+        override fun onServicesDiscovered(g: BluetoothGatt, status: Int) = onMain {
+            if (g !== gatt || rxCharacteristic != null) return@onMain
             if (status != BluetoothGatt.GATT_SUCCESS) {
-                listener.onConnectionChanged(false, "BLE 服务发现失败 (status=$status)")
-                return
+                return@onMain failSession("BLE 服务发现失败 (status=$status)")
             }
             val service = g.getService(NUS_SERVICE_UUID)
-            if (service == null) {
-                listener.onConnectionChanged(false, "未找到 Pico 2 W NUS 遥测服务")
-                return
+            val rx = service?.getCharacteristic(NUS_RX_CHAR_UUID)
+            val tx = service?.getCharacteristic(NUS_TX_CHAR_UUID)
+            val cccd = tx?.getDescriptor(CCCD_UUID)
+            if (rx == null || tx == null || cccd == null) {
+                return@onMain failSession("Pico NUS RX/TX 或通知描述符缺失")
             }
-            val rx = service.getCharacteristic(NUS_RX_CHAR_UUID)
-            val tx = service.getCharacteristic(NUS_TX_CHAR_UUID)
-            if (rx == null || tx == null) {
-                listener.onConnectionChanged(false, "NUS RX/TX 特征缺失")
-                return
+            if (!runCatching { g.setCharacteristicNotification(tx, true) }.getOrDefault(false)) {
+                return@onMain failSession("BLE 无法启用本地通知")
             }
+            handler.removeCallbacks(setupTimeout)
+            descriptor = cccd
             rxCharacteristic = rx
-            g.setCharacteristicNotification(tx, true)
-            val cccd = tx.getDescriptor(CCCD_UUID)
-            if (cccd != null) {
-                writeDescriptorCompat(g, cccd, BluetoothGattDescriptor.ENABLE_NOTIFICATION_VALUE)
+            pump()
+        }
+
+        override fun onDescriptorWrite(g: BluetoothGatt, desc: BluetoothGattDescriptor, status: Int) {
+            handler.post {
+                if (g !== gatt || !inFlight || desc !== descriptor) return@post
+                if (status != BluetoothGatt.GATT_SUCCESS) {
+                    return@post failSession("BLE 订阅失败 (status=$status)")
+                }
+                completeWrite()
+                descriptor = null
+                listener.onConnectionChanged(true, "BLE GATT 已就绪 (${g.device.name ?: g.device.address})")
+                pump()
             }
-            val devLabel = g.device.name ?: g.device.address
-            listener.onConnectionChanged(true, "BLE GATT 已就绪 ($devLabel)")
+        }
+
+        override fun onCharacteristicWrite(g: BluetoothGatt, ch: BluetoothGattCharacteristic, status: Int) {
+            handler.post {
+                if (g !== gatt || !inFlight || descriptor != null || ch !== rxCharacteristic) return@post
+                if (status != BluetoothGatt.GATT_SUCCESS) {
+                    return@post failSession("BLE 命令写入失败 (status=$status)，请重新连接")
+                }
+                completeWrite()
+                offset += lastChunkSize
+                if (offset == queue.first().bytes.size) {
+                    queue.removeFirst()
+                    offset = 0
+                }
+                pump()
+            }
         }
 
         override fun onCharacteristicChanged(
@@ -206,40 +264,96 @@ class BleGattTransport(
         }
     }
 
-    fun connect(address: String) {
+    fun connect(address: String) = onMain {
         stopScan()
         disconnect()
         val btAdapter = adapter
         if (btAdapter == null || !btAdapter.isEnabled) {
             listener.onConnectionChanged(false, "手机蓝牙未开启")
-            return
+            return@onMain
         }
         runCatching {
             val device = btAdapter.getRemoteDevice(address)
             listener.onConnectionChanged(false, "正在连接 BLE 设备 $address...")
             gatt = device.connectGatt(appContext, false, gattCallback, BluetoothDevice.TRANSPORT_LE)
+                ?: error("系统未创建 GATT 连接")
+            handler.postDelayed(setupTimeout, 12000L)
         }.onFailure { e ->
             listener.onConnectionChanged(false, "BLE 连接失败: ${e.message}")
         }
     }
 
-    fun sendCommand(frameBytes: ByteArray) {
-        val g = gatt ?: return
-        val rx = rxCharacteristic ?: return
-        val supportsNoRsp =
-            (rx.properties and BluetoothGattCharacteristic.PROPERTY_WRITE_NO_RESPONSE) != 0
-        val writeType = if (supportsNoRsp) {
-            BluetoothGattCharacteristic.WRITE_TYPE_NO_RESPONSE
-        } else {
-            BluetoothGattCharacteristic.WRITE_TYPE_DEFAULT
-        }
-        runCatching {
-            writeCharacteristicCompat(g, rx, frameBytes, writeType)
+    fun sendCommand(frameBytes: ByteArray, emergency: Boolean = false) {
+        val session = gatt ?: return
+        val write = Write(frameBytes.copyOf(), emergency)
+        onMain {
+            if (session !== gatt || write.bytes.isEmpty()) return@onMain
+            if (emergency) {
+                // Finish an accepted frame (including any MTU fragments), discard unsent normals.
+                val started = if (offset > 0 || (inFlight && descriptor == null)) queue.first() else null
+                queue.removeAll { !it.emergency && it !== started }
+            }
+            queue.addLast(write)
+            pump()
         }
     }
 
-    fun disconnect() {
+    private fun pump() {
+        if (inFlight) return
+        val g = gatt ?: return
+        val rx = rxCharacteristic ?: return
+        handler.removeCallbacks(retry)
+        val cccd = descriptor
+        val accepted = if (cccd != null) {
+            runCatching {
+                writeDescriptorCompat(g, cccd, BluetoothGattDescriptor.ENABLE_NOTIFICATION_VALUE)
+            }.getOrDefault(false)
+        } else {
+            val write = queue.firstOrNull() ?: return
+            if (!write.emergency && offset == 0 && SystemClock.uptimeMillis() < nextNormalMs) {
+                handler.postAtTime(retry, nextNormalMs)
+                return
+            }
+            lastChunkSize = minOf(payloadSize, write.bytes.size - offset)
+            val chunk = write.bytes.copyOfRange(offset, offset + lastChunkSize)
+            val type = if (rx.properties and BluetoothGattCharacteristic.PROPERTY_WRITE != 0) {
+                BluetoothGattCharacteristic.WRITE_TYPE_DEFAULT
+            } else BluetoothGattCharacteristic.WRITE_TYPE_NO_RESPONSE
+            runCatching { writeCharacteristicCompat(g, rx, chunk, type) }.getOrDefault(false)
+                .also { if (it && offset == 0) nextNormalMs = SystemClock.uptimeMillis() + 35L }
+        }
+        if (accepted) {
+            inFlight = true
+            handler.postDelayed(timeout, 1500L)
+        } else if (++retries <= 4) {
+            handler.postDelayed(retry, 30L)
+        } else {
+            failSession("BLE 写入持续被拒绝，请重新连接")
+        }
+    }
+
+    private fun completeWrite() {
+        handler.removeCallbacks(timeout)
+        inFlight = false
+        retries = 0
+    }
+
+    private fun failSession(reason: String) {
+        disconnect()
+        listener.onConnectionChanged(false, reason)
+    }
+
+    fun disconnect() = onMain {
         stopScan()
+        completeWrite()
+        handler.removeCallbacks(retry)
+        handler.removeCallbacks(setupTimeout)
+        discovering = false
+        queue.clear()
+        descriptor = null
+        payloadSize = 20
+        offset = 0
+        nextNormalMs = 0L
         rxCharacteristic = null
         val old = gatt
         gatt = null

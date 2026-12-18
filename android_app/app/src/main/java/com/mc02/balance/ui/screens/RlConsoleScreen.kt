@@ -27,7 +27,6 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
-import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
@@ -41,7 +40,6 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.mc02.balance.protocol.BridgeProtocol
-import com.mc02.balance.protocol.ChassisMode
 import com.mc02.balance.protocol.GroundSafeProfile
 import com.mc02.balance.protocol.StandupMode
 import com.mc02.balance.protocol.StandupPhase
@@ -62,7 +60,6 @@ import com.mc02.balance.ui.components.ScaleTickLabels
 import com.mc02.balance.ui.components.SecondaryKey
 import com.mc02.balance.ui.components.SegmentedKeyChip
 import com.mc02.balance.ui.components.StatusBlock
-import com.mc02.balance.ui.components.ToggleKey
 import com.mc02.balance.ui.components.exposedMatrix
 import com.mc02.balance.ui.shell.LocalMc02WidthClass
 import com.mc02.balance.ui.shell.Mc02WidthClass
@@ -291,7 +288,6 @@ private fun StandupAndRecoveryPanel(
     val p = Mc02Theme.palette
     val modes = StandupMode.entries
     val rows = (modes.size + columns - 1) / columns
-    var recovery250N by remember { mutableStateOf(false) }
 
     Panel(
         index = 1,
@@ -322,7 +318,7 @@ private fun StandupAndRecoveryPanel(
                                 selected = selected,
                                 bandFill = bandFill,
                                 bandInk = bandInk,
-                                onClick = { viewModel.applyStandupMode(mode, state.gimbalHoldEnabled) },
+                                onClick = { if (!selected) viewModel.applyStandupMode(mode, state.gimbalHoldEnabled) },
                                 modifier = Modifier.weight(1f)
                             )
                         } else {
@@ -333,83 +329,16 @@ private fun StandupAndRecoveryPanel(
             }
         }
 
-        ToggleKey(
-            text = "主动云台保持 PD（扩展预留）",
-            sublabel = "0x0F arg_i16[0] · ${if (state.hasTelemetryExt) (if (state.telemetryExt.isGimbalHoldActive) "MCU ACTIVE" else "IDLE") else "需 0x86 扩展帧"}",
-            checked = state.gimbalHoldEnabled,
-            onCheckedChange = { viewModel.setGimbalHold(it) },
-            modifier = Modifier.fillMaxWidth()
+        Text(
+            text = "切换路由 (0x0F) 会重置车端档位上限为 custom。请用 rl profile 核实。",
+            color = p.amberInk,
+            style = Mc02TextStyles.bodyUi
         )
-
-        // 360° Recovery trigger strip (reserved extension; not yet deployed on v6.3 MCU)
-        Column(
-            modifier = Modifier
-                .fillMaxWidth()
-                .background(p.surfaceRaised)
-                .border(1.dp, p.matrixLine)
-                .padding(10.dp),
-            verticalArrangement = Arrangement.spacedBy(8.dp)
-        ) {
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.SpaceBetween,
-                verticalAlignment = Alignment.CenterVertically
-            ) {
-                Text(
-                    text = "360° RECOVERY // 扩展预留 (v6.3 车端暂未启用 [0x10])",
-                    color = p.ink3,
-                    style = Mc02TextStyles.microLabel
-                )
-                StatusBlock(
-                    text = if (recovery250N) "250N SPRING" else "0N FREE",
-                    fillColor = p.amber,
-                    textColor = Color.Black
-                )
-            }
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(6.dp)
-            ) {
-                SegmentedKeyChip(
-                    label = "0N 无气弹簧",
-                    selected = !recovery250N,
-                    onClick = { recovery250N = false },
-                    accent = p.amber,
-                    modifier = Modifier.weight(1f)
-                )
-                SegmentedKeyChip(
-                    label = "250N 气弹簧",
-                    selected = recovery250N,
-                    onClick = { recovery250N = true },
-                    accent = p.amber,
-                    modifier = Modifier.weight(1f)
-                )
-            }
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
-                verticalAlignment = Alignment.CenterVertically
-            ) {
-                HoldToConfirmKey(
-                    text = if (recovery250N) "触发 360° 自扶正 (250N)" else "触发 360° 自扶正 (0N)",
-                    sublabel = "HOLD 1.2S · 0x10",
-                    enabled = true,
-                    durationMs = 1200,
-                    fillColor = p.amber,
-                    fillInkColor = Color.Black,
-                    onConfirm = { viewModel.triggerRecovery360(recovery250N) },
-                    modifier = Modifier.weight(1f)
-                )
-                if (state.activeStandupPhase == StandupPhase.RECOVERY) {
-                    DangerKey(
-                        text = "取消自扶正",
-                        sublabel = "CANCEL",
-                        onClick = { viewModel.cancelRecovery360() },
-                        modifier = Modifier.weight(0.75f)
-                    )
-                }
-            }
-        }
+        Text(
+            text = "360° 自扶正 (0x10) · 云台保持扩展 · 车端 v6.3 暂未启用",
+            color = p.ink2,
+            style = Mc02TextStyles.bodyUi
+        )
     }
 }
 
@@ -561,10 +490,10 @@ private fun PassiveTelemetryAndActionPanel(
             )
         }
 
-        // Passive 7/7 hardware online strip (no ping button)
+        // Motor presence can include standby heartbeats.
         Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
             Text(
-                text = "HARDWARE ONLINE // 7/7 被动节点在线状态",
+                text = state.feedbackSummary,
                 color = p.ink3,
                 style = Mc02TextStyles.microLabel
             )
@@ -766,27 +695,14 @@ private fun ChassisPolicyAndMitPanel(
         index = 3,
         title = "底盘模态、策略网络与 MIT 模式",
         tag = "0x11 // 0x09",
-        subtitle = "底盘运动模态实时下发；策略网络与 MIT 闭环由 MC02 固件裁决合法性。",
+        subtitle = "策略网络与 MIT 闭环由 MC02 固件裁决合法性。",
         accentShardColor = p.violet
     ) {
         Text(
-            text = "CHASSIS MODE // 扩展预留 (v6.3 车端暂未启用 [0x11])",
-            color = p.ink3,
-            style = Mc02TextStyles.microLabel
+            text = "底盘模态 (0x11) · 车端 v6.3 暂未启用",
+            color = p.ink2,
+            style = Mc02TextStyles.bodyUi
         )
-        Row(
-            modifier = Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.spacedBy(5.dp)
-        ) {
-            ChassisMode.entries.forEach { mode ->
-                SegmentedKeyChip(
-                    label = mode.label,
-                    selected = state.activeChassisMode == mode,
-                    onClick = { viewModel.setChassisMode(mode) },
-                    modifier = Modifier.weight(1f)
-                )
-            }
-        }
 
         HorizontalDivider(thickness = hairline, color = p.matrixLine)
 
@@ -1450,7 +1366,7 @@ private fun GroundProfilesPanel(
         index = 6,
         title = "Round 1 地面自起立安全档位 (p0..p5)",
         tag = if (cliActive != null) "MCU CLI: $cliActive" else "CURRENT_PARAMS // 6S & 8S",
-        subtitle = "对齐 MC02-Infantry f3aeb4b 地面安全调参预设；点击即下发对应起身路由与力矩总增益，绝不自动解锁（完整硬上限可由 USB CLI rl profile 执行）。",
+        subtitle = "仅请求有变化的路由与力矩比例。同一路由跳过 0x0F，切换路由会重置上限，改比例可能清除档位名。无 0x86 时按本地记录判断，请用 rl profile 核实车端档位。",
         accentShardColor = p.mint
     ) {
         Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
