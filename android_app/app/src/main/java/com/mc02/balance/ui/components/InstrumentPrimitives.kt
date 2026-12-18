@@ -524,6 +524,8 @@ fun HairlineFader(
     onValueChangeFinished: (() -> Unit)? = null
 ) {
     val p = Mc02Theme.palette
+    val context = LocalContext.current
+    val view = LocalView.current
     val haptics = LocalHapticFeedback.current
     val latestOnChange by rememberUpdatedState(onValueChange)
     val latestOnFinished by rememberUpdatedState(onValueChangeFinished)
@@ -541,7 +543,7 @@ fun HairlineFader(
         val f = ((x - insetPx) / (widthPx - 2f * insetPx).coerceAtLeast(1f)).coerceIn(0f, 1f)
         val cell = floor(f * latestDivisions).toInt()
         if (lastDetent != Int.MIN_VALUE && cell != lastDetent) {
-            haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+            Mc02Haptics.tap(context, view, haptics)
         }
         lastDetent = cell
         latestOnChange(r.start + f * (r.endInclusive - r.start))

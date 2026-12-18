@@ -189,7 +189,7 @@ class DiagnosticLog(dir: File) {
                 val start = requests.remove((frame.seq shl 8) or frame.cmdId)
                 val elapsed = start?.let { (System.nanoTime() - it) / 1_000_000L }
                 val delayText = if (elapsed != null && elapsed in 0L..30000L) "往返 ${elapsed}ms" else "无近期匹配请求"
-                lastAck = "$delayText ${LocalDateTime.now().toLocalTime().withNano(0)} seq=${frame.seq} cmd=${frame.cmdId} ${BridgeProtocol.cmdName(frame.cmdId)} status=${frame.status} ${BridgeProtocol.ackStatusMessage(frame.status, frame.detailU32)}"
+                lastAck = "$delayText ${LocalDateTime.now().toLocalTime().withNano(0)} seq=${frame.seq} cmd=${frame.cmdId} ${BridgeProtocol.cmdName(frame.cmdId)} status=${frame.status} ${frame.statusMessage}"
                 event("APP ACK $lastAck result=${frame.resultI16.joinToString()} detail=0x${frame.detailU32.toString(16)}", frame)
             }
             is TelemetryFrame -> {

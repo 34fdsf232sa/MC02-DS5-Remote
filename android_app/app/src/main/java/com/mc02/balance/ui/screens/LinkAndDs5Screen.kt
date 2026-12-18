@@ -47,6 +47,8 @@ import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalHapticFeedback
+import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -65,6 +67,7 @@ import com.mc02.balance.ui.components.HoldToConfirmKey
 import com.mc02.balance.ui.components.LinkKind
 import com.mc02.balance.ui.components.LinkStatusBlock
 import com.mc02.balance.ui.components.MatrixCell
+import com.mc02.balance.ui.components.Mc02Haptics
 import com.mc02.balance.ui.components.ModuleIndexBand
 import com.mc02.balance.ui.components.Panel
 import com.mc02.balance.ui.components.PixelSpinner
@@ -563,6 +566,9 @@ private fun BleDeviceRow(
     onConnect: () -> Unit
 ) {
     val p = Mc02Theme.palette
+    val context = LocalContext.current
+    val view = LocalView.current
+    val haptics = LocalHapticFeedback.current
     val bars = when {
         dev.rssi >= -55 -> 4
         dev.rssi >= -70 -> 3
@@ -579,7 +585,10 @@ private fun BleDeviceRow(
             .clickable(
                 interactionSource = interactionSource,
                 indication = PressInvertIndication(p.magenta),
-                onClick = onConnect
+                onClick = {
+                    Mc02Haptics.tap(context, view, haptics)
+                    onConnect()
+                }
             )
             .padding(horizontal = 10.dp, vertical = 8.dp),
         horizontalArrangement = Arrangement.SpaceBetween,

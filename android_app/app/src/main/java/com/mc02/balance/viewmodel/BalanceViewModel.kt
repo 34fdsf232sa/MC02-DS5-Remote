@@ -38,6 +38,7 @@ import com.mc02.balance.transport.WpmPowerTelemetry
 import com.mc02.balance.transport.WpmPowerTransport
 import com.mc02.balance.ui.theme.Mc02ThemeMode
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -84,6 +85,17 @@ data class BenchmarkResultUi(
     val modelLabel: String
 )
 
+data class FloorZeroState(
+    val inFlight: Boolean = false,
+    val lastOp: Int? = null,
+    val lastStatus: Int? = null,
+    val lastDetailU32: Long = 0L,
+    val canonicalMrad: List<Int> = List(4) { 0 },
+    val reasons: List<String> = emptyList(),
+    val unknownOutcome: Boolean = false,
+    val lastUpdatedMs: Long = 0L
+)
+
 data class BalanceUiState(
     val linkMode: LinkMode = LinkMode.DISCONNECTED,
     val linkConnected: Boolean = false,
@@ -107,6 +119,7 @@ data class BalanceUiState(
     val scopePaused: Boolean = false,
     val scopeSamples: List<ScopeSample> = emptyList(),
     val benchmarkResult: BenchmarkResultUi? = null,
+    val floorZero: FloorZeroState = FloorZeroState(),
     val teleopMaxVx: Float = 1.2f,
     val teleopMaxWz: Float = 2.5f,
     val teleopMaxDz: Float = 0.04f,
@@ -164,6 +177,8 @@ class BalanceViewModel(application: Application) : AndroidViewModel(application)
     val bleScanning: StateFlow<Boolean> = bleTransport.isScanning
 
     private val cmdSeq = AtomicInteger(1)
+    private var pendingFloorZeroSeq: Int? = null
+    private var floorZeroTimeout: Job? = null
     private val rxWindowCount = AtomicInteger(0)
     private val scopeLock = Any()
     private val scopeRing = ArrayDeque<ScopeSample>(MAX_SCOPE_SAMPLES)
@@ -421,8 +436,23 @@ class BalanceViewModel(application: Application) : AndroidViewModel(application)
     }
 
     private fun handleAckFrame(ack: AckFrame) {
-        val cmdLabel = BridgeProtocol.cmdName(ack.cmdId)
-        val statusMsg = BridgeProtocol.ackStatusMessage(ack.status, ack.detailU32)
+        val floorZero = if (ack.cmdId == BridgeProtocol.ACT_ZERO_HIPS_FLOOR) {
+            // A late ACK must never finish a newer SHOW or replace a timeout banner.
+            if (ack.seq != pendingFloorZeroSeq) return
+            floorZeroTimeout?.cancel()
+            pendingFloorZeroSeq = null
+            _uiState.value.floorZero.copy(
+                inFlight = false,
+                lastStatus = ack.status,
+                lastDetailU32 = ack.detailU32,
+                canonicalMrad = ack.resultI16.toList(),
+                reasons = BridgeProtocol.floorZeroDetailReasons(ack.detailU32),
+                unknownOutcome = false,
+                lastUpdatedMs = System.currentTimeMillis()
+            )
+        } else null
+        val cmdLabel = BridgeProtocol.actionLabel(ack.cmdId)
+        val statusMsg = ack.statusMessage
         val banner = if (ack.isOk) {
             when (ack.cmdId) {
                 BridgeProtocol.ACT_RUN_BENCHMARK ->
@@ -460,6 +490,7 @@ class BalanceViewModel(application: Application) : AndroidViewModel(application)
                 lastAckTimestamp = nowHms(),
                 ackBannerVisible = true,
                 benchmarkResult = newBench,
+                floorZero = floorZero ?: prev.floorZero,
                 selectedStandupMode = syncedStandup
             )
         }
@@ -555,11 +586,13 @@ class BalanceViewModel(application: Application) : AndroidViewModel(application)
 
     @Synchronized private fun disconnectAllInternal() {
         clearDispatchQueue()
+        pendingFloorZeroSeq?.let { finishFloorZeroUnknown(it, "link closed") }
         val wasDemoWpm = _uiState.value.linkMode == LinkMode.DEMO_SIM && !_uiState.value.wpmPollingActive
         _uiState.update {
             it.copy(
                 linkConnected = false,
                 hasTelemetryExt = false,
+                floorZero = if (it.floorZero.unknownOutcome) it.floorZero else FloorZeroState(),
                 selectedStandupMode = StandupMode.RL_UNIFIED_HEADLESS,
                 lastTelemetryRxMs = null,
                 wpmPower = if (wasDemoWpm) WpmPowerTelemetry(host = it.wpmHostInput) else it.wpmPower,
@@ -738,6 +771,39 @@ class BalanceViewModel(application: Application) : AndroidViewModel(application)
     }
 
     // ---- RL v3 Controls ----
+
+    @Synchronized fun calibrateHipsOnFloor(op: Int) {
+        if (op !in BridgeProtocol.ZERO_FLOOR_OP_CHECK..BridgeProtocol.ZERO_FLOOR_OP_SHOW ||
+            pendingFloorZeroSeq != null || !_uiState.value.linkConnected
+        ) return
+
+        val seq = cmdSeq.getAndIncrement() and 0xFF
+        pendingFloorZeroSeq = seq
+        val request = FloorZeroState(inFlight = true, lastOp = op, lastUpdatedMs = System.currentTimeMillis())
+        _uiState.update { it.copy(floorZero = request) }
+        diagnostics.addMarker("FLAT-FLOOR ZERO op=$op seq=$seq")
+        floorZeroTimeout = viewModelScope.launch {
+            delay(6000L)
+            finishFloorZeroUnknown(seq, "timeout")
+        }
+        dispatchRawCommand(BridgeProtocol.encodeAction(seq, BridgeProtocol.ACT_ZERO_HIPS_FLOOR, argU8 = op))
+    }
+
+    @Synchronized private fun finishFloorZeroUnknown(seq: Int, cause: String) {
+        if (pendingFloorZeroSeq != seq) return
+        pendingFloorZeroSeq = null
+        floorZeroTimeout?.cancel()
+        // Do not let a queued commit leave the app after its deadline.
+        pendingCommands.removeAll {
+            it[2].toInt() == BridgeProtocol.MSG_APP_CMD_UP && it[3] == seq.toByte() &&
+                it[4].toInt() == BridgeProtocol.ACT_ZERO_HIPS_FLOOR
+        }
+        val result = _uiState.value.floorZero.copy(
+            inFlight = false, unknownOutcome = true, lastUpdatedMs = System.currentTimeMillis()
+        )
+        _uiState.update { it.copy(floorZero = result) }
+        diagnostics.addMarker("FLAT-FLOOR ZERO op=${result.lastOp} seq=$seq $cause OUTCOME UNKNOWN")
+    }
 
     fun applyStandupMode(
         mode: StandupMode,

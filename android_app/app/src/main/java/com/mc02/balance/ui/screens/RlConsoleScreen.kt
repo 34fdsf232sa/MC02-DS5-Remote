@@ -34,6 +34,9 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalHapticFeedback
+import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
@@ -52,6 +55,7 @@ import com.mc02.balance.ui.components.HairlineFader
 import com.mc02.balance.ui.components.HoldToConfirmKey
 import com.mc02.balance.ui.components.InterlockStrip
 import com.mc02.balance.ui.components.MatrixCell
+import com.mc02.balance.ui.components.Mc02Haptics
 import com.mc02.balance.ui.components.ModuleIndexBand
 import com.mc02.balance.ui.components.Panel
 import com.mc02.balance.ui.components.PressInvertIndication
@@ -68,6 +72,8 @@ import com.mc02.balance.ui.theme.Mc02TextStyles
 import com.mc02.balance.ui.theme.Mc02Theme
 import com.mc02.balance.viewmodel.BalanceUiState
 import com.mc02.balance.viewmodel.BalanceViewModel
+import com.mc02.balance.viewmodel.FloorZeroState
+import java.util.Locale
 import kotlin.math.abs
 import kotlin.math.max
 import kotlin.math.roundToInt
@@ -129,6 +135,7 @@ fun RlConsoleScreen(
                     state = state,
                     columns = 2
                 )
+                FloorZeroPanel(state.floorZero, state.linkConnected, viewModel, columns = 2)
                 PassiveTelemetryAndActionPanel(state = state)
                 ChassisPolicyAndMitPanel(state = state, viewModel = viewModel)
                 TorqueAndLimitsPanel(
@@ -173,6 +180,7 @@ fun RlConsoleScreen(
                         state = state,
                         columns = 4
                     )
+                    FloorZeroPanel(state.floorZero, state.linkConnected, viewModel, columns = 4)
                     Row(
                         modifier = Modifier.fillMaxWidth(),
                         horizontalArrangement = Arrangement.spacedBy(Mc02Dimens.ContentInset),
@@ -234,6 +242,7 @@ fun RlConsoleScreen(
                         state = state,
                         columns = 4
                     )
+                    FloorZeroPanel(state.floorZero, state.linkConnected, viewModel, columns = 4)
                     Row(
                         modifier = Modifier.fillMaxWidth(),
                         horizontalArrangement = Arrangement.spacedBy(Mc02Dimens.ContentInset),
@@ -276,6 +285,134 @@ fun RlConsoleScreen(
         }
 
         Spacer(modifier = Modifier.height(Mc02Dimens.PanelGap))
+    }
+}
+
+@Composable
+private fun FloorZeroPanel(
+    floor: FloorZeroState,
+    connected: Boolean,
+    viewModel: BalanceViewModel,
+    columns: Int
+) {
+    val p = Mc02Theme.palette
+    val ready = connected && !floor.inFlight
+    val success = floor.lastStatus == BridgeProtocol.ACK_OK
+    val status = when {
+        floor.inFlight -> "等待应答"
+        floor.unknownOutcome -> "UNKNOWN"
+        success -> "0x00 OK"
+        floor.lastStatus != null -> "0x%02X 拒绝".format(Locale.ROOT, floor.lastStatus)
+        !connected -> "未连接"
+        else -> "待操作"
+    }
+    val detail = if (floor.lastStatus == null) "—" else "0x%08X".format(Locale.ROOT, floor.lastDetailU32)
+    val op = floor.lastOp?.let { " · op=$it" }.orEmpty()
+
+    Panel(
+        index = 8,
+        title = "FLAT-FLOOR ZERO // 平地髋关节归零与调试",
+        tag = if (columns == 4) "0x12 // LF LR RF RR" else "",
+        subtitle = "平放硬质水平地面 · 肚皮滚轮与主轮贴地 · 失能静止状态",
+        accentShardColor = p.mint
+    ) {
+        if (floor.unknownOutcome) {
+            Text(
+                "OUTCOME UNKNOWN — 请点击 SHOW 查询",
+                color = p.amberInk,
+                style = Mc02TextStyles.labelUi,
+                modifier = Modifier.fillMaxWidth().border(1.dp, p.amber).padding(10.dp)
+            )
+        }
+        Row(Modifier.fillMaxWidth().height(IntrinsicSize.Min), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            SecondaryKey(
+                text = "校验 CHECK (op=0)",
+                enabled = ready,
+                onClick = { viewModel.calibrateHipsOnFloor(BridgeProtocol.ZERO_FLOOR_OP_CHECK) },
+                modifier = Modifier.weight(1f).fillMaxHeight()
+            )
+            SecondaryKey(
+                text = "读取记录 SHOW (op=2)",
+                enabled = ready,
+                accent = if (floor.unknownOutcome) p.amberInk else p.mintInk,
+                onClick = { viewModel.calibrateHipsOnFloor(BridgeProtocol.ZERO_FLOOR_OP_SHOW) },
+                modifier = Modifier.weight(1f).fillMaxHeight()
+            )
+        }
+        HoldToConfirmKey(
+            text = "平地归零 CALIBRATE (op=1)",
+            sublabel = "按住 1 秒提交并保存零点",
+            durationMs = 1000,
+            enabled = ready,
+            onConfirm = { viewModel.calibrateHipsOnFloor(BridgeProtocol.ZERO_FLOOR_OP_COMMIT) },
+            modifier = Modifier.fillMaxWidth()
+        )
+        Text(
+            "STATUS $status$op   //   DETAIL $detail",
+            color = when {
+                success -> p.mintInk
+                floor.unknownOutcome || floor.lastStatus != null -> p.amberInk
+                else -> p.ink2
+            },
+            style = Mc02TextStyles.metricCompact
+        )
+        Column(
+            Modifier.fillMaxWidth().background(p.surfaceRaised)
+                .exposedMatrix(cols = columns, rows = 4 / columns, lineColor = p.matrixLine, drawOuterBorder = true)
+        ) {
+            for (row in 0 until 4 / columns) {
+                Row(Modifier.fillMaxWidth()) {
+                    for (col in 0 until columns) {
+                        val i = row * columns + col
+                        val mrad = floor.canonicalMrad[i]
+                        MatrixCell(
+                            label = BridgeProtocol.HIP_NAMES[i].substringBefore(' '),
+                            value = if (success) "$mrad mrad" else "— mrad",
+                            unit = if (success) "%.3f rad".format(Locale.ROOT, mrad / 1000.0) else "— rad",
+                            valueColor = if (success) p.mintInk else p.ink3,
+                            modifier = Modifier.weight(1f)
+                        )
+                    }
+                }
+            }
+        }
+        if (floor.reasons.isNotEmpty()) {
+            val bits = remember(floor.lastDetailU32) {
+                (0..31).filter { floor.lastDetailU32 and (1L shl it) != 0L }
+            }
+            Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                floor.reasons.forEachIndexed { i, reason ->
+                    val bit = bits[i]
+                    val highlight = bit == 19 || bit == 23 || bit == 28
+                    Text(
+                        "BIT $bit  ·  $reason",
+                        color = if (highlight) p.amberInk else p.ink,
+                        style = Mc02TextStyles.bodyUi,
+                        fontWeight = if (highlight) FontWeight.Bold else FontWeight.Normal
+                    )
+                }
+            }
+        } else if (floor.lastStatus != null && !success) {
+            Text(BridgeProtocol.ackStatusMessage(floor.lastStatus), color = p.amberInk, style = Mc02TextStyles.bodyUi)
+        }
+        HorizontalDivider(thickness = Mc02Dimens.hairlineDp(), color = p.matrixLine)
+        Text("DEBUG // 快捷调试", color = p.ink3, style = Mc02TextStyles.microLabel)
+        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            SecondaryKey(
+                text = "锁定底盘 DISARM",
+                enabled = connected,
+                onClick = { viewModel.setArmTeleop(false) },
+                modifier = Modifier.weight(1f)
+            )
+            SecondaryKey(
+                text = "标记日志 MARK",
+                onClick = {
+                    val offsets = if (success) floor.canonicalMrad.joinToString() else "—"
+                    viewModel.addRecordingMarker("FLAT-FLOOR ZERO$op status=$status detail=$detail mrad=[$offsets]")
+                },
+                modifier = Modifier.weight(1f)
+            )
+        }
     }
 }
 
@@ -352,6 +489,9 @@ private fun StandupModeCard(
     modifier: Modifier = Modifier
 ) {
     val p = Mc02Theme.palette
+    val context = LocalContext.current
+    val view = LocalView.current
+    val haptics = LocalHapticFeedback.current
     val interactionSource = remember { MutableInteractionSource() }
 
     Column(
@@ -363,7 +503,10 @@ private fun StandupModeCard(
                 interactionSource = interactionSource,
                 indication = PressInvertIndication(bandFill),
                 role = Role.RadioButton,
-                onClick = onClick
+                onClick = {
+                    Mc02Haptics.toggle(context, view, haptics)
+                    onClick()
+                }
             )
     ) {
         // Top 62%: title + description
@@ -1209,6 +1352,9 @@ private fun SelectorPad(
     modifier: Modifier = Modifier
 ) {
     val p = Mc02Theme.palette
+    val context = LocalContext.current
+    val view = LocalView.current
+    val haptics = LocalHapticFeedback.current
     val interactionSource = remember { MutableInteractionSource() }
 
     Column(
@@ -1221,7 +1367,10 @@ private fun SelectorPad(
                 indication = PressInvertIndication(bandFill),
                 enabled = enabled,
                 role = Role.RadioButton,
-                onClick = onClick
+                onClick = {
+                    Mc02Haptics.toggle(context, view, haptics)
+                    onClick()
+                }
             )
     ) {
         Column(
@@ -1423,6 +1572,9 @@ private fun GroundProfileCard(
     modifier: Modifier = Modifier
 ) {
     val p = Mc02Theme.palette
+    val context = LocalContext.current
+    val view = LocalView.current
+    val haptics = LocalHapticFeedback.current
     val interactionSource = remember { MutableInteractionSource() }
     val sec = profile.durationMs / 1000
 
@@ -1435,7 +1587,10 @@ private fun GroundProfileCard(
                 interactionSource = interactionSource,
                 indication = PressInvertIndication(bandFill),
                 role = Role.RadioButton,
-                onClick = onClick
+                onClick = {
+                    Mc02Haptics.toggle(context, view, haptics)
+                    onClick()
+                }
             )
     ) {
         Column(

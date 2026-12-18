@@ -71,6 +71,11 @@ object BridgeProtocol {
     const val ACT_SET_STANDUP_MODE = 0x0F
     const val ACT_TRIGGER_RECOVERY = 0x10
     const val ACT_SET_CHASSIS_MODE = 0x11
+    const val ACT_ZERO_HIPS_FLOOR = 0x12
+
+    const val ZERO_FLOOR_OP_CHECK = 0
+    const val ZERO_FLOOR_OP_COMMIT = 1
+    const val ZERO_FLOOR_OP_SHOW = 2
 
     // Pico 2 W local commands
     const val ACT_PICO_RUMBLE_LED_TEST = 0x20
@@ -197,6 +202,10 @@ object BridgeProtocol {
         return raw
     }
 
+    /** Actions with only a byte operand leave all four i16 and three f32 slots zero. */
+    fun encodeAction(seq: Int, cmdId: Int, argU8: Int = 0): ByteArray =
+        encodeAppCommand(seq, cmdId, argU8)
+
     fun encodeAppCommand(
         seq: Int,
         cmdId: Int,
@@ -246,6 +255,36 @@ object BridgeProtocol {
         else -> "未知故障($fault)"
     }
 
+    private val floorZeroDiagnostics = buildList {
+        for (fault in listOf(
+            "缺采样、超时(>120ms)或仅心跳帧",
+            "状态非失能/超限/非有限值",
+            "过圈歧义/跳变/残差过大",
+            "位置或速度未静止"
+        )) {
+            for (hip in HIP_NAMES) add("${hip.substringBefore(' ')} $fault")
+        }
+        add("IMU数据无效或未标定对齐")
+        add("IMU静止或倾角(>2°)门限未通过")
+        add("缺少肚皮/主轮触地支撑或平面拟合失败")
+        add("缺少独立前后位置X/触地见证参考(防盲目归零)")
+        add("闭链求解/分支/重放误差(>0.01mm或>10mrad)超限")
+        add("电机符号/安装方向校验未通过")
+        add("CAN ID/总线/物理身份不匹配")
+        add("缺少或歧义的已标定电机映射表")
+        add("底盘未完全失能/已武装/忙")
+        add("采集期间触发急停或配置变更")
+        add("参数非法或序列号冲突")
+        add("采样窗口超时(2s)")
+        add("无有效持久化记录(或未保留HZC1扇区)")
+        add("Flash写入或回读校验失败")
+        add("提交结果不确定(请用op=2查询)")
+        add("固件内部错误")
+    }
+
+    fun floorZeroDetailReasons(detailU32: Long): List<String> =
+        floorZeroDiagnostics.filterIndexed { bit, _ -> detailU32 and (1L shl bit) != 0L }
+
     fun ackStatusMessage(status: Int, detailU32: Long = 0L): String = when (status) {
         ACK_OK -> "执行成功"
         ACK_ERR_ARMED -> "底盘处于解锁运行态，请先点击【急停 / 锁定】后再执行"
@@ -259,6 +298,8 @@ object BridgeProtocol {
         ACK_ERR_UNSUPPORTED -> "目标固件不支持该指令"
         else -> "未知应答状态 ($status)"
     }
+
+    fun actionLabel(cmdId: Int): String = cmdName(cmdId)
 
     @Suppress("DEPRECATION")
     fun cmdName(cmdId: Int): String = when (cmdId) {
@@ -279,6 +320,7 @@ object BridgeProtocol {
         ACT_SET_STANDUP_MODE -> "切换起身模式 / 云台保持"
         ACT_TRIGGER_RECOVERY -> "触发 360° 倒地自扶正"
         ACT_SET_CHASSIS_MODE -> "切换底盘运动模态"
+        ACT_ZERO_HIPS_FLOOR -> "平地髋关节归零"
         ACT_PICO_RUMBLE_LED_TEST -> "手柄灯条与震动测试"
         ACT_PICO_LOCK_DS5_MAC -> "手柄蓝牙 MAC 白名单绑定"
         ACT_PICO_FORGET_BT_KEYS -> "清除 Pico 蓝牙配对密钥"
@@ -737,6 +779,15 @@ data class AckFrame(
     val detailU32: Long
 ) : ParsedDownlinkFrame {
     val isOk: Boolean get() = status == BridgeProtocol.ACK_OK
+
+    // Floor diagnostics are a bitmap, even where bits overlap the 0x0C / 0x0D subcodes.
+    val statusMessage: String
+        get() = if (cmdId == BridgeProtocol.ACT_ZERO_HIPS_FLOOR && !isOk) {
+            BridgeProtocol.floorZeroDetailReasons(detailU32).firstOrNull()
+                ?: BridgeProtocol.ackStatusMessage(status)
+        } else {
+            BridgeProtocol.ackStatusMessage(status, detailU32)
+        }
 }
 
 data class BridgeStatusFrame(

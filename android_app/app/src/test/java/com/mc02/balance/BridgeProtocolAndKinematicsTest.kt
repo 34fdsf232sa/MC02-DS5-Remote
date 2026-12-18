@@ -5,11 +5,14 @@ import com.mc02.balance.protocol.AckFrame
 import com.mc02.balance.protocol.BridgeProtocol
 import com.mc02.balance.protocol.ChassisMode
 import com.mc02.balance.protocol.KeymapWirePayload
+import com.mc02.balance.protocol.ParsedDownlinkFrame
 import com.mc02.balance.protocol.StandupMode
 import com.mc02.balance.protocol.StandupPhase
 import com.mc02.balance.protocol.StreamFrameParser
 import com.mc02.balance.protocol.TelemetryExtFrame
 import com.mc02.balance.protocol.TelemetryFrame
+import com.mc02.balance.transport.DemoSimulatorTransport
+import com.mc02.balance.transport.TransportListener
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -19,8 +22,96 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
+import java.util.concurrent.LinkedBlockingQueue
+import java.util.concurrent.TimeUnit
 
 class BridgeProtocolAndKinematicsTest {
+
+    @Test
+    fun floorZeroCommit_matchesFirmwareCommandAndAck() {
+        fun bytes(hex: String) = hex.split(' ').map { it.toInt(16).toByte() }.toByteArray()
+        val command = BridgeProtocol.encodeAction(
+            seq = 42,
+            cmdId = BridgeProtocol.ACT_ZERO_HIPS_FLOOR,
+            argU8 = BridgeProtocol.ZERO_FLOOR_OP_COMMIT
+        )
+        assertArrayEquals(
+            bytes("a5 5a 02 2a 12 01 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 77 54"),
+            command
+        )
+        val ack = requireNotNull(BridgeProtocol.decodeAck(
+            bytes("a5 5a 83 2a 12 00 a8 00 3d f8 58 ff c3 07 00 00 00 00 00 00 00 00 64 66")
+        ))
+        assertEquals(42, ack.seq)
+        assertEquals(BridgeProtocol.ACT_ZERO_HIPS_FLOOR, ack.cmdId)
+        assertEquals("平地髋关节归零", BridgeProtocol.actionLabel(ack.cmdId))
+        assertEquals(BridgeProtocol.ACK_OK, ack.status)
+        assertArrayEquals(intArrayOf(168, -1987, -168, 1987), ack.resultI16)
+        assertEquals(0L, ack.detailU32)
+        assertTrue(BridgeProtocol.floorZeroDetailReasons(ack.detailU32).isEmpty())
+    }
+
+    @Test
+    fun floorZeroDetail_decodesMotorAndGlobalBitsInWireOrder() {
+        val mask = (1L shl 0) or (1L shl 19) or (1L shl 23) or (1L shl 24) or (1L shl 28)
+        assertEquals(
+            listOf(
+                "LF 缺采样、超时(>120ms)或仅心跳帧",
+                "缺少独立前后位置X/触地见证参考(防盲目归零)",
+                "缺少或歧义的已标定电机映射表",
+                "底盘未完全失能/已武装/忙",
+                "无有效持久化记录(或未保留HZC1扇区)"
+            ),
+            BridgeProtocol.floorZeroDetailReasons(mask)
+        )
+        assertEquals(32, BridgeProtocol.floorZeroDetailReasons(0xFFFFFFFFL).distinct().size)
+        assertEquals(listOf("固件内部错误"), BridgeProtocol.floorZeroDetailReasons(1L shl 31))
+        val fault = AckFrame(
+            42, BridgeProtocol.ACT_ZERO_HIPS_FLOOR, BridgeProtocol.ACK_ERR_SENSOR_OFFLINE, IntArray(4), 1L shl 8
+        )
+        assertEquals("LF 过圈歧义/跳变/残差过大", fault.statusMessage)
+    }
+
+    @Test
+    fun floorZeroDemo_showsRecordsAndRejectsCalibrationWhileArmed() {
+        val replies = LinkedBlockingQueue<AckFrame>()
+        val simulator = DemoSimulatorTransport(object : TransportListener {
+            override fun onConnectionChanged(connected: Boolean, message: String) = Unit
+            override fun onDownlinkFrame(frame: ParsedDownlinkFrame) {
+                if (frame is AckFrame) replies.add(frame)
+            }
+        })
+        var seq = 0
+        fun send(arg: Int, cmd: Int = BridgeProtocol.ACT_ZERO_HIPS_FLOOR): AckFrame {
+            simulator.sendCommand(BridgeProtocol.encodeAction(++seq, cmd, arg))
+            val ack = requireNotNull(replies.poll(2, TimeUnit.SECONDS))
+            assertEquals(seq, ack.seq)
+            assertEquals(cmd, ack.cmdId)
+            return ack
+        }
+
+        val missing = send(BridgeProtocol.ZERO_FLOOR_OP_SHOW)
+        assertEquals(BridgeProtocol.ACK_ERR_UNSUPPORTED, missing.status)
+        assertEquals(1L shl 28, missing.detailU32)
+        val preset = intArrayOf(168, -1987, -168, 1987)
+        val calibrationOps = listOf(BridgeProtocol.ZERO_FLOOR_OP_CHECK, BridgeProtocol.ZERO_FLOOR_OP_COMMIT)
+        for (op in calibrationOps) {
+            val ack = send(op)
+            assertEquals(BridgeProtocol.ACK_OK, ack.status)
+            assertArrayEquals(preset, ack.resultI16)
+            assertArrayEquals(preset, send(BridgeProtocol.ZERO_FLOOR_OP_SHOW).resultI16)
+        }
+        assertTrue(send(1, BridgeProtocol.ACT_ARM_TELEOP).isOk)
+        for (op in calibrationOps) {
+            val denied = send(op)
+            assertEquals(BridgeProtocol.ACK_ERR_ARMED, denied.status)
+            assertEquals(1L shl 24, denied.detailU32)
+            assertArrayEquals(IntArray(4), denied.resultI16)
+        }
+        val stored = send(BridgeProtocol.ZERO_FLOOR_OP_SHOW)
+        assertTrue(stored.isOk)
+        assertArrayEquals(preset, stored.resultI16)
+    }
 
     @Suppress("DEPRECATION")
     @Test

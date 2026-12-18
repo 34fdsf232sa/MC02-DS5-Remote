@@ -39,6 +39,8 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.PathEffect
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalHapticFeedback
+import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
@@ -50,6 +52,7 @@ import com.mc02.balance.ui.canvas.ScopeTraceSpec
 import com.mc02.balance.ui.canvas.scopeTraceColor
 import com.mc02.balance.ui.canvas.scopeTraceDashIntervals
 import com.mc02.balance.ui.canvas.scopeValue
+import com.mc02.balance.ui.components.Mc02Haptics
 import com.mc02.balance.ui.components.ModuleIndexBand
 import com.mc02.balance.ui.components.Panel
 import com.mc02.balance.ui.components.PrimaryKey
@@ -384,6 +387,9 @@ private fun ScopeChannelCell(
     modifier: Modifier = Modifier
 ) {
     val p = Mc02Theme.palette
+    val context = LocalContext.current
+    val view = LocalView.current
+    val haptics = LocalHapticFeedback.current
     val density = LocalDensity.current.density
     val traceCol = scopeTraceColor(p, chIdx)
     val barColor = if (muted) p.ink3 else traceCol
@@ -409,7 +415,10 @@ private fun ScopeChannelCell(
             .drawBehind {
                 drawRect(barColor, size = Size(6.dp.toPx(), size.height))
             }
-            .clickable(role = Role.Switch, onClick = onToggleMute)
+            .clickable(role = Role.Switch, onClick = {
+                Mc02Haptics.toggle(context, view, haptics)
+                onToggleMute()
+            })
             .padding(start = 6.dp)
             .padding(horizontal = 8.dp, vertical = 6.dp),
         verticalArrangement = Arrangement.spacedBy(3.dp)

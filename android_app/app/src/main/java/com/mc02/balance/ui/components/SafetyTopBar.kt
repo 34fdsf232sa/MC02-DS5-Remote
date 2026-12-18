@@ -561,6 +561,9 @@ private fun FaultStrip(
 ) {
     val p = Mc02Theme.palette
     val hairline = Mc02Dimens.hairlineDp()
+    val context = LocalContext.current
+    val view = LocalView.current
+    val haptics = LocalHapticFeedback.current
     Column(modifier = Modifier.fillMaxWidth()) {
         Row(
             modifier = Modifier
@@ -605,6 +608,9 @@ private fun AckStrip(
 ) {
     val p = Mc02Theme.palette
     val hairline = Mc02Dimens.hairlineDp()
+    val context = LocalContext.current
+    val view = LocalView.current
+    val haptics = LocalHapticFeedback.current
     Column(modifier = Modifier.fillMaxWidth()) {
         Row(
             modifier = Modifier
@@ -640,7 +646,10 @@ private fun AckStrip(
             Box(
                 modifier = Modifier
                     .size(48.dp, 44.dp)
-                    .clickable(role = Role.Button, onClick = onDismiss)
+                    .clickable(role = Role.Button, onClick = {
+                        Mc02Haptics.tap(context, view, haptics)
+                        onDismiss()
+                    })
                     .semantics { contentDescription = "关闭提示" },
                 contentAlignment = Alignment.Center
             ) {

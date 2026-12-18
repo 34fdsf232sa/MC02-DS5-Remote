@@ -50,6 +50,8 @@ import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalHapticFeedback
+import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
@@ -74,6 +76,7 @@ import com.mc02.balance.ui.components.HairlineFader
 import com.mc02.balance.ui.components.InstrumentViewport
 import com.mc02.balance.ui.components.InterlockStrip
 import com.mc02.balance.ui.components.MatrixCell
+import com.mc02.balance.ui.components.Mc02Haptics
 import com.mc02.balance.ui.components.ModuleIndexBand
 import com.mc02.balance.ui.components.Panel
 import com.mc02.balance.ui.components.PressInvertIndication
@@ -526,6 +529,9 @@ private fun ProfileAndPresetsPanel(
                         val isSelected = active.id == custom.id
                         val isDeleting = confirmDeleteId == custom.id
                         val interactionSource = remember { MutableInteractionSource() }
+                        val context = LocalContext.current
+                        val view = LocalView.current
+                        val haptics = LocalHapticFeedback.current
                     Column(
                         modifier = Modifier
                             .fillMaxWidth()
@@ -542,7 +548,10 @@ private fun ProfileAndPresetsPanel(
                                 .clickable(
                                     interactionSource = interactionSource,
                                     indication = PressInvertIndication(p.violet),
-                                    onClick = { onSelectProfile(custom.id) }
+                                    onClick = {
+                                        Mc02Haptics.toggle(context, view, haptics)
+                                        onSelectProfile(custom.id)
+                                    }
                                 )
                                 .padding(horizontal = 10.dp, vertical = 8.dp),
                             horizontalArrangement = Arrangement.spacedBy(8.dp),
@@ -654,6 +663,9 @@ private fun PresetPin2Card(
     modifier: Modifier = Modifier
 ) {
     val p = Mc02Theme.palette
+    val context = LocalContext.current
+    val view = LocalView.current
+    val haptics = LocalHapticFeedback.current
     val interactionSource = remember { MutableInteractionSource() }
     val hashStr = remember(preset) { "0x%04X".format(preset.computeHash()) }
 
@@ -669,7 +681,10 @@ private fun PresetPin2Card(
                 interactionSource = interactionSource,
                 indication = PressInvertIndication(p.cobalt),
                 role = Role.RadioButton,
-                onClick = onClick
+                onClick = {
+                    Mc02Haptics.toggle(context, view, haptics)
+                    onClick()
+                }
             )
     ) {
         // Top 62%: Name + description
@@ -1032,6 +1047,9 @@ private fun AxisCurveAccordionRow(
     val shapedOut = previewBinding.evaluate(rawIn)
     val maxOutAbs = (previewBinding.scalePct / 100f).coerceAtLeast(1f)
     val interactionSource = remember { MutableInteractionSource() }
+    val context = LocalContext.current
+    val view = LocalView.current
+    val haptics = LocalHapticFeedback.current
 
     Column(
         modifier = Modifier
@@ -1046,7 +1064,10 @@ private fun AxisCurveAccordionRow(
                 .clickable(
                     interactionSource = interactionSource,
                     indication = PressInvertIndication(p.cobalt),
-                    onClick = onToggleExpand
+                    onClick = {
+                        Mc02Haptics.tap(context, view, haptics)
+                        onToggleExpand()
+                    }
                 )
                 .padding(horizontal = 10.dp, vertical = 8.dp),
             horizontalArrangement = Arrangement.spacedBy(8.dp),

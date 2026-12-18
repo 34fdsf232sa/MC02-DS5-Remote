@@ -82,6 +82,8 @@ class DemoSimulatorTransport(
     private var activeKeymapHash: Int = extractKeymapHash(activeKeymapPayload)
 
     private val hipOffsets = BridgeProtocol.PRESET_HIP_OFFSETS_RAD.copyOf()
+    @Volatile
+    private var floorZeroRecord: IntArray? = null
     private val hipSigns = floatArrayOf(-1f, -1f, 1f, 1f)
 
     fun start() {
@@ -518,6 +520,26 @@ class DemoSimulatorTransport(
             BridgeProtocol.ACT_SET_HIP_ZERO_CUSTOM,
             BridgeProtocol.ACT_SET_WHEEL_MAP -> {
                 AckFrame(seq, cmdId, BridgeProtocol.ACK_ERR_UNSUPPORTED, IntArray(4), 0L)
+            }
+            BridgeProtocol.ACT_ZERO_HIPS_FLOOR -> when (argU8) {
+                BridgeProtocol.ZERO_FLOOR_OP_CHECK, BridgeProtocol.ZERO_FLOOR_OP_COMMIT -> {
+                    if (armed || recoveryActive || timedRunEndMs > System.currentTimeMillis()) {
+                        AckFrame(seq, cmdId, BridgeProtocol.ACK_ERR_ARMED, IntArray(4), 1L shl 24)
+                    } else {
+                        val canonical = IntArray(4) { (hipOffsets[it] * 1000f).roundToInt() }
+                        floorZeroRecord = canonical.copyOf()
+                        AckFrame(seq, cmdId, BridgeProtocol.ACK_OK, canonical, 0L)
+                    }
+                }
+                BridgeProtocol.ZERO_FLOOR_OP_SHOW -> {
+                    val stored = floorZeroRecord
+                    if (stored == null) {
+                        AckFrame(seq, cmdId, BridgeProtocol.ACK_ERR_UNSUPPORTED, IntArray(4), 1L shl 28)
+                    } else {
+                        AckFrame(seq, cmdId, BridgeProtocol.ACK_OK, stored.copyOf(), 0L)
+                    }
+                }
+                else -> AckFrame(seq, cmdId, BridgeProtocol.ACK_ERR_INVALID_ARG, IntArray(4), 1L shl 26)
             }
             BridgeProtocol.ACT_SET_MODEL_AND_MIT -> {
                 if (armed) return AckFrame(seq, cmdId, BridgeProtocol.ACK_ERR_ARMED, IntArray(4), 0L)

@@ -82,6 +82,7 @@ enum {
   DS5_ACT_SET_STANDUP_MODE = 0x0F,     // arg_u8 = 0..4 (control::StandupMode), arg_i16[0]=gimbal_hold_en(扩展预留)
   DS5_ACT_TRIGGER_RECOVERY = 0x10,     // [RESERVED / FUTURE] arg_u8: 1=触发 360 自扶正, 0=取消（rl-v6.3 MCU 暂未实现）
   DS5_ACT_SET_CHASSIS_MODE = 0x11,     // [RESERVED / FUTURE] arg_u8: 0=Follow, 1=Spin, 2=Independent, 3=Crouch（rl-v6.3 MCU 暂未实现）
+  DS5_ACT_ZERO_HIPS_FLOOR = 0x12,      // arg_u8 = ZERO_FLOOR_OP_*，arg_i16 / arg_f32 全零
 
   // Pico 2 W 本地处理的桥接管理命令 (0x20..0x2F)
   DS5_ACT_PICO_RUMBLE_LED_TEST = 0x20, // arg_i16 = [r, g, b, rumble]，测试当前配对手柄灯条与震动
@@ -89,6 +90,13 @@ enum {
   DS5_ACT_PICO_FORGET_BT_KEYS = 0x22,  // 清除 Pico 保存的蓝牙配对密钥并重新扫描
   DS5_ACT_PICO_ENTER_BOOTSEL = 0x23,   // arg_u8 == 0xB0: 远程触发 Pico 2 W 复位进入 BOOTSEL
   DS5_ACT_PICO_GET_KEYMAP = 0x24       // 立即回传当前激活键位配置 (0x87 + 0x83 ACK)
+};
+
+// 0x12 平地髋关节归零。ACK result_i16 为 LF/LR/RF/RR 偏移 (mrad)，detail_u32 为诊断位图。
+enum {
+  ZERO_FLOOR_OP_CHECK = 0,
+  ZERO_FLOOR_OP_COMMIT = 1,
+  ZERO_FLOOR_OP_SHOW = 2
 };
 
 // 0x83 ACK 状态码
