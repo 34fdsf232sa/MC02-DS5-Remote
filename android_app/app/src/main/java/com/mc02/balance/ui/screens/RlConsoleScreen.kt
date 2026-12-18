@@ -72,7 +72,6 @@ import com.mc02.balance.ui.theme.Mc02TextStyles
 import com.mc02.balance.ui.theme.Mc02Theme
 import com.mc02.balance.viewmodel.BalanceUiState
 import com.mc02.balance.viewmodel.BalanceViewModel
-import com.mc02.balance.viewmodel.FloorZeroState
 import java.util.Locale
 import kotlin.math.abs
 import kotlin.math.max
@@ -135,7 +134,7 @@ fun RlConsoleScreen(
                     state = state,
                     columns = 2
                 )
-                FloorZeroPanel(state.floorZero, state.linkConnected, viewModel, columns = 2)
+                FloorZeroPanel(state, viewModel, columns = 2)
                 PassiveTelemetryAndActionPanel(state = state)
                 ChassisPolicyAndMitPanel(state = state, viewModel = viewModel)
                 TorqueAndLimitsPanel(
@@ -180,7 +179,7 @@ fun RlConsoleScreen(
                         state = state,
                         columns = 4
                     )
-                    FloorZeroPanel(state.floorZero, state.linkConnected, viewModel, columns = 4)
+                    FloorZeroPanel(state, viewModel, columns = 4)
                     Row(
                         modifier = Modifier.fillMaxWidth(),
                         horizontalArrangement = Arrangement.spacedBy(Mc02Dimens.ContentInset),
@@ -242,7 +241,7 @@ fun RlConsoleScreen(
                         state = state,
                         columns = 4
                     )
-                    FloorZeroPanel(state.floorZero, state.linkConnected, viewModel, columns = 4)
+                    FloorZeroPanel(state, viewModel, columns = 4)
                     Row(
                         modifier = Modifier.fillMaxWidth(),
                         horizontalArrangement = Arrangement.spacedBy(Mc02Dimens.ContentInset),
@@ -290,17 +289,20 @@ fun RlConsoleScreen(
 
 @Composable
 private fun FloorZeroPanel(
-    floor: FloorZeroState,
-    connected: Boolean,
+    state: BalanceUiState,
     viewModel: BalanceViewModel,
     columns: Int
 ) {
     val p = Mc02Theme.palette
+    val floor = state.floorZero
+    val connected = state.linkConnected
     val ready = connected && !floor.inFlight
     val success = floor.lastStatus == BridgeProtocol.ACK_OK
+    val saved = success && floor.lastOp == BridgeProtocol.ZERO_FLOOR_OP_COMMIT
     val status = when {
         floor.inFlight -> "等待应答"
         floor.unknownOutcome -> "UNKNOWN"
+        saved -> "0x00 已保存"
         success -> "0x00 OK"
         floor.lastStatus != null -> "0x%02X 拒绝".format(Locale.ROOT, floor.lastStatus)
         !connected -> "未连接"
@@ -313,9 +315,20 @@ private fun FloorZeroPanel(
         index = 8,
         title = "FLAT-FLOOR ZERO // 平地髋关节归零与调试",
         tag = if (columns == 4) "0x12 // LF LR RF RR" else "",
-        subtitle = "平放硬质水平地面 · 肚皮滚轮与主轮贴地 · 失能静止状态",
+        subtitle = "双侧小腿垂直标定",
         accentShardColor = p.mint
     ) {
+        Text(
+            "保持底盘完全失能、松开 L1。在硬质水平地面正放车身，让机腹导轮和两个主轮同时贴地。" +
+                "用直角尺将左右两侧的膝轴到主轮轴连线分别对齐地面垂线，放稳后点 CHECK。",
+            color = p.ink,
+            style = Mc02TextStyles.bodyUi
+        )
+        Text(
+            "该姿态的模型参考角约为前髋 +0.724 rad、后髋 +1.188 rad。校验通过后，保持同一姿态提交。",
+            color = p.ink2,
+            style = Mc02TextStyles.bodyUi
+        )
         if (floor.unknownOutcome) {
             Text(
                 "OUTCOME UNKNOWN — 请点击 SHOW 查询",
@@ -341,9 +354,14 @@ private fun FloorZeroPanel(
         }
         HoldToConfirmKey(
             text = "平地归零 CALIBRATE (op=1)",
-            sublabel = "按住 1 秒提交并保存零点",
+            sublabel = when {
+                floor.inFlight -> "等待车端应答"
+                !state.isDisarmedForFloorZero -> "等待失能遥测，松开 L1"
+                !state.canCommitFloorZero -> "先通过 CHECK"
+                else -> "保持标定姿态，按住 1 秒提交"
+            },
             durationMs = 1000,
-            enabled = ready,
+            enabled = state.canCommitFloorZero,
             onConfirm = { viewModel.calibrateHipsOnFloor(BridgeProtocol.ZERO_FLOOR_OP_COMMIT) },
             modifier = Modifier.fillMaxWidth()
         )
@@ -356,6 +374,9 @@ private fun FloorZeroPanel(
             },
             style = Mc02TextStyles.metricCompact
         )
+        if (saved || (floor.unknownOutcome && floor.lastOp == BridgeProtocol.ZERO_FLOOR_OP_COMMIT)) {
+            FloorZeroRecoveryGuidance(state)
+        }
         Column(
             Modifier.fillMaxWidth().background(p.surfaceRaised)
                 .exposedMatrix(cols = columns, rows = 4 / columns, lineColor = p.matrixLine, drawOuterBorder = true)
@@ -413,6 +434,40 @@ private fun FloorZeroPanel(
                 modifier = Modifier.weight(1f)
             )
         }
+    }
+}
+
+@Composable
+private fun FloorZeroRecoveryGuidance(state: BalanceUiState) {
+    val p = Mc02Theme.palette
+    val t = state.telemetry
+    val freshHips = state.hasFreshTelemetry && t.areHipsOnline
+    Column(
+        modifier = Modifier.fillMaxWidth().border(1.dp, p.amber).padding(10.dp),
+        verticalArrangement = Arrangement.spacedBy(4.dp)
+    ) {
+        Text(
+            "归零后起身前 · 失能推回双轮",
+            color = p.amberInk,
+            style = Mc02TextStyles.labelUi
+        )
+        Text(
+            "小腿垂直姿态仅用于标定。后髋约 +1.188 rad，超过 p2 的 ±0.80 rad 运行护栏。" +
+                "双腿仍处于标定姿态时，保持底盘失能，手动将两侧主轮朝车头方向推回。起身前确认四髋反馈新鲜，" +
+                "单髋角及每侧前髋减后髋的差值均满足车端当前档位的护栏。",
+            color = p.ink,
+            style = Mc02TextStyles.bodyUi
+        )
+        Text(
+            if (freshHips) String.format(
+                Locale.ROOT,
+                "LF %+.3f LR %+.3f RF %+.3f RR %+.3f rad\n髋差 L %+.3f / R %+.3f rad",
+                t.qHipRad[0], t.qHipRad[1], t.qHipRad[2], t.qHipRad[3],
+                state.hipDiffLeftRad, state.hipDiffRightRad
+            ) else "等待新鲜的四髋反馈",
+            color = if (freshHips) p.ink else p.amberInk,
+            style = Mc02TextStyles.metricCompact
+        )
     }
 }
 
@@ -1135,6 +1190,7 @@ private fun TetheredDwtAndArmPanel(
                     modifier = Modifier.weight(1f)
                 )
             }
+            FloorZeroRecoveryGuidance(state)
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.spacedBy(8.dp)

@@ -570,7 +570,9 @@ class DemoSimulatorTransport(
                         AckFrame(seq, cmdId, BridgeProtocol.ACK_ERR_ARMED, IntArray(4), 1L shl 24)
                     } else {
                         val canonical = IntArray(4) { (hipOffsets[it] * 1000f).roundToInt() }
-                        floorZeroRecord = canonical.copyOf()
+                        if (argU8 == BridgeProtocol.ZERO_FLOOR_OP_COMMIT) {
+                            floorZeroRecord = canonical.copyOf()
+                        }
                         AckFrame(seq, cmdId, BridgeProtocol.ACK_OK, canonical, 0L)
                     }
                 }

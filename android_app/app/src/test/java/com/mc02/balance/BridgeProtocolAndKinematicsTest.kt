@@ -14,6 +14,8 @@ import com.mc02.balance.protocol.TelemetryExtFrame
 import com.mc02.balance.protocol.TelemetryFrame
 import com.mc02.balance.transport.DemoSimulatorTransport
 import com.mc02.balance.transport.TransportListener
+import com.mc02.balance.viewmodel.BalanceUiState
+import com.mc02.balance.viewmodel.FloorZeroState
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -141,6 +143,24 @@ class BridgeProtocolAndKinematicsTest {
     }
 
     @Test
+    fun floorZeroCommitRequiresSuccessfulCheckAndDisarmedTelemetry() {
+        val check = FloorZeroState(lastOp = BridgeProtocol.ZERO_FLOOR_OP_CHECK, lastStatus = BridgeProtocol.ACK_OK)
+        val ready = BalanceUiState(linkConnected = true, lastTelemetryRxMs = 1L, floorZero = check)
+        assertTrue(ready.canCommitFloorZero)
+        assertFalse(ready.copy(linkConnected = false).canCommitFloorZero)
+        assertFalse(ready.copy(isTelemetryStale = true).canCommitFloorZero)
+        assertFalse(ready.copy(floorZero = check.copy(inFlight = true)).canCommitFloorZero)
+        assertFalse(ready.copy(floorZero = check.copy(lastOp = BridgeProtocol.ZERO_FLOOR_OP_SHOW)).canCommitFloorZero)
+        assertFalse(ready.copy(floorZero = check.copy(lastStatus = BridgeProtocol.ACK_ERR_UNSUPPORTED)).canCommitFloorZero)
+        val activeFlags = listOf(
+            BridgeProtocol.TLM_STATUS_ARMED, BridgeProtocol.TLM_STATUS_HW_ENABLED, BridgeProtocol.TLM_STATUS_DS5_DEADMAN
+        )
+        for (flag in activeFlags) {
+            assertFalse(ready.copy(telemetry = TelemetryFrame(statusFlags = flag)).canCommitFloorZero)
+        }
+    }
+
+    @Test
     fun floorZeroDemo_showsRecordsAndRejectsCalibrationWhileArmed() {
         val replies = LinkedBlockingQueue<AckFrame>()
         val simulator = DemoSimulatorTransport(object : TransportListener {
@@ -163,12 +183,13 @@ class BridgeProtocolAndKinematicsTest {
         assertEquals(1L shl 28, missing.detailU32)
         val preset = intArrayOf(168, -1987, -168, 1987)
         val calibrationOps = listOf(BridgeProtocol.ZERO_FLOOR_OP_CHECK, BridgeProtocol.ZERO_FLOOR_OP_COMMIT)
-        for (op in calibrationOps) {
-            val ack = send(op)
-            assertEquals(BridgeProtocol.ACK_OK, ack.status)
-            assertArrayEquals(preset, ack.resultI16)
-            assertArrayEquals(preset, send(BridgeProtocol.ZERO_FLOOR_OP_SHOW).resultI16)
-        }
+        val checked = send(BridgeProtocol.ZERO_FLOOR_OP_CHECK)
+        assertTrue(checked.isOk)
+        assertArrayEquals(preset, checked.resultI16)
+        assertEquals(BridgeProtocol.ACK_ERR_UNSUPPORTED, send(BridgeProtocol.ZERO_FLOOR_OP_SHOW).status)
+        val committed = send(BridgeProtocol.ZERO_FLOOR_OP_COMMIT)
+        assertTrue(committed.isOk)
+        assertArrayEquals(preset, committed.resultI16)
         assertTrue(send(1, BridgeProtocol.ACT_ARM_TELEOP).isOk)
         for (op in calibrationOps) {
             val denied = send(op)

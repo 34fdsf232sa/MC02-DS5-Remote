@@ -96,7 +96,10 @@ data class FloorZeroState(
     val reasons: List<String> = emptyList(),
     val unknownOutcome: Boolean = false,
     val lastUpdatedMs: Long = 0L
-)
+) {
+    val checkPassed: Boolean
+        get() = !inFlight && lastOp == BridgeProtocol.ZERO_FLOOR_OP_CHECK && lastStatus == BridgeProtocol.ACK_OK
+}
 
 // Some presets only bind LY and RX. Keep both dimensions of each virtual
 // stick usable, sharing its configured deadzone when the other axis is unbound.
@@ -154,6 +157,10 @@ data class BalanceUiState(
     val selectedGroundProfile: GroundSafeProfile = GroundSafeProfile.P2_STAND6_SAFE
 ) {
     val hasFreshTelemetry get() = linkConnected && lastTelemetryRxMs != null && !isTelemetryStale
+    val isDisarmedForFloorZero: Boolean
+        get() = hasFreshTelemetry && !telemetry.isArmed && !telemetry.isHwEnabled && !telemetry.isDs5Deadman
+    val canCommitFloorZero: Boolean
+        get() = isDisarmedForFloorZero && floorZero.checkPassed
     val feedbackSummary get() = BusMonitor.feedbackSummary(hasFreshTelemetry, telemetry)
     val feedbackWait get() = BusMonitor.waitingFor(hasFreshTelemetry, telemetry)
     val hipDiffLeftRad: Float get() = telemetry.qHipRad[0] - telemetry.qHipRad[1]
@@ -266,6 +273,7 @@ class BalanceViewModel(application: Application) : AndroidViewModel(application)
         if (!connected && _uiState.value.linkConnected) {
             setVirtualPadOpen(false)
             clearDispatchQueue()
+            pendingFloorZeroSeq?.let { finishFloorZeroUnknown(it, "link closed") }
         }
         diagnostics.connection(_uiState.value.linkMode.name, connected)
         _uiState.update {
@@ -273,7 +281,8 @@ class BalanceViewModel(application: Application) : AndroidViewModel(application)
                 lastTelemetryRxMs = if (connected) it.lastTelemetryRxMs else null,
                 linkConnected = connected,
                 linkMessage = message,
-                isTelemetryStale = if (!connected) false else it.isTelemetryStale
+                isTelemetryStale = if (!connected) false else it.isTelemetryStale,
+                floorZero = if (!connected && it.floorZero.checkPassed) FloorZeroState() else it.floorZero
             )
         }
     }
@@ -344,6 +353,9 @@ class BalanceViewModel(application: Application) : AndroidViewModel(application)
                         lastTelemetryEpochMs = nowMs,
                         isTelemetryStale = false,
                         telemetry = frame,
+                        floorZero = if (prev.floorZero.checkPassed &&
+                            (frame.isArmed || frame.isHwEnabled || frame.isDs5Deadman)
+                        ) FloorZeroState() else prev.floorZero,
                         leftLegPose = leftPose,
                         rightLegPose = rightPose,
                         scopeSamples = updatedScope ?: prev.scopeSamples
@@ -476,6 +488,11 @@ class BalanceViewModel(application: Application) : AndroidViewModel(application)
         val statusMsg = ack.statusMessage
         val banner = if (ack.isOk) {
             when (ack.cmdId) {
+                BridgeProtocol.ACT_ZERO_HIPS_FLOOR -> when (floorZero?.lastOp) {
+                    BridgeProtocol.ZERO_FLOOR_OP_COMMIT -> "[$cmdLabel] 已保存。保持失能，先将双轮向前推回，再检查四髋遥测。"
+                    BridgeProtocol.ZERO_FLOOR_OP_CHECK -> "[$cmdLabel] 校验通过，保持当前姿态后可提交。"
+                    else -> "[$cmdLabel] 已读取记录"
+                }
                 BridgeProtocol.ACT_RUN_BENCHMARK ->
                     "[$cmdLabel] min=${ack.resultI16[0]}µs avg=${ack.resultI16[1]}µs max=${ack.resultI16[2]}µs (${ack.resultI16[3]}次)"
                 else -> "[$cmdLabel] $statusMsg"
@@ -870,8 +887,13 @@ class BalanceViewModel(application: Application) : AndroidViewModel(application)
     // ---- RL v3 Controls ----
 
     @Synchronized fun calibrateHipsOnFloor(op: Int) {
+        val state = _uiState.value
         if (op !in BridgeProtocol.ZERO_FLOOR_OP_CHECK..BridgeProtocol.ZERO_FLOOR_OP_SHOW ||
-            pendingFloorZeroSeq != null || !_uiState.value.linkConnected
+            pendingFloorZeroSeq != null || !state.linkConnected
+        ) return
+        if (op == BridgeProtocol.ZERO_FLOOR_OP_COMMIT &&
+            (!state.canCommitFloorZero ||
+                !BusMonitor.fresh(state.linkConnected, state.lastTelemetryRxMs, SystemClock.elapsedRealtime()))
         ) return
 
         val seq = cmdSeq.getAndIncrement() and 0xFF
