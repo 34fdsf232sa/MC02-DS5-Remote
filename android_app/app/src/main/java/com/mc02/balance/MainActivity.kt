@@ -17,6 +17,7 @@ import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.platform.LocalContext
+import com.mc02.balance.ui.components.VirtualGamepadOverlay
 import com.mc02.balance.ui.screens.GamepadMappingScreen
 import com.mc02.balance.ui.screens.LinkAndDs5Screen
 import com.mc02.balance.ui.screens.RecordingsScreen
@@ -93,11 +94,16 @@ private fun Mc02CompanionApp(viewModel: BalanceViewModel) {
     var currentTab by rememberSaveable { mutableIntStateOf(0) }
     val safeTab = currentTab.coerceIn(0, NAV_TABS.lastIndex)
 
+    if (state.virtualPadOpen) {
+        VirtualGamepadOverlay(state, viewModel)
+    }
+
     Mc02AdaptiveScaffold(
         state = state,
         currentTab = safeTab,
         onSelectTab = { currentTab = it.coerceIn(0, NAV_TABS.lastIndex) },
         onEmergencyStop = viewModel::triggerEmergencyStop,
+        onOpenVirtualPad = { viewModel.setVirtualPadOpen(true) },
         onDismissAck = viewModel::dismissAckBanner
     ) {
         when (safeTab) {

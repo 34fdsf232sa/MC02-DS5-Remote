@@ -6,6 +6,7 @@
 #include <btstack_run_loop.h>
 #include <hardware/gpio.h>
 #include <hardware/irq.h>
+#include <hardware/sync.h>
 #include <hardware/uart.h>
 #include <pico/bootrom.h>
 #include <pico/cyw43_arch.h>
@@ -44,6 +45,8 @@ static uni_hid_device_t* g_active_dev = NULL;
 static ds5_raw_input_t g_raw_status;
 static ds5_keymap_frame_t g_active_keymap;
 static ds5_cmd_frame_t g_latest_cmd;
+static ds5_cmd_frame_t g_virtual_cmd;
+static uint32_t g_virtual_rx_ms;
 static uint8_t g_tx_seq = 0;
 static uint8_t g_bridge_seq = 0;
 static uint32_t g_tx_frames = 0;
@@ -178,6 +181,15 @@ static void broadcast_bridge_status(uint32_t now_ms) {
   st.crc16 = ds5_crc16_ccitt((const uint8_t*)&st, sizeof(st) - sizeof(uint16_t));
 
   forward_to_wireless_clients((const uint8_t*)&st, sizeof(st), now_ms);
+}
+
+// Both wireless parsers validate framing, length and CRC before dispatch.
+// lwIP can interrupt the BTstack timer on this core. Publish one complete sample.
+static void on_wireless_virtual_cmd(const ds5_cmd_frame_t* cmd) {
+  const uint32_t irq_state = save_and_disable_interrupts();
+  g_virtual_cmd = *cmd;
+  g_virtual_rx_ms = now_ms_u32();
+  restore_interrupts(irq_state);
 }
 
 static void on_wireless_hello(void) { broadcast_bridge_status(now_ms_u32()); }
@@ -404,10 +416,21 @@ static void bridge_timer_handler(btstack_timer_source_t* ts) {
 
   // 每 10 ms (100 Hz) 发送一帧 0x01 手柄控制帧至 DM-MC02
   if ((tick_count % 2u) == 0u) {
-    ds5_cmd_frame_t tx = g_latest_cmd;
-    if (g_active_dev == NULL) {
+    ds5_cmd_frame_t tx;
+    const uint32_t irq_state = save_and_disable_interrupts();
+    const uint32_t sample_ms = now_ms_u32();
+    if ((sample_ms - g_virtual_rx_ms) > 300u) {
+      // Invalidate permanently so an expired command cannot return on clock wrap.
+      g_virtual_cmd.flags = 0u;
+    }
+    if (g_active_dev != NULL) {
+      tx = g_latest_cmd;
+    } else if ((g_virtual_cmd.flags & DS5_FLAG_BT_CONNECTED) != 0u) {
+      tx = g_virtual_cmd;
+    } else {
       reset_cmd_neutral(&tx);
     }
+    restore_interrupts(irq_state);
     tx.sof0 = DS5_REMOTE_SOF0;
     tx.sof1 = DS5_REMOTE_SOF1;
     tx.msg_type = DS5_MSG_CMD_UP;
@@ -438,7 +461,8 @@ static void bridge_init(int argc, const char** argv) {
 }
 
 static void bridge_on_init_complete(void) {
-  ble_gatt_bridge_init(g_node_name, &on_wireless_app_cmd, &on_wireless_keymap_cfg);
+  ble_gatt_bridge_init(g_node_name, &on_wireless_app_cmd, &on_wireless_keymap_cfg,
+                       &on_wireless_virtual_cmd);
   uni_bt_start_scanning_and_autoconnect_unsafe();
   cyw43_arch_gpio_put(CYW43_WL_GPIO_LED_PIN, 0);
 
@@ -573,7 +597,7 @@ int main(void) {
   cyw43_arch_gpio_put(CYW43_WL_GPIO_LED_PIN, 1);
 
   wifi_udp_bridge_init(g_node_name, BRIDGE_WIFI_PASSWORD, &on_wireless_app_cmd,
-                       &on_wireless_hello, &on_wireless_keymap_cfg);
+                       &on_wireless_hello, &on_wireless_keymap_cfg, &on_wireless_virtual_cmd);
 
   uni_platform_set_custom(get_bridge_platform());
   uni_init(0, NULL);

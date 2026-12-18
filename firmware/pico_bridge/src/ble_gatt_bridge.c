@@ -40,6 +40,7 @@ static bool g_ble_notify_pending = false;
 static uint16_t g_rx_value_handle = 0;
 static uint16_t g_tx_value_handle = 0;
 static uint16_t g_tx_cccd_handle = 0;
+static ble_virtual_cmd_cb_t g_on_virtual_cmd = NULL;
 static ble_app_cmd_cb_t g_on_cmd = NULL;
 static ble_keymap_cfg_cb_t g_on_keymap = NULL;
 
@@ -109,7 +110,7 @@ static void ble_feed_rx_bytes(const uint8_t* data, uint16_t len) {
       const uint8_t msg_type = g_rx_stream[2];
       const size_t expected = ds5_expected_frame_size(msg_type);
       if ((msg_type != DS5_MSG_APP_CMD_UP && msg_type != DS5_MSG_APP_HELLO &&
-           msg_type != DS5_MSG_KEYMAP_CFG_UP) ||
+           msg_type != DS5_MSG_KEYMAP_CFG_UP && msg_type != DS5_MSG_CMD_UP) ||
           expected == 0u || expected > sizeof(g_rx_stream)) {
         rx_resync_from(1u);
         continue;
@@ -124,7 +125,11 @@ static void ble_feed_rx_bytes(const uint8_t* data, uint16_t len) {
         continue;
       }
 
-      if (msg_type == DS5_MSG_APP_CMD_UP && g_on_cmd != NULL) {
+      if (msg_type == DS5_MSG_CMD_UP && g_on_virtual_cmd != NULL) {
+        ds5_cmd_frame_t cmd;
+        memcpy(&cmd, g_rx_stream, sizeof(cmd));
+        g_on_virtual_cmd(&cmd);
+      } else if (msg_type == DS5_MSG_APP_CMD_UP && g_on_cmd != NULL) {
         ds5_app_cmd_frame_t cmd;
         memcpy(&cmd, g_rx_stream, sizeof(cmd));
         g_on_cmd(&cmd);
@@ -281,8 +286,10 @@ static void ble_hci_packet_handler(uint8_t packet_type, uint16_t channel, uint8_
 }
 
 void ble_gatt_bridge_init(const char* device_name, ble_app_cmd_cb_t on_cmd,
-                          ble_keymap_cfg_cb_t on_keymap) {
+                          ble_keymap_cfg_cb_t on_keymap,
+                          ble_virtual_cmd_cb_t on_virtual_cmd) {
   g_on_cmd = on_cmd;
+  g_on_virtual_cmd = on_virtual_cmd;
   g_on_keymap = on_keymap;
   const size_t name_len = strlen(device_name);
 

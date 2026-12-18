@@ -160,6 +160,15 @@ fun LinkAndDs5Screen(
             tag = "LINK // DS5 HUD // UDP 14550"
         )
 
+        if (!state.bridgeStatus.isBtConnected) {
+            PrimaryKey(
+                text = "虚拟手柄 PAD",
+                onClick = { viewModel.setVirtualPadOpen(true) },
+                modifier = Modifier.fillMaxWidth(),
+                ledColor = p.mint
+            )
+        }
+
         if (widthClass == Mc02WidthClass.COMPACT) {
             Column(verticalArrangement = Arrangement.spacedBy(Mc02Dimens.PanelGap)) {
                 WifiAndSimPanel(state = state, viewModel = viewModel)

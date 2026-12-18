@@ -11,13 +11,15 @@
 extern "C" {
 #endif
 
+typedef void (*wifi_virtual_cmd_cb_t)(const ds5_cmd_frame_t* cmd);
 typedef void (*wifi_app_cmd_cb_t)(const ds5_app_cmd_frame_t* cmd);
 typedef void (*wifi_app_hello_cb_t)(void);
 typedef void (*wifi_keymap_cfg_cb_t)(const ds5_keymap_frame_t* cfg);
 
 // 启动 CYW43 WPA2 SoftAP (192.168.4.1/24)、内嵌 DHCP 服务 (192.168.4.100..107) 与 UDP 14550 端口监听。
 bool wifi_udp_bridge_init(const char* ssid, const char* password, wifi_app_cmd_cb_t on_cmd,
-                          wifi_app_hello_cb_t on_hello, wifi_keymap_cfg_cb_t on_keymap);
+                          wifi_app_hello_cb_t on_hello, wifi_keymap_cfg_cb_t on_keymap,
+                          wifi_virtual_cmd_cb_t on_virtual_cmd);
 
 bool wifi_udp_bridge_is_up(void);
 

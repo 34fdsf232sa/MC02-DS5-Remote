@@ -3,6 +3,7 @@ package com.mc02.balance
 import com.mc02.balance.kinematics.WheelLegKinematics
 import com.mc02.balance.protocol.AckFrame
 import com.mc02.balance.protocol.BridgeProtocol
+import com.mc02.balance.protocol.BridgeStatusFrame
 import com.mc02.balance.protocol.ChassisMode
 import com.mc02.balance.protocol.KeymapWirePayload
 import com.mc02.balance.protocol.ParsedDownlinkFrame
@@ -26,6 +27,73 @@ import java.util.concurrent.LinkedBlockingQueue
 import java.util.concurrent.TimeUnit
 
 class BridgeProtocolAndKinematicsTest {
+
+    @Test
+    fun virtualPad_matchesPackedFirmwareFrameAndCrc() {
+        val frame = BridgeProtocol.encodeVirtualCmd(
+            0x12A, -2f, 3f, -0.25f, 0.5f, -1f, 2f, 0x8021, deadman = true, batteryPct = 50
+        )
+        assertEquals(22, frame.size)
+        // Independent CRC-16/CCITT-FALSE vector, little-endian 0x3A77.
+        val expected = "a5 5a 01 2a 00 fe 00 02 80 ff 00 01 00 00 ff 03 21 80 03 7f 77 3a"
+        assertArrayEquals(expected.split(' ').map { it.toInt(16).toByte() }.toByteArray(), frame)
+        val buf = ByteBuffer.wrap(frame).order(ByteOrder.LITTLE_ENDIAN)
+        assertEquals(-512, buf.getShort(4).toInt())
+        assertEquals(512, buf.getShort(6).toInt())
+        assertEquals(0, buf.getShort(12).toInt())
+        assertEquals(1023, buf.getShort(14).toInt())
+        assertEquals(BridgeProtocol.crc16Ccitt(frame, 0, 20), buf.getShort(20).toInt() and 0xFFFF)
+    }
+
+    @Test
+    fun virtualPad_encodesIndependentFlagsAndBatteryLimits() {
+        for (flags in 0..3) {
+            val frame = BridgeProtocol.encodeVirtualCmd(
+                0, 0f, 0f, 0f, 0f, 0.5f, 0f, 0,
+                deadman = flags and 2 != 0, connected = flags and 1 != 0,
+                batteryPct = if (flags == 0) -1 else 110
+            )
+            assertEquals(flags, frame[18].toInt())
+            assertEquals(if (flags == 0) 0 else 255, frame[19].toInt() and 255)
+            assertEquals(512, ByteBuffer.wrap(frame).order(ByteOrder.LITTLE_ENDIAN).getShort(12).toInt())
+        }
+    }
+
+    @Test
+    fun virtualPad_demoHonorsDeadmanCrcTimeoutAndDisconnect() {
+        val frames = LinkedBlockingQueue<ParsedDownlinkFrame>()
+        val sim = DemoSimulatorTransport(object : TransportListener {
+            override fun onConnectionChanged(connected: Boolean, message: String) = Unit
+            override fun onDownlinkFrame(frame: ParsedDownlinkFrame) { frames.add(frame) }
+        })
+        fun awaitFrame(match: (ParsedDownlinkFrame) -> Boolean) {
+            val deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(2)
+            while (System.nanoTime() < deadline) {
+                val frame = frames.poll(100, TimeUnit.MILLISECONDS) ?: continue
+                if (match(frame)) return
+            }
+            error("Timed out waiting for simulator frame")
+        }
+        val drive = BridgeProtocol.encodeVirtualCmd(
+            1, -0.5f, 0.5f, -0.25f, 1f, 0f, 0f, BridgeProtocol.BTN_L1, deadman = true
+        )
+        try {
+            sim.start()
+            sim.sendCommand(BridgeProtocol.encodeAction(1, BridgeProtocol.ACT_ARM_TELEOP, 1))
+            awaitFrame { it is TelemetryFrame && it.isArmed }
+            sim.sendCommand(drive)
+            sim.sendCommand(drive.copyOf().apply { this[7] = 0 })
+            awaitFrame { it is TelemetryFrame && it.isDs5Deadman && it.cmdVxMps == 0.6f && it.cmdWzRadS == -0.625f }
+            awaitFrame { it is BridgeStatusFrame && it.lx == -0.5f && it.ry == 1f && it.buttons == BridgeProtocol.BTN_L1 }
+            awaitFrame { it is TelemetryFrame && !it.isDs5Online && !it.isDs5Deadman && it.cmdVxMps == 0f }
+            sim.sendCommand(drive)
+            awaitFrame { it is TelemetryFrame && it.isDs5Deadman }
+            sim.sendCommand(BridgeProtocol.encodeVirtualCmd(2, 0f, 0f, 0f, 0f, 0f, 0f, 0, false, false))
+            awaitFrame { it is TelemetryFrame && !it.isDs5Online && !it.isDs5Deadman && it.cmdWzRadS == 0f }
+        } finally {
+            sim.stop()
+        }
+    }
 
     @Test
     fun floorZeroCommit_matchesFirmwareCommandAndAck() {

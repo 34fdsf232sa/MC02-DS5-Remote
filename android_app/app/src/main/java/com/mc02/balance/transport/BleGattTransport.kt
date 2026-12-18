@@ -18,6 +18,7 @@ import android.os.Handler
 import android.os.Looper
 import android.os.SystemClock
 import android.os.ParcelUuid
+import com.mc02.balance.protocol.BridgeProtocol
 import com.mc02.balance.protocol.StreamFrameParser
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -63,7 +64,11 @@ class BleGattTransport(
         if (Looper.myLooper() == handler.looper) block() else handler.post { block() }
     }
 
-    private data class Write(val bytes: ByteArray, val emergency: Boolean)
+    private data class Write(val bytes: ByteArray, val emergency: Boolean) {
+        val pad = bytes.getOrNull(2)?.toInt() == BridgeProtocol.MSG_CMD_UP
+        val neutral = pad && bytes.size == BridgeProtocol.CMD_FRAME_SIZE &&
+            bytes[18].toInt() and BridgeProtocol.FLAG_BT_CONNECTED == 0
+    }
     private val queue = ArrayDeque<Write>()
     private var descriptor: BluetoothGattDescriptor? = null
     private var inFlight = false
@@ -288,12 +293,17 @@ class BleGattTransport(
         val write = Write(frameBytes.copyOf(), emergency)
         onMain {
             if (session !== gatt || write.bytes.isEmpty()) return@onMain
-            if (emergency) {
-                // Finish an accepted frame (including any MTU fragments), discard unsent normals.
+            var insertAt = -1
+            if (emergency || write.pad) {
+                // Finish any accepted MTU fragments. Never replay a backlog of old stick positions.
                 val started = if (offset > 0 || (inFlight && descriptor == null)) queue.first() else null
-                queue.removeAll { !it.emergency && it !== started }
+                queue.removeAll { it !== started && !it.emergency && !it.neutral && (emergency || it.pad) }
+                if (write.neutral) {
+                    // A close must bypass command pacing and survive the next E-STOP burst packet.
+                    insertAt = queue.indexOfFirst { it !== started && !it.emergency && !it.neutral }
+                }
             }
-            queue.addLast(write)
+            if (insertAt < 0) queue.addLast(write) else queue.add(insertAt, write)
             pump()
         }
     }
@@ -310,7 +320,7 @@ class BleGattTransport(
             }.getOrDefault(false)
         } else {
             val write = queue.firstOrNull() ?: return
-            if (!write.emergency && offset == 0 && SystemClock.uptimeMillis() < nextNormalMs) {
+            if (!write.emergency && !write.pad && offset == 0 && SystemClock.uptimeMillis() < nextNormalMs) {
                 handler.postAtTime(retry, nextNormalMs)
                 return
             }
@@ -320,7 +330,7 @@ class BleGattTransport(
                 BluetoothGattCharacteristic.WRITE_TYPE_DEFAULT
             } else BluetoothGattCharacteristic.WRITE_TYPE_NO_RESPONSE
             runCatching { writeCharacteristicCompat(g, rx, chunk, type) }.getOrDefault(false)
-                .also { if (it && offset == 0) nextNormalMs = SystemClock.uptimeMillis() + 35L }
+                .also { if (it && !write.pad && offset == 0) nextNormalMs = SystemClock.uptimeMillis() + 35L }
         }
         if (accepted) {
             inFlight = true

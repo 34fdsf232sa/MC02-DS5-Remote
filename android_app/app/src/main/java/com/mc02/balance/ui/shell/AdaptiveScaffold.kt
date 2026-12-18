@@ -42,6 +42,7 @@ fun Mc02AdaptiveScaffold(
     currentTab: Int,
     onSelectTab: (Int) -> Unit,
     onEmergencyStop: () -> Unit,
+    onOpenVirtualPad: () -> Unit,
     onDismissAck: () -> Unit,
     content: @Composable (Mc02WidthClass) -> Unit
 ) {
@@ -69,6 +70,7 @@ fun Mc02AdaptiveScaffold(
                             state = state,
                             onEmergencyStop = onEmergencyStop,
                             onDismissAck = onDismissAck,
+                            onOpenVirtualPad = onOpenVirtualPad,
                             compact = false
                         )
                     },
@@ -102,6 +104,7 @@ fun Mc02AdaptiveScaffold(
                         state = state,
                         onEmergencyStop = onEmergencyStop,
                         onDismissAck = onDismissAck,
+                        onOpenVirtualPad = onOpenVirtualPad,
                         compact = true
                     )
                     Row(

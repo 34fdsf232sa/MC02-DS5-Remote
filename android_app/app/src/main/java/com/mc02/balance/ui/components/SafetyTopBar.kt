@@ -67,6 +67,7 @@ import kotlinx.coroutines.delay
 fun SafetyTopBar(
     state: BalanceUiState,
     onEmergencyStop: () -> Unit,
+    onOpenVirtualPad: () -> Unit,
     onDismissAck: () -> Unit = {},
     compact: Boolean = false
 ) {
@@ -118,10 +119,8 @@ fun SafetyTopBar(
                         .exposedMatrix(cols = 6, rows = 1, lineColor = p.matrixLine),
                     verticalAlignment = Alignment.CenterVertically
                 ) {
-                    BrandCell(
-                        live = state.linkConnected,
-                        stale = state.isTelemetryStale,
-                        compact = true,
+                    PadLaunchCell(
+                        onClick = onOpenVirtualPad,
                         modifier = Modifier
                             .weight(1f)
                             .fillMaxHeight()
@@ -193,17 +192,15 @@ fun SafetyTopBar(
                         .fillMaxHeight()
                         .exposedMatrix(cols = 3, rows = 2, lineColor = p.matrixLine)
                 ) {
-                    // Row 1: Brand | Link | Counter
+                    // Row 1: Virtual pad | Link | Counter
                     Row(
                         modifier = Modifier
                             .fillMaxWidth()
                             .height(48.dp),
                         verticalAlignment = Alignment.CenterVertically
                     ) {
-                        BrandCell(
-                            live = state.linkConnected,
-                            stale = state.isTelemetryStale,
-                            compact = false,
+                        PadLaunchCell(
+                            onClick = onOpenVirtualPad,
                             modifier = Modifier
                                 .weight(1f)
                                 .fillMaxHeight()
@@ -305,41 +302,22 @@ fun SafetyTopBar(
 }
 
 @Composable
-private fun BrandCell(
-    live: Boolean,
-    stale: Boolean,
-    compact: Boolean,
-    modifier: Modifier = Modifier
-) {
-    val p = Mc02Theme.palette
-    val beaconColor = if (live && !stale) p.mint else p.ink3
-
-    Column(
-        modifier = modifier.padding(horizontal = 6.dp, vertical = 4.dp),
-        verticalArrangement = Arrangement.Center
+private fun PadLaunchCell(onClick: () -> Unit, modifier: Modifier = Modifier) {
+    val context = LocalContext.current
+    val view = LocalView.current
+    val haptics = LocalHapticFeedback.current
+    Box(
+        modifier.background(Mc02Theme.palette.cobalt)
+            .semantics { contentDescription = "虚拟手柄 PAD" }
+            .clickable(role = Role.Button) {
+                Mc02Haptics.tap(context, view, haptics)
+                onClick()
+            },
+        contentAlignment = Alignment.Center
     ) {
-        Row(
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(5.dp)
-        ) {
-            PixelAsterisk(size = 11.dp, color = beaconColor)
-            Text(
-                text = "MC02",
-                color = p.ink,
-                style = Mc02TextStyles.metricCompact.copy(fontSize = 12.sp, letterSpacing = 0.8.sp),
-                maxLines = 1,
-                softWrap = false
-            )
-        }
-        if (!compact) {
-            Text(
-                text = "轮腿调参台",
-                color = p.ink2,
-                style = Mc02TextStyles.labelUi.copy(fontSize = 10.5.sp),
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis,
-                modifier = Modifier.padding(top = 2.dp)
-            )
+        Column(horizontalAlignment = Alignment.CenterHorizontally) {
+            Text("虚拟手柄", color = Color.White, fontSize = 12.sp, lineHeight = 15.sp, maxLines = 1)
+            Text("PAD", color = Color.White, style = Mc02TextStyles.metricCompact, fontSize = 12.sp)
         }
     }
 }

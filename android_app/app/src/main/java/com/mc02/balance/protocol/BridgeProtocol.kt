@@ -34,7 +34,10 @@ object BridgeProtocol {
     const val MSG_KEYMAP_CFG_DOWN = 0x87
 
     // Fixed frame lengths in bytes
-    const val SIZE_CMD_UP = 22
+    const val CMD_FRAME_SIZE = 22
+    const val SIZE_CMD_UP = CMD_FRAME_SIZE
+    const val FLAG_BT_CONNECTED = 1 shl 0
+    const val FLAG_DEADMAN_EN = 1 shl 1
     const val SIZE_APP_CMD_UP = 28
     const val SIZE_APP_HELLO = 8
     const val SIZE_KEYMAP_CFG = 64
@@ -186,6 +189,22 @@ object BridgeProtocol {
             }
         }
         return crc
+    }
+
+    fun encodeVirtualCmd(
+        seq: Int, lx: Float, ly: Float, rx: Float, ry: Float, l2: Float, r2: Float,
+        buttons: Int, deadman: Boolean, connected: Boolean = true, batteryPct: Int = 100
+    ): ByteArray {
+        fun stick(v: Float) = (v.coerceIn(-1f, 1f) * 512f).roundToInt().coerceIn(-512, 512).toShort()
+        fun trigger(v: Float) = (v.coerceIn(0f, 1f) * 1023f).roundToInt().coerceIn(0, 1023).toShort()
+        val flags = (if (connected) FLAG_BT_CONNECTED else 0) or (if (deadman) FLAG_DEADMAN_EN else 0)
+        val buf = ByteBuffer.allocate(CMD_FRAME_SIZE).order(ByteOrder.LITTLE_ENDIAN)
+        buf.put(SOF0).put(SOF1).put(MSG_CMD_UP.toByte()).put(seq.toByte())
+        buf.putShort(stick(lx)).putShort(stick(ly)).putShort(stick(rx)).putShort(stick(ry))
+        buf.putShort(trigger(l2)).putShort(trigger(r2)).putShort(buttons.toShort())
+        buf.put(flags.toByte()).put((batteryPct.coerceIn(0, 100) * 255 / 100).toByte())
+        buf.putShort(crc16Ccitt(buf.array(), 0, CMD_FRAME_SIZE - 2).toShort())
+        return buf.array()
     }
 
     fun encodeAppHello(seq: Int, subscribeTelemetry: Boolean = true): ByteArray {

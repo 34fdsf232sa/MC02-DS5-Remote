@@ -9,9 +9,11 @@ import android.os.SystemClock
 import androidx.core.content.FileProvider
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
+import com.mc02.balance.keymap.AxisBinding
 import com.mc02.balance.keymap.ConflictSeverity
 import com.mc02.balance.keymap.GamepadProfile
 import com.mc02.balance.keymap.KeymapRepository
+import com.mc02.balance.keymap.PhysicalAxisSource
 import com.mc02.balance.kinematics.ClosedChainLegPose
 import com.mc02.balance.kinematics.WheelLegKinematics
 import com.mc02.balance.protocol.AckFrame
@@ -96,7 +98,23 @@ data class FloorZeroState(
     val lastUpdatedMs: Long = 0L
 )
 
+// Some presets only bind LY and RX. Keep both dimensions of each virtual
+// stick usable, sharing its configured deadzone when the other axis is unbound.
+internal fun GamepadProfile.virtualAxis(source: PhysicalAxisSource): AxisBinding {
+    axes.firstOrNull { it.source == source }?.let { return it }
+    val sibling = when (source) {
+        PhysicalAxisSource.LX -> PhysicalAxisSource.LY
+        PhysicalAxisSource.LY -> PhysicalAxisSource.LX
+        PhysicalAxisSource.RX -> PhysicalAxisSource.RY
+        PhysicalAxisSource.RY -> PhysicalAxisSource.RX
+        else -> error("Expected a stick axis")
+    }
+    return AxisBinding(source, deadzonePct = axes.firstOrNull { it.source == sibling }?.deadzonePct ?: 5, expoPct = 0)
+}
+
 data class BalanceUiState(
+    val virtualPadOpen: Boolean = false,
+    val virtualPadActive: Boolean = false,
     val linkMode: LinkMode = LinkMode.DISCONNECTED,
     val linkConnected: Boolean = false,
     val linkMessage: String = "未连接（支持 Pico 2 W Wi-Fi SoftAP 192.168.4.1 / BLE GATT / 离线仿真）",
@@ -245,7 +263,10 @@ class BalanceViewModel(application: Application) : AndroidViewModel(application)
     override fun onFrameErrors(count: Long) = diagnostics.frameErrors(count)
 
     @Synchronized override fun onConnectionChanged(connected: Boolean, message: String) {
-        if (!connected && _uiState.value.linkConnected) clearDispatchQueue()
+        if (!connected && _uiState.value.linkConnected) {
+            setVirtualPadOpen(false)
+            clearDispatchQueue()
+        }
         diagnostics.connection(_uiState.value.linkMode.name, connected)
         _uiState.update {
             it.copy(
@@ -585,6 +606,7 @@ class BalanceViewModel(application: Application) : AndroidViewModel(application)
     }
 
     @Synchronized private fun disconnectAllInternal() {
+        setVirtualPadOpen(false)
         clearDispatchQueue()
         pendingFloorZeroSeq?.let { finishFloorZeroUnknown(it, "link closed") }
         val wasDemoWpm = _uiState.value.linkMode == LinkMode.DEMO_SIM && !_uiState.value.wpmPollingActive
@@ -688,6 +710,80 @@ class BalanceViewModel(application: Application) : AndroidViewModel(application)
         }
     }
 
+    // ---- Virtual gamepad ----
+
+    private data class PadInput(
+        val lx: Float = 0f, val ly: Float = 0f, val rx: Float = 0f, val ry: Float = 0f,
+        val buttons: Int = 0, val deadman: Boolean = false
+    )
+    private var padInput = PadInput()
+    private var padSeq = 0
+    private var padJob: Job? = null
+    private var pendingTaps = 0
+
+    @Synchronized fun setVirtualPadOpen(open: Boolean) {
+        if (!open) setVirtualPadActive(false)
+        _uiState.update { it.copy(virtualPadOpen = open) }
+    }
+
+    @Synchronized fun setVirtualPadActive(active: Boolean) {
+        val state = _uiState.value
+        if (active == state.virtualPadActive || (active && (!state.virtualPadOpen || !state.linkConnected))) return
+        padJob?.cancel()
+        padJob = null
+        padInput = PadInput()
+        pendingTaps = 0
+        _uiState.update { it.copy(virtualPadActive = active) }
+        if (!active) {
+            sendPadFrame(connected = false)
+            return
+        }
+        padJob = viewModelScope.launch {
+            while (isActive) {
+                synchronized(this@BalanceViewModel) {
+                    if (isActive && _uiState.value.virtualPadActive) sendPadFrame(connected = true)
+                }
+                delay(20L)
+            }
+        }
+    }
+
+    @Synchronized fun updateVirtualPadInput(
+        lx: Float, ly: Float, rx: Float, ry: Float, buttons: Int, deadman: Boolean
+    ) {
+        if (!_uiState.value.virtualPadActive) return
+        val released = padInput.deadman && !deadman
+        // Preserve short action taps for one tick, but never stretch a deadman press.
+        pendingTaps = pendingTaps or (buttons and padInput.buttons.inv() and BridgeProtocol.BTN_L1.inv())
+        padInput = PadInput(lx, ly, rx, ry, buttons, deadman)
+        if (released) {
+            pendingTaps = 0
+            sendPadFrame(connected = true)
+        }
+    }
+
+    private fun sendPadFrame(connected: Boolean) {
+        val input = padInput
+        val profile = activeKeymapProfile.value
+        val frame = BridgeProtocol.encodeVirtualCmd(
+            seq = padSeq++,
+            lx = profile.virtualAxis(PhysicalAxisSource.LX).evaluate(input.lx),
+            ly = profile.virtualAxis(PhysicalAxisSource.LY).evaluate(input.ly),
+            rx = profile.virtualAxis(PhysicalAxisSource.RX).evaluate(input.rx),
+            ry = profile.virtualAxis(PhysicalAxisSource.RY).evaluate(input.ry),
+            l2 = 0f, r2 = 0f, buttons = input.buttons or pendingTaps,
+            deadman = input.deadman, connected = connected
+        )
+        pendingTaps = 0
+        // Streaming samples have no ACK and bypass the 35 ms app-command queue.
+        when (_uiState.value.linkMode) {
+            LinkMode.WIFI_UDP -> wifiTransport.sendCommand(frame)
+            LinkMode.BLE_GATT -> bleTransport.sendCommand(frame)
+            LinkMode.DEMO_SIM -> simTransport.sendCommand(frame)
+            LinkMode.DISCONNECTED -> Unit
+        }
+    }
+
     // ---- Command Dispatch ----
 
     // One drain per link. Space actual dispatches even after a delayed main-loop tick.
@@ -765,6 +861,7 @@ class BalanceViewModel(application: Application) : AndroidViewModel(application)
             emergency = true
         )
         sendStop()
+        setVirtualPadOpen(false)
         commandHandler.postDelayed({ sendStop() }, 15L)
         commandHandler.postDelayed({ sendStop() }, 30L)
         nextDispatchMs = SystemClock.uptimeMillis() + 65L

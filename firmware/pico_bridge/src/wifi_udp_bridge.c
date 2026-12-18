@@ -23,6 +23,7 @@ typedef struct {
 
 static struct udp_pcb* g_udp_pcb = NULL;
 static udp_subscriber_t g_subs[WIFI_MAX_SUBSCRIBERS];
+static wifi_virtual_cmd_cb_t g_on_virtual_cmd = NULL;
 static wifi_app_cmd_cb_t g_on_cmd = NULL;
 static wifi_app_hello_cb_t g_on_hello = NULL;
 static wifi_keymap_cfg_cb_t g_on_keymap = NULL;
@@ -118,6 +119,15 @@ static void on_udp_recv(void* arg, struct udp_pcb* pcb, struct pbuf* p, const ip
     if (g_on_hello != NULL) {
       g_on_hello();
     }
+  } else if (msg_type == DS5_MSG_CMD_UP && copy_len == sizeof(ds5_cmd_frame_t)) {
+    if (addr != NULL) {
+      touch_subscriber(addr, port, now_ms);
+    }
+    ds5_cmd_frame_t cmd;
+    memcpy(&cmd, buf, sizeof(cmd));
+    if (g_on_virtual_cmd != NULL) {
+      g_on_virtual_cmd(&cmd);
+    }
   } else if (msg_type == DS5_MSG_APP_CMD_UP) {
     if (addr != NULL) {
       touch_subscriber(addr, port, now_ms);
@@ -140,9 +150,11 @@ static void on_udp_recv(void* arg, struct udp_pcb* pcb, struct pbuf* p, const ip
 }
 
 bool wifi_udp_bridge_init(const char* ssid, const char* password, wifi_app_cmd_cb_t on_cmd,
-                          wifi_app_hello_cb_t on_hello, wifi_keymap_cfg_cb_t on_keymap) {
+                          wifi_app_hello_cb_t on_hello, wifi_keymap_cfg_cb_t on_keymap,
+                          wifi_virtual_cmd_cb_t on_virtual_cmd) {
   memset(g_subs, 0, sizeof(g_subs));
   g_on_cmd = on_cmd;
+  g_on_virtual_cmd = on_virtual_cmd;
   g_on_hello = on_hello;
   g_on_keymap = on_keymap;
 

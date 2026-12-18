@@ -35,6 +35,17 @@ class DemoSimulatorTransport(
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
     private var simJob: Job? = null
 
+    // null runs the animated demo. Once a pad takes over, silence stays neutral until restart.
+    private data class VirtualInput(
+        val receivedNs: Long = 0, val connected: Boolean = false, val deadman: Boolean = false,
+        val lx: Float = 0f, val ly: Float = 0f, val rx: Float = 0f, val ry: Float = 0f,
+        val l2: Float = 0f, val r2: Float = 0f, val buttons: Int = 0, val battery: Int = 0
+    )
+    private val neutral = VirtualInput()
+    @Volatile private var virtualInput: VirtualInput? = null
+    @Volatile private var maxVx = 1.2f
+    @Volatile private var maxWz = 2.5f
+
     @Volatile
     private var armed = false
     @Volatile
@@ -88,6 +99,7 @@ class DemoSimulatorTransport(
 
     fun start() {
         stop()
+        virtualInput = null
         activeStartMs = 0L
         recoveryActive = false
         listener.onConnectionChanged(true, "离线物理仿真已启动 (50 Hz 闭环轮腿动力学)")
@@ -108,7 +120,11 @@ class DemoSimulatorTransport(
                 }
 
                 val inTimedRun = timedRunEndMs > now
-                val deadman = armed && !inTimedRun && !recoveryActive && ((tSec.toInt() / 4) % 2 == 0)
+                val pad = virtualInput?.let {
+                    if (it.connected && System.nanoTime() - it.receivedNs <= 300_000_000L) it else neutral
+                }
+                val deadman = pad?.deadman ?: (armed && !inTimedRun && !recoveryActive && (tSec.toInt() / 4) % 2 == 0)
+                val driving = armed && deadman && !recoveryActive && !inTimedRun
                 val active = recoveryActive || (armed && (inTimedRun || deadman))
 
                 if (active && !recoveryActive) {
@@ -239,16 +255,16 @@ class DemoSimulatorTransport(
 
                 var sFlags = BridgeProtocol.TLM_STATUS_IMU_ONLINE or
                     BridgeProtocol.TLM_STATUS_HIPS_ONLINE or
-                    BridgeProtocol.TLM_STATUS_WHEELS_ONLINE or
-                    BridgeProtocol.TLM_STATUS_DS5_ONLINE
+                    BridgeProtocol.TLM_STATUS_WHEELS_ONLINE
+                if (pad?.connected != false) sFlags = sFlags or BridgeProtocol.TLM_STATUS_DS5_ONLINE
                 if (armed) sFlags = sFlags or BridgeProtocol.TLM_STATUS_ARMED
                 if (active) sFlags = sFlags or BridgeProtocol.TLM_STATUS_HW_ENABLED
                 if (deadman) sFlags = sFlags or BridgeProtocol.TLM_STATUS_DS5_DEADMAN
                 if (fullModel) sFlags = sFlags or BridgeProtocol.TLM_STATUS_FULL_MODEL
 
                 var cFlags = (((leftEsc - 1) and 0x03) shl BridgeProtocol.TLM_CFG_WL_ESC_SHIFT) or
-                    (((rightEsc - 1) and 0x03) shl BridgeProtocol.TLM_CFG_WR_ESC_SHIFT) or
-                    BridgeProtocol.TLM_CFG_PICO_BT_ONLINE
+                    (((rightEsc - 1) and 0x03) shl BridgeProtocol.TLM_CFG_WR_ESC_SHIFT)
+                if (pad == null) cFlags = cFlags or BridgeProtocol.TLM_CFG_PICO_BT_ONLINE
                 if (pureTorqueMit) cFlags = cFlags or BridgeProtocol.TLM_CFG_PURE_TORQUE
                 if (leftSign < 0) cFlags = cFlags or BridgeProtocol.TLM_CFG_WL_SIGN_NEG
                 if (rightSign < 0) cFlags = cFlags or BridgeProtocol.TLM_CFG_WR_SIGN_NEG
@@ -279,8 +295,18 @@ class DemoSimulatorTransport(
                     tauHipNm = tauHip,
                     dqWheelRadS = dqWheel,
                     tauWheelNm = tauWheel,
-                    cmdVxMps = if (inTimedRun) timedVx else if (active) 0.35f * sin(tSec * 0.8f) else 0f,
-                    cmdWzRadS = if (inTimedRun) timedWz else if (active && chassisMode == ChassisMode.SPIN.id) 2.4f else 0f,
+                    cmdVxMps = when {
+                        inTimedRun -> timedVx
+                        pad != null -> if (driving) pad.ly * maxVx else 0f
+                        active -> 0.35f * sin(tSec * 0.8f)
+                        else -> 0f
+                    },
+                    cmdWzRadS = when {
+                        inTimedRun -> timedWz
+                        pad != null -> if (driving) pad.rx * maxWz else 0f
+                        active && chassisMode == ChassisMode.SPIN.id -> 2.4f
+                        else -> 0f
+                    },
                     cmdDzM = if (inTimedRun) timedDz else if (chassisMode == ChassisMode.CROUCH.id) -0.08f else 0f,
                     torqueScalePct = (torqueScale * 100f).roundToInt(),
                     imuAxisCode = 0,
@@ -289,7 +315,7 @@ class DemoSimulatorTransport(
                     inferMaxUs = if (fullModel) 81 else 73,
                     motorOnlineMask = 0x3F,
                     maxMotorTempC = if (active) 37 else 35,
-                    ds5Battery = 212,
+                    ds5Battery = pad?.battery ?: 212,
                     linkMeta = 1,
                     leftWheelEscId = leftEsc,
                     rightWheelEscId = rightEsc,
@@ -301,7 +327,7 @@ class DemoSimulatorTransport(
                 val nominalL0 = if (chassisMode == ChassisMode.CROUCH.id) 0.275f else 0.362f
                 val l0Left = nominalL0 + 0.016f * sin(tSec * 2.1f)
                 val l0Right = nominalL0 + 0.014f * sin(tSec * 2.1f + 0.12f)
-                val vEst = if (inTimedRun) timedVx else if (active) 0.33f * sin(tSec * 0.8f) else 0.012f * sin(tSec)
+                val vEst = if (pad != null) frame.cmdVxMps else if (inTimedRun) timedVx else if (active) 0.33f * sin(tSec * 0.8f) else 0.012f * sin(tSec)
                 val staggerMm = if (active) abs(3.6f * sin(tSec * 1.4f)) else 1.2f + 0.4f * abs(sin(tSec * 0.6f))
                 val busCurrentA = if (active) {
                     5.4f + 2.1f * abs(sin(tSec * 2.1f)) * torqueScale
@@ -383,9 +409,8 @@ class DemoSimulatorTransport(
 
                 // 10 Hz (every 5 ticks @ 50 Hz) animated raw DS5 input for Live HUD & Press-to-Bind
                 if (seq % 5 == 0) {
-                    var bFlags = BridgeProtocol.BRIDGE_FLAG_BT_CONNECTED or
-                        BridgeProtocol.BRIDGE_FLAG_MC02_ALIVE or
-                        BridgeProtocol.BRIDGE_FLAG_WIFI_AP_UP
+                    var bFlags = BridgeProtocol.BRIDGE_FLAG_MC02_ALIVE or BridgeProtocol.BRIDGE_FLAG_WIFI_AP_UP
+                    if (pad == null) bFlags = bFlags or BridgeProtocol.BRIDGE_FLAG_BT_CONNECTED
                     if (deadman) bFlags = bFlags or BridgeProtocol.BRIDGE_FLAG_DEADMAN_L1
                     if (macLocked) bFlags = bFlags or BridgeProtocol.BRIDGE_FLAG_MAC_LOCKED
 
@@ -406,15 +431,15 @@ class DemoSimulatorTransport(
                             seq = bridgeSeq++ and 0xFF,
                             picoUptimeMs = now - t0,
                             bridgeFlags = bFlags,
-                            ds5Battery = 212,
-                            ds5Mac = "E8:47:3A:91:C2:15",
-                            lx = (0.24f * sin(tSec * 1.1f)).coerceIn(-1f, 1f),
-                            ly = (if (deadman) 0.55f * sin(tSec * 0.8f) else 0.18f * cos(tSec * 0.55f)).coerceIn(-1f, 1f),
-                            rx = (0.36f * cos(tSec * 0.9f)).coerceIn(-1f, 1f),
-                            ry = (0.20f * sin(tSec * 0.7f)).coerceIn(-1f, 1f),
-                            l2 = (0.48f + 0.45f * sin(tSec * 0.65f)).coerceIn(0f, 1f),
-                            r2 = (0.48f + 0.45f * cos(tSec * 0.75f)).coerceIn(0f, 1f),
-                            buttons = ds5Buttons,
+                            ds5Battery = pad?.battery ?: 212,
+                            ds5Mac = if (pad == null) "E8:47:3A:91:C2:15" else "未绑定",
+                            lx = pad?.lx ?: (0.24f * sin(tSec * 1.1f)).coerceIn(-1f, 1f),
+                            ly = pad?.ly ?: (if (deadman) 0.55f * sin(tSec * 0.8f) else 0.18f * cos(tSec * 0.55f)).coerceIn(-1f, 1f),
+                            rx = pad?.rx ?: (0.36f * cos(tSec * 0.9f)).coerceIn(-1f, 1f),
+                            ry = pad?.ry ?: (0.20f * sin(tSec * 0.7f)).coerceIn(-1f, 1f),
+                            l2 = pad?.l2 ?: (0.48f + 0.45f * sin(tSec * 0.65f)).coerceIn(0f, 1f),
+                            r2 = pad?.r2 ?: (0.48f + 0.45f * cos(tSec * 0.75f)).coerceIn(0f, 1f),
+                            buttons = pad?.buttons ?: ds5Buttons,
                             mc02RxFramesLo = seq and 0xFFFF,
                             uartTxFramesLo = (seq * 2) and 0xFFFF
                         )
@@ -430,6 +455,24 @@ class DemoSimulatorTransport(
     fun sendCommand(raw: ByteArray) {
         if (raw.size < 3 || raw[0] != BridgeProtocol.SOF0 || raw[1] != BridgeProtocol.SOF1) return
         val msgType = raw[2].toInt() and 0xFF
+
+        if (msgType == BridgeProtocol.MSG_CMD_UP) {
+            if (raw.size != BridgeProtocol.CMD_FRAME_SIZE) return
+            val buf = ByteBuffer.wrap(raw).order(ByteOrder.LITTLE_ENDIAN)
+            fun u16(index: Int) = buf.getShort(index).toInt() and 0xFFFF
+            if (u16(20) != BridgeProtocol.crc16Ccitt(raw, 0, 20)) return
+            val flags = raw[18].toInt()
+            virtualInput = VirtualInput(
+                receivedNs = System.nanoTime(),
+                connected = flags and BridgeProtocol.FLAG_BT_CONNECTED != 0,
+                deadman = flags and BridgeProtocol.FLAG_DEADMAN_EN != 0,
+                lx = buf.getShort(4) / 512f, ly = buf.getShort(6) / 512f,
+                rx = buf.getShort(8) / 512f, ry = buf.getShort(10) / 512f,
+                l2 = u16(12) / 1023f, r2 = u16(14) / 1023f,
+                buttons = u16(16), battery = raw[19].toInt() and 0xFF
+            )
+            return
+        }
 
         if (msgType == BridgeProtocol.MSG_KEYMAP_CFG_UP) {
             if (raw.size < BridgeProtocol.SIZE_KEYMAP_CFG) return
@@ -567,6 +610,8 @@ class DemoSimulatorTransport(
                 AckFrame(seq, cmdId, BridgeProtocol.ACK_OK, intArrayOf((torqueScale * 100f).roundToInt(), 0, 0, 0), 0L)
             }
             BridgeProtocol.ACT_SET_TELEOP_LIMITS -> {
+                maxVx = argF32[0]
+                maxWz = argF32[1]
                 AckFrame(seq, cmdId, BridgeProtocol.ACK_OK, IntArray(4), 0L)
             }
             BridgeProtocol.ACT_ARM_TELEOP -> {

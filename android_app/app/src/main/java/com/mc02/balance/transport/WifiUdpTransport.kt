@@ -49,6 +49,8 @@ class WifiUdpTransport(
     private var networkCallback: ConnectivityManager.NetworkCallback? = null
 
     private val helloSeq = AtomicInteger(0)
+    private val padGeneration = AtomicInteger(0)
+    private val padSendLock = Any()
     private val receivedAnyPacket = AtomicBoolean(false)
 
     fun start(host: String = BridgeProtocol.DEFAULT_WIFI_HOST, port: Int = BridgeProtocol.DEFAULT_UDP_PORT) {
@@ -160,11 +162,20 @@ class WifiUdpTransport(
     }
 
     fun sendCommand(frameBytes: ByteArray) {
+        val udp = socket ?: return
+        val addr = targetAddress ?: return
+        val packet = DatagramPacket(frameBytes, frameBytes.size, addr, targetPort)
+        val generation = if (frameBytes.getOrNull(2)?.toInt() == BridgeProtocol.MSG_CMD_UP) {
+            padGeneration.incrementAndGet()
+        } else null
         scope.launch {
-            val udp = socket ?: return@launch
-            val addr = targetAddress ?: return@launch
             runCatching {
-                udp.send(DatagramPacket(frameBytes, frameBytes.size, addr, targetPort))
+                if (generation == null) {
+                    udp.send(packet)
+                } else synchronized(padSendLock) {
+                    // A delayed worker must never send older input after a newer neutral.
+                    if (generation == padGeneration.get()) udp.send(packet)
+                }
             }
         }
     }

@@ -11,12 +11,14 @@
 extern "C" {
 #endif
 
+typedef void (*ble_virtual_cmd_cb_t)(const ds5_cmd_frame_t* cmd);
 typedef void (*ble_app_cmd_cb_t)(const ds5_app_cmd_frame_t* cmd);
 typedef void (*ble_keymap_cfg_cb_t)(const ds5_keymap_frame_t* cfg);
 
 // 在 BTstack 已启动后初始化 BLE Peripheral (Nordic UART Service 6E400001-...) 并开启广播。
 void ble_gatt_bridge_init(const char* device_name, ble_app_cmd_cb_t on_cmd,
-                          ble_keymap_cfg_cb_t on_keymap);
+                          ble_keymap_cfg_cb_t on_keymap,
+                          ble_virtual_cmd_cb_t on_virtual_cmd);
 
 bool ble_gatt_bridge_is_connected(void);
 
