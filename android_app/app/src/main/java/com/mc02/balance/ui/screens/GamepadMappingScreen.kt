@@ -985,32 +985,32 @@ private fun DualSenseSchematicPanel(
                 color = p.ink3,
                 style = Mc02TextStyles.microLabel
             )
-            LabeledAxisFader(
+            AxisParamFader(
                 label = "左摇杆死区 LEFT STICK (LX/LY)",
                 valueText = "${leftDzPct}%",
                 value = draftLeftDz,
-                valueRange = 0f..40f,
                 referenceValue = leftStickBindingDz.toFloat(),
+                range = 0f..40f,
+                tickLabels = listOf("0%", "10", "20", "30", "40%"),
                 accent = p.cobaltInk,
-                majorDivisions = 8,
-                onValueChange = { draftLeftDz = it },
-                onValueChangeFinished = {
+                onChange = { draftLeftDz = it },
+                onFinished = {
                     val committed = draftLeftDz.roundToInt().coerceIn(0, 40)
                     if (committed != leftStickBindingDz) {
                         onSetStickDeadzone(false, committed)
                     }
                 }
             )
-            LabeledAxisFader(
+            AxisParamFader(
                 label = "右摇杆死区 RIGHT STICK (RX/RY)",
                 valueText = "${rightDzPct}%",
                 value = draftRightDz,
-                valueRange = 0f..40f,
                 referenceValue = rightStickBindingDz.toFloat(),
+                range = 0f..40f,
+                tickLabels = listOf("0%", "10", "20", "30", "40%"),
                 accent = p.mintInk,
-                majorDivisions = 8,
-                onValueChange = { draftRightDz = it },
-                onValueChangeFinished = {
+                onChange = { draftRightDz = it },
+                onFinished = {
                     val committed = draftRightDz.roundToInt().coerceIn(0, 40)
                     if (committed != rightStickBindingDz) {
                         onSetStickDeadzone(true, committed)
