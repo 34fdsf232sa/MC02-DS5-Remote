@@ -268,7 +268,6 @@ fun GamepadMappingScreen(
             prof.copy(axes = updated)
         }
     }
-    }
     val onCommitAxis: (Int, AxisBinding) -> Unit = { axisIdx, updated ->
         applyProfileMutation { prof ->
             val nextAxes = prof.axes.toMutableList()
