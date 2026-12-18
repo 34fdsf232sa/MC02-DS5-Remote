@@ -83,7 +83,8 @@ object StandupGuideChecks {
 
     fun evaluate(
         realLink: Boolean, fresh: Boolean, postConfirmFrame: Boolean, t: TelemetryFrame
-    ): List<GuideCheck> = listOf(
+    ): List<GuideCheck> {
+        val observed = listOf(
         GuideCheck("实车连接", realLink, "仅实时 Wi-Fi / BLE 实车数据"),
         GuideCheck("确认后新数据", fresh && postConfirmFrame, "操作员确认后收到的新鲜 0x82"),
         GuideCheck("完全失能", !t.isArmed && !t.isHwEnabled && !t.isDs5Deadman && t.rlMode == 0, "Disabled、ARMED=0、HW=0、L1 松开"),
@@ -98,6 +99,12 @@ object StandupGuideChecks {
         GuideCheck("低速及三轮 MIT", null, "需固件连续控制采样验证，手机遥测帧或在线掩码无法证明"),
         GuideCheck("固件最终启动检查", null, "当前无完整只读预检凭证，保持未验证")
     )
+        if (realLink && fresh && t.attitudeValid && t.isImuOnline && t.areHipsOnline) return observed
+        return observed.mapIndexed { index, check ->
+            if (index < 2 || check.passed == null) check
+            else check.copy(passed = null, detail = "等待新鲜有效实车反馈")
+        }
+    }
 }
 
 /** Request ownership is local to a connection generation, one outstanding operation per command. */

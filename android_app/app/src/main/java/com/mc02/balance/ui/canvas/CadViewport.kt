@@ -40,7 +40,7 @@ internal class CadViewport(context: Context) : GLSurfaceView(context) {
         )
         val angles = FloatArray(16)
         row.copyInto(angles, 0, 8, 22)
-        scene.frame = Frame(root, angles, 90f, 0f, 1.7f, chassisOnly = true)
+        scene.frame = Frame(root, angles, 90f, 0f, 1.25f, chassisOnly = true)
         requestRender()
     }
 

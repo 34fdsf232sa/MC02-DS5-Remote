@@ -44,7 +44,7 @@ fun StandupGuideDialog(state: BalanceUiState, viewModel: BalanceViewModel) {
                 if (live && state.leftLegPose.valid && state.rightLegPose.valid) {
                     AndroidView(factory = { CadViewport(it) }, modifier = Modifier.fillMaxWidth().height(170.dp),
                         update = { it.submit(state.telemetry.copy(dqWheelRadS = FloatArray(2)), state.leftLegPose, state.rightLegPose,
-                            0L, 90f, 0f, 1.7f, chassisOnly = true) },
+                            0L, 90f, 0f, 1.25f, chassisOnly = true) },
                         onRelease = { it.onPause() })
                     for (side in 0..1) {
                         val i = side*2

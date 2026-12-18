@@ -103,4 +103,10 @@ class StandupGuideTest {
         assertFalse(isGuideCalibrationWrite(request, ack.copy(detailU32 = 1)))
         assertFalse(isGuideCalibrationWrite(request, ack.copy(reservedU32 = 1)))
     }
+
+    @Test fun offlineDefaultsCannotPassPhysicalChecks() {
+        val checks = StandupGuideChecks.evaluate(false, false, false, TelemetryFrame())
+        assertFalse(checks.any { it.passed == true })
+        assertTrue(checks.drop(2).all { it.passed == null })
+    }
 }
