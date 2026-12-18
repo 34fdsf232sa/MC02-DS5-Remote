@@ -1,0 +1,56 @@
+name: Build Pico 2 W v3.1.1 firmware
+
+on:
+  push:
+    branches: [build/pico2w-v3.1.1]
+
+permissions:
+  contents: read
+
+jobs:
+  pico2w:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - name: Checkout release source
+        uses: actions/checkout@v4
+        with:
+          ref: 315daaabb98d7d6daf9eb029524625db27aed7cd
+      - name: Install ARM GCC and build tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends gcc-arm-none-eabi libnewlib-arm-none-eabi libstdc++-arm-none-eabi-newlib ninja-build
+          arm-none-eabi-gcc --version
+      - name: Fetch pinned SDK and Bluepad32
+        run: |
+          git clone --depth 1 --branch 2.3.1 --recurse-submodules --shallow-submodules https://github.com/raspberrypi/pico-sdk.git "$RUNNER_TEMP/pico-sdk"
+          git clone --depth 1 --branch 5.0.0-beta1 --recurse-submodules --shallow-submodules https://github.com/ricardoquesada/bluepad32.git "$RUNNER_TEMP/bluepad32"
+          echo "PICO_SDK_PATH=$RUNNER_TEMP/pico-sdk" >> "$GITHUB_ENV"
+          echo "BLUEPAD32_ROOT=$RUNNER_TEMP/bluepad32" >> "$GITHUB_ENV"
+          git -C "$RUNNER_TEMP/pico-sdk" rev-parse HEAD
+          git -C "$RUNNER_TEMP/bluepad32" rev-parse HEAD
+          git -C "$RUNNER_TEMP/bluepad32/external/btstack" rev-parse HEAD
+      - name: Configure and compile RP2350 ARM firmware
+        run: |
+          cmake -S firmware/pico_bridge -B build-pico2w -G Ninja -DPICO_BOARD=pico2_w -DCMAKE_BUILD_TYPE=Release
+          cmake --build build-pico2w --parallel 4
+          arm-none-eabi-size build-pico2w/mc02_ds5_pico_bridge.elf
+      - name: Package UF2 and build provenance
+        run: |
+          mkdir -p dist
+          cp build-pico2w/mc02_ds5_pico_bridge.uf2 dist/MC02-Pico2W-Bridge-v3.1.1.uf2
+          {
+            echo "Source: $(git rev-parse HEAD)"
+            echo "Board: pico2_w"
+            echo "Pico SDK: $(git -C "$PICO_SDK_PATH" rev-parse HEAD)"
+            echo "Bluepad32: $(git -C "$BLUEPAD32_ROOT" rev-parse HEAD)"
+            echo "BTstack: $(git -C "$BLUEPAD32_ROOT/external/btstack" rev-parse HEAD)"
+            arm-none-eabi-gcc --version | head -1
+            arm-none-eabi-size build-pico2w/mc02_ds5_pico_bridge.elf
+          } > dist/Pico2W-BUILD.txt
+          (cd dist && sha256sum *.uf2 > Pico2W-SHA256SUMS.txt)
+      - uses: actions/upload-artifact@v4
+        with:
+          name: MC02-Pico2W-Bridge-v3.1.1
+          path: dist/
+          if-no-files-found: error
