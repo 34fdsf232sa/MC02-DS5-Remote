@@ -41,7 +41,8 @@ object StandupGuideFlow {
                 t.qHipRad.indices.any { !t.qHipRad[it].isFinite() || abs(t.qHipRad[it]-guide.confirmedHips[it]) > 0.02f } ||
                 t.upInBody.size != guide.confirmedUp.size ||
                 t.upInBody.indices.any { !t.upInBody[it].isFinite() || abs(t.upInBody[it]-guide.confirmedUp[it]) > 0.01f })
-        val invalid = !realLink || !fresh || changed || !t.attitudeValid || t.rlFault != 0 || t.isArmed || t.isHwEnabled || t.isDs5Deadman
+        val invalid = !realLink || !fresh || changed || !t.attitudeValid || !t.isImuOnline ||
+            !t.areHipsOnline || t.rlMode != 0 || t.rlFault != 0 || t.isArmed || t.isHwEnabled || t.isDs5Deadman
         val next = if (invalid && guide.confirmedAtMs != null) guide.copy(
             stage = GuideStage.PLACEMENT, supported = false, peopleClear = false, tipProtected = false,
             confirmedAtMs = null, notice = "连接、数据、姿态或配置已变化，请重新确认"
@@ -123,8 +124,8 @@ class GuideRequestTracker {
     }
 
     fun take(ack: AckFrame, generation: Long, nowMs: Long): Pending? {
-        expire(nowMs)
         val p = pending ?: return null
+        if (nowMs < p.sentMs || nowMs - p.sentMs >= 6000L) return null
         if (p.seq != ack.seq || p.cmd != ack.cmdId || p.generation != generation) return null
         pending = null
         return p

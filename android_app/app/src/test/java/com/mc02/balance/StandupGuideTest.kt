@@ -55,7 +55,10 @@ class StandupGuideTest {
             StandupGuideFlow.observe(g,true,true,21,1,"p3",live()),
             StandupGuideFlow.observe(g,true,true,21,1,"p2",live().copy(rlFault = 7)),
             StandupGuideFlow.observe(g,true,true,21,1,"p2",live().copy(qHipRad = floatArrayOf(-.32f,.55f,-.35f,.55f))),
-            StandupGuideFlow.observe(g,true,true,21,1,"p2",live().copy(attitudeValid = false))
+            StandupGuideFlow.observe(g,true,true,21,1,"p2",live().copy(attitudeValid = false)),
+            StandupGuideFlow.observe(g,true,true,21,1,"p2",live().copy(rlMode = 3)),
+            StandupGuideFlow.observe(g,true,true,21,1,"p2",live().copy(statusFlags = 0)),
+            StandupGuideFlow.observe(g,true,true,21,1,"p2",live().copy(qHipRad = floatArrayOf(Float.NaN,.55f,-.35f,.55f)))
         )
         for (change in changes) {
             assertNull(change.confirmedAtMs)
@@ -108,5 +111,32 @@ class StandupGuideTest {
         val checks = StandupGuideChecks.evaluate(false, false, false, TelemetryFrame())
         assertFalse(checks.any { it.passed == true })
         assertTrue(checks.drop(2).all { it.passed == null })
+    }
+
+    @Test fun milliRadianRoundingSamplesPreserveLocalEstimateAndFirmwareRejection() {
+        val rows = checkNotNull(javaClass.classLoader?.getResourceAsStream("telemetry_rounding.csv"))
+            .bufferedReader().use { it.readLines().drop(1) }
+        for (line in rows) {
+            val cells = line.split(',')
+            val hips = FloatArray(4) { cells[it + 1].toFloat() * .001f }
+            val localPass = geometry(hips, cells[5].toFloat()).all { it.passed == true }
+            assertEquals(cells[0], cells[8] == "True", localPass)
+            if (cells[0] == "edge_0.8604") {
+                assertTrue(localPass)
+                assertEquals("False", cells[9])
+                val rejection = AckFrame(42, BridgeProtocol.ACT_ARM_TELEOP, 4, intArrayOf(10, 0, 0, 0), 0)
+                assertTrue(startAckOutcome(rejection).contains("START_FOLD"))
+            }
+        }
+    }
+
+    @Test fun expiredAckLeavesTimeoutOwnerIntactUntilCleanup() {
+        val tracker = GuideRequestTracker()
+        val ack = AckFrame(43, 0x14, 0, intArrayOf(0, 0, 0, 0), 0)
+        assertTrue(tracker.begin(43, 0x14, 3, 1, 100))
+        assertNull(tracker.take(ack, 1, 6100))
+        assertEquals(43, tracker.pending?.seq)
+        tracker.cancel()
+        assertNull(tracker.pending)
     }
 }
