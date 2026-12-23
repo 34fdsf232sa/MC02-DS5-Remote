@@ -43,7 +43,7 @@ class StandupGuideTest {
         val next = StandupGuideFlow.observe(g,true,true,21,1,"p2",live())
         assertTrue(next.appPassed)
         assertFalse(next.allVerified)
-        assertEquals(3, next.checks.count { it.passed == null })
+        assertEquals(1, next.checks.count { it.passed == null })
     }
 
     @Test fun lossFaultDeviceConfigurationAndPoseChangesRevokeConfirmation() {

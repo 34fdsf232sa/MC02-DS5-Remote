@@ -75,6 +75,8 @@ object BridgeProtocol {
     const val ACT_TRIGGER_RECOVERY = 0x10
     const val ACT_SET_CHASSIS_MODE = 0x11
     const val ACT_ZERO_HIPS_FLOOR = 0x12
+    const val ACT_STAND_PREFLIGHT = 0x17
+    const val STAND_PREFLIGHT_V1_P2 = 0x5102
     const val ACT_ZERO_HIPS_MEASURED = 0x14
 
     const val ZERO_FLOOR_OP_CHECK = 0
@@ -346,6 +348,7 @@ object BridgeProtocol {
         ACT_PICO_FORGET_BT_KEYS -> "清除 Pico 蓝牙配对密钥"
         ACT_PICO_ENTER_BOOTSEL -> "触发 Pico 2 W 进入 BOOTSEL"
         ACT_PICO_GET_KEYMAP -> "读取 Pico 当前键位配置"
+        ACT_STAND_PREFLIGHT -> "P2 只读起身预检"
         else -> "指令 0x${cmdId.toString(16).uppercase()}"
     }
 

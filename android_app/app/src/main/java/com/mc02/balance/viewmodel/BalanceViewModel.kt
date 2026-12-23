@@ -182,18 +182,64 @@ class BalanceViewModel(application: Application) : AndroidViewModel(application)
     private var guideConfigRevision = 0L
     private val measuredZeroRequests = GuideRequestTracker()
     private val startRequests = GuideRequestTracker()
+    private val preflightRequests = StandPreflightRequests()
+    private val preflightRandom = java.security.SecureRandom()
+    private enum class PreflightPurpose { NONE, GUIDE, MENU, START }
+    private var preflightPurpose = PreflightPurpose.NONE
+    private var pendingStartCommand: ByteArray? = null
 
     private fun guideConfig(state: BalanceUiState): String =
         "$guideConfigRevision/${state.telemetry.configFlags}/${state.telemetry.torqueScalePct}/" +
             "${state.activeStandupMode}/${state.selectedGroundProfile}/${state.telemetry.imuAxisCode}"
 
-    private fun refreshStandupGuide() {
+    @Synchronized private fun refreshStandupGuide() {
         _uiState.update { state -> state.copy(standupGuide = StandupGuideFlow.observe(
             state.standupGuide,
             state.linkMode == LinkMode.WIFI_UDP || state.linkMode == LinkMode.BLE_GATT,
             BusMonitor.fresh(state.linkConnected, state.lastTelemetryRxMs, SystemClock.elapsedRealtime()),
-            state.rxTelemetryCount, connectionGeneration, guideConfig(state), state.telemetry
+            state.rxTelemetryCount, connectionGeneration, guideConfig(state), state.telemetry,
+            SystemClock.elapsedRealtime()
         )) }
+        val state = _uiState.value
+        val guide = state.standupGuide
+        if (guide.stage == GuideStage.VERIFY && guide.confirmedAtMs != null &&
+            guide.preflight == null && state.rxTelemetryCount > guide.telemetryBaseline &&
+            guide.appPassed && preflightPurpose == PreflightPurpose.NONE
+        ) {
+            requestStandPreflight(PreflightPurpose.GUIDE)
+        }
+    }
+
+    @Synchronized private fun requestStandPreflight(purpose: PreflightPurpose): Boolean {
+        val state = _uiState.value
+        val guide = state.standupGuide
+        if (guide.confirmedAtMs == null || guide.stage == GuideStage.CLOSED ||
+            !guide.appPassed || state.rxTelemetryCount <= guide.telemetryBaseline) {
+            return false
+        }
+        preflightRequests.cancel()
+        val now = SystemClock.elapsedRealtime()
+        val nonce = generatePreflightNonce()
+        val request = preflightRequests.begin(
+            cmdSeq.getAndIncrement(), nonce, now, connectionGeneration, guide.confirmedAtMs
+        ) ?: return false
+        preflightPurpose = purpose
+        transmit(request)
+        return true
+    }
+
+    private fun generatePreflightNonce(): Long {
+        var nonce: Long
+        do {
+            nonce = preflightRandom.nextInt().toLong() and 0xFFFFFFFFL
+        } while (nonce == 0L)
+        return nonce
+    }
+
+    private fun clearPreflightState() {
+        preflightRequests.cancel()
+        preflightPurpose = PreflightPurpose.NONE
+        pendingStartCommand = null
     }
 
     @Synchronized fun openStandupGuide() {
@@ -203,29 +249,34 @@ class BalanceViewModel(application: Application) : AndroidViewModel(application)
     }
 
     @Synchronized fun closeStandupGuide() {
+        clearPreflightState()
         _uiState.update { it.copy(standupGuide = StandupGuideState()) }
     }
 
     @Synchronized fun setGuideConfirmation(supported: Boolean, peopleClear: Boolean, tipProtected: Boolean) {
         _uiState.update { it.copy(standupGuide = it.standupGuide.copy(
             stage = GuideStage.PLACEMENT, supported = supported, peopleClear = peopleClear,
-            tipProtected = tipProtected, confirmedAtMs = null
+            tipProtected = tipProtected, confirmedAtMs = null, preflight = null, preflightConfigVersion = null
         )) }
         refreshStandupGuide()
     }
 
     @Synchronized fun confirmGuidePlacement() {
+        clearPreflightState()
         _uiState.update { it.copy(standupGuide = StandupGuideFlow.confirm(
             it.standupGuide, it.rxTelemetryCount, connectionGeneration, guideConfig(it),
             SystemClock.elapsedRealtime(), it.telemetry
         )) }
         refreshStandupGuide()
+        requestStandPreflight(PreflightPurpose.GUIDE)
     }
 
     @Synchronized fun enterGuideMenu() {
         refreshStandupGuide()
-        _uiState.update { if (it.standupGuide.confirmedAtMs != null && it.standupGuide.allVerified)
-            it.copy(standupGuide = it.standupGuide.copy(stage = GuideStage.MENU)) else it }
+        val state = _uiState.value
+        if (state.standupGuide.confirmedAtMs == null || !state.standupGuide.appPassed) return
+        _uiState.update { it.copy(standupGuide = it.standupGuide.copy(preflight = null)) }
+        requestStandPreflight(PreflightPurpose.MENU)
     }
 
     @Synchronized fun verticalHipCalibration(apply: Boolean) {
@@ -321,6 +372,7 @@ class BalanceViewModel(application: Application) : AndroidViewModel(application)
         val s = _uiState.value
         if (!s.linkConnected) {
             if (updateHz) rxWindowCount.set(0)
+            refreshStandupGuide()
             return
         }
         val fresh = BusMonitor.fresh(true, s.lastTelemetryRxMs, android.os.SystemClock.elapsedRealtime())
@@ -346,9 +398,21 @@ class BalanceViewModel(application: Application) : AndroidViewModel(application)
         _uiState.update { it.copy(linkMessage = message) }
     }
 
-    override fun onFrameErrors(count: Long) = diagnostics.frameErrors(count)
+    @Synchronized override fun onFrameErrors(count: Long) {
+        diagnostics.frameErrors(count)
+        clearPreflightState()
+        _uiState.update { state ->
+            if (state.standupGuide.stage == GuideStage.CLOSED) state else state.copy(
+                standupGuide = state.standupGuide.copy(stage = GuideStage.PLACEMENT,
+                    supported = false, peopleClear = false, tipProtected = false,
+                    confirmedAtMs = null, preflight = null, checks = emptyList(),
+                    notice = "收到校验错误帧，请重新确认与预检"))
+        }
+        refreshStandupGuide()
+    }
 
     @Synchronized override fun onConnectionChanged(connected: Boolean, message: String) {
+        clearPreflightState()
         connectionGeneration++
         measuredZeroRequests.cancel()
         startRequests.cancel()
@@ -379,6 +443,7 @@ class BalanceViewModel(application: Application) : AndroidViewModel(application)
             is TelemetryFrame -> {
                 if (_uiState.value.lastTelemetryRxMs != null && frame.uptimeMs < _uiState.value.telemetry.uptimeMs) {
                     connectionGeneration++
+                    clearPreflightState()
                     measuredZeroRequests.cancel()
                     startRequests.cancel()
                 }
@@ -560,6 +625,40 @@ class BalanceViewModel(application: Application) : AndroidViewModel(application)
     }
 
     private fun handleAckFrame(ack: AckFrame) {
+        if (ack.cmdId == BridgeProtocol.ACT_STAND_PREFLIGHT) {
+            val state = _uiState.value
+            val purpose = preflightPurpose
+            val result = preflightRequests.take(
+                ack, SystemClock.elapsedRealtime(), connectionGeneration,
+                state.standupGuide.confirmedAtMs
+            ) ?: return
+            _uiState.update {
+                it.copy(standupGuide = StandupGuideFlow.acceptPreflight(it.standupGuide, result))
+            }
+            preflightPurpose = PreflightPurpose.NONE
+            when {
+                purpose == PreflightPurpose.MENU && result.passed -> {
+                    refreshStandupGuide()
+                    _uiState.update {
+                        it.copy(standupGuide = StandupGuideFlow.enterMenu(
+                            it.standupGuide, SystemClock.elapsedRealtime()
+                        ))
+                    }
+                }
+                purpose == PreflightPurpose.START && result.passed -> {
+                    val command = pendingStartCommand
+                    pendingStartCommand = null
+                    refreshStandupGuide()
+                    if (command != null &&
+                        StandupGuideFlow.canStart(_uiState.value.standupGuide, SystemClock.elapsedRealtime())
+                    ) {
+                        transmit(command, preflightBypass = true)
+                    }
+                }
+                else -> pendingStartCommand = null
+            }
+            return
+        }
         if (ack.cmdId == BridgeProtocol.ACT_ZERO_HIPS_MEASURED) {
             val request = measuredZeroRequests.take(ack, connectionGeneration, SystemClock.elapsedRealtime()) ?: return
             val wrote = isGuideCalibrationWrite(request, ack)
@@ -605,7 +704,7 @@ class BalanceViewModel(application: Application) : AndroidViewModel(application)
                 else -> "[$cmdLabel] $statusMsg"
             }
         } else {
-            "[$cmdLabel] 失败: $statusMsg"
+            startAckOutcome(ack).ifEmpty { "[$cmdLabel] 失败: $statusMsg" }
         }
 
         _uiState.update { prev ->
@@ -730,6 +829,8 @@ class BalanceViewModel(application: Application) : AndroidViewModel(application)
     }
 
     @Synchronized private fun disconnectAllInternal() {
+        clearPreflightState()
+        connectionGeneration++
         setVirtualPadOpen(false)
         clearDispatchQueue()
         pendingFloorZeroSeq?.let { finishFloorZeroUnknown(it, "link closed") }
@@ -936,18 +1037,31 @@ class BalanceViewModel(application: Application) : AndroidViewModel(application)
         if (pendingCommands.isNotEmpty()) commandHandler.postAtTime(drain, nextDispatchMs)
     }
 
-    private fun transmit(bytes: ByteArray, emergency: Boolean = false) {
+    private fun transmit(
+        bytes: ByteArray,
+        emergency: Boolean = false,
+        preflightBypass: Boolean = false
+    ) {
         val start = bytes.size == BridgeProtocol.SIZE_APP_CMD_UP &&
             (bytes[4].toInt() == BridgeProtocol.ACT_TIMED_RUN ||
                 bytes[4].toInt() == BridgeProtocol.ACT_ARM_TELEOP && bytes[5].toInt() != 0)
-        if (start) {
-            refreshStandupGuide()
+        if (start && !preflightBypass) {
             val state = _uiState.value
-            if (state.standupGuide.stage != GuideStage.MENU || !state.standupGuide.allVerified) {
+            if (state.standupGuide.stage == GuideStage.CLOSED || state.standupGuide.confirmedAtMs == null) {
                 openStandupGuide()
                 return
             }
-            if (!startRequests.begin(bytes[3].toInt() and 255, bytes[4].toInt() and 255, bytes[5].toInt(), connectionGeneration, SystemClock.elapsedRealtime())) return
+            pendingStartCommand = bytes.copyOf()
+            _uiState.update { it.copy(standupGuide = it.standupGuide.copy(preflight = null)) }
+            if (!requestStandPreflight(PreflightPurpose.START)) {
+                pendingStartCommand = null
+                refreshStandupGuide()
+            }
+            return
+        }
+        if (start) {
+            if (!startRequests.begin(bytes[3].toInt() and 255, bytes[4].toInt() and 255,
+                    bytes[5].toInt(), connectionGeneration, SystemClock.elapsedRealtime())) return
             closeStandupGuide()
         }
         diagnostics.request(bytes, _uiState.value.linkMode.name)
@@ -975,7 +1089,8 @@ class BalanceViewModel(application: Application) : AndroidViewModel(application)
         argF32: FloatArray = FloatArray(3)
     ) {
         val start = cmdId == BridgeProtocol.ACT_TIMED_RUN || cmdId == BridgeProtocol.ACT_ARM_TELEOP && argU8 != 0
-        if (start && (_uiState.value.standupGuide.stage != GuideStage.MENU || !_uiState.value.standupGuide.allVerified)) {
+        if (start) refreshStandupGuide()
+        if (start && _uiState.value.standupGuide.stage == GuideStage.CLOSED) {
             openStandupGuide()
             return
         }

@@ -7,7 +7,7 @@ import kotlin.math.abs
 
 enum class GuideStage { CLOSED, PLACEMENT, VERIFY, MENU }
 
-data class GuideCheck(val label: String, val passed: Boolean?, val detail: String)
+data class GuideCheck(val label: String, val passed: Boolean?, val detail: String, val firmware: Boolean = false)
 
 data class StandupGuideState(
     val stage: GuideStage = GuideStage.CLOSED,
@@ -22,17 +22,19 @@ data class StandupGuideState(
     val commandOutcome: String = "",
     val confirmedHips: List<Float> = emptyList(),
     val confirmedUp: List<Float> = emptyList(),
-    val configSignature: String = ""
+    val configSignature: String = "",
+    val preflight: StandPreflightEvidence? = null,
+    val preflightConfigVersion: Long? = null
 ) {
     val confirmed get() = supported && peopleClear && tipProtected
-    val appPassed get() = checks.isNotEmpty() && checks.filter { it.passed != null }.all { it.passed == true }
+    val appPassed get() = checks.isNotEmpty() && checks.filter { !it.firmware }.all { it.passed == true }
     val allVerified get() = checks.isNotEmpty() && checks.all { it.passed == true }
 }
 
 object StandupGuideFlow {
     fun observe(
         guide: StandupGuideState, realLink: Boolean, fresh: Boolean,
-        count: Long, generation: Long, config: String, t: TelemetryFrame
+        count: Long, generation: Long, config: String, t: TelemetryFrame, nowMs: Long = 0L
     ): StandupGuideState {
         if (guide.stage == GuideStage.CLOSED) return guide
         val changed = guide.confirmedAtMs != null && (
@@ -41,14 +43,29 @@ object StandupGuideFlow {
                 t.qHipRad.indices.any { !t.qHipRad[it].isFinite() || abs(t.qHipRad[it]-guide.confirmedHips[it]) > 0.02f } ||
                 t.upInBody.size != guide.confirmedUp.size ||
                 t.upInBody.indices.any { !t.upInBody[it].isFinite() || abs(t.upInBody[it]-guide.confirmedUp[it]) > 0.01f })
-        val invalid = !realLink || !fresh || changed || !t.attitudeValid || !t.isImuOnline ||
+        val physicalChecks = StandupGuideChecks.evaluate(realLink, fresh, true, t)
+        val physicalInvalid = physicalChecks.any { it.passed == false }
+        val invalid = physicalInvalid || !realLink || !fresh || changed || !t.attitudeValid || !t.isImuOnline ||
             !t.areHipsOnline || t.rlMode != 0 || t.rlFault != 0 || t.isArmed || t.isHwEnabled || t.isDs5Deadman
         val next = if (invalid && guide.confirmedAtMs != null) guide.copy(
             stage = GuideStage.PLACEMENT, supported = false, peopleClear = false, tipProtected = false,
-            confirmedAtMs = null, notice = "连接、数据、姿态或配置已变化，请重新确认"
+            confirmedAtMs = null, preflight = null, preflightConfigVersion = null,
+            notice = "连接、数据、姿态或配置已变化，请重新确认"
         ) else guide
         val post = next.confirmedAtMs != null && count > next.telemetryBaseline
-        return next.copy(checks = StandupGuideChecks.evaluate(realLink, fresh, post, t))
+        val valid = next.preflight?.valid(nowMs, generation, next.confirmedAtMs) == true
+        val firmware = GuideCheck("固件只读预检 V1 P2",
+            if (valid) true else next.preflight?.takeIf { !it.passed }?.let { false },
+            if (valid) next.preflight!!.detail + "，配置版本 " + next.preflightConfigVersion
+            else next.preflight?.takeIf { !it.passed }?.detail ?: "等待确认后的 0x17 预检，有效期从请求发出起 500 ms",
+            firmware = true)
+        val checks = StandupGuideChecks.evaluate(realLink, fresh, post, t) + firmware
+        return next.copy(
+            stage = if (next.stage == GuideStage.MENU && !checks.all { it.passed == true }) GuideStage.VERIFY else next.stage,
+            checks = checks,
+            notice = if (next.preflight?.passed == true && !valid)
+                "只读预检已过期，等待新的固件预检结果" else next.notice,
+            preflight = next.preflight?.takeUnless { it.passed && !valid })
     }
 
     fun confirm(guide: StandupGuideState, count: Long, generation: Long, config: String, nowMs: Long, t: TelemetryFrame): StandupGuideState {
@@ -56,8 +73,32 @@ object StandupGuideFlow {
         return guide.copy(stage = GuideStage.VERIFY, confirmedAtMs = nowMs, telemetryBaseline = count,
             connectionGeneration = generation, configSignature = config,
             confirmedHips = t.qHipRad.toList(), confirmedUp = t.upInBody.toList(),
-            notice = "等待确认后新实车数据", checks = emptyList())
+            notice = "等待确认后新实车数据", checks = emptyList(), preflight = null, preflightConfigVersion = null)
     }
+
+    fun acceptPreflight(guide: StandupGuideState, evidence: StandPreflightEvidence): StandupGuideState {
+        if (guide.confirmedAtMs != evidence.confirmationMs || guide.connectionGeneration != evidence.generation ||
+            guide.stage == GuideStage.CLOSED) return guide
+        if (evidence.configVersion != null && guide.preflightConfigVersion != null &&
+            evidence.configVersion != guide.preflightConfigVersion) {
+            return guide.copy(stage = GuideStage.PLACEMENT, supported = false, peopleClear = false,
+                tipProtected = false, confirmedAtMs = null, preflight = null, preflightConfigVersion = null,
+                checks = emptyList(), notice = "固件配置版本已变化，请重新确认摆放")
+        }
+        return guide.copy(preflight = evidence,
+            preflightConfigVersion = evidence.configVersion ?: guide.preflightConfigVersion,
+            stage = if (!evidence.passed) GuideStage.VERIFY else guide.stage,
+            notice = if (evidence.passed) "只读预检通过，启动仍需独立操作与固件最终检查" else evidence.detail)
+    }
+
+    fun enterMenu(guide: StandupGuideState, nowMs: Long): StandupGuideState =
+        if (guide.confirmedAtMs != null && guide.allVerified &&
+            guide.preflight?.valid(nowMs, guide.connectionGeneration, guide.confirmedAtMs) == true) guide.copy(stage = GuideStage.MENU) else guide
+
+    fun canStart(guide: StandupGuideState, nowMs: Long): Boolean =
+        guide.stage == GuideStage.MENU && guide.confirmedAtMs != null && guide.allVerified &&
+            guide.preflight?.valid(nowMs, guide.connectionGeneration, guide.confirmedAtMs) == true
+
 }
 
 /** P2 Headless 0 N static limits. Unknown firmware evidence stays unknown. */
@@ -94,12 +135,9 @@ object StandupGuideChecks {
         GuideCheck("遥测低速", t.gyroRadS.size == 3 && t.gyroRadS.all { it.isFinite() } &&
             t.gyroRadS.sumOf { it.toDouble()*it } <= 0.40*0.40 &&
             t.dqWheelRadS.size == 2 && t.dqWheelRadS.all { it.isFinite() && abs(it) <= 3.00f },
-            "陀螺范数 ≤ 0.40 rad/s、轮速绝对值 ≤ 3.00 rad/s；髋速与采样连续性待固件验证")
-    ) + geometry(t.qHipRad, t.upInBody.getOrElse(2) { Float.NaN }) + listOf(
-        GuideCheck("固件及配置身份", null, "现协议缺固件哈希、启动批次、零偏来源与模型权重身份"),
-        GuideCheck("低速及三轮 MIT", null, "需固件连续控制采样验证，手机遥测帧或在线掩码无法证明"),
-        GuideCheck("固件最终启动检查", null, "当前无完整只读预检凭证，保持未验证")
-    )
+            "陀螺范数 ≤ 0.40 rad/s、轮速绝对值 ≤ 3.00 rad/s；髋速与采样连续性见下方固件预检")
+    ) + geometry(t.qHipRad, t.upInBody.getOrElse(2) { Float.NaN })
+
         if (realLink && fresh && t.attitudeValid && t.isImuOnline && t.areHipsOnline) return observed
         return observed.mapIndexed { index, check ->
             if (index < 2 || check.passed == null) check

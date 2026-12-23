@@ -84,6 +84,13 @@ enum {
   DS5_ACT_SET_CHASSIS_MODE = 0x11,     // [RESERVED / FUTURE] arg_u8: 0=Follow, 1=Spin, 2=Independent, 3=Crouch（rl-v6.3 MCU 暂未实现）
   DS5_ACT_ZERO_HIPS_FLOOR = 0x12,      // arg_u8 = ZERO_FLOOR_OP_*，arg_i16 / arg_f32 全零
 
+  // Read-only P2 preflight V1. arg_u8=1, i16[0..1]=nonce low/high signed bit patterns.
+  // Nonzero nonce; i16[2..3] and all f32 bytes zero. No drive/config side effects.
+  // ACK: result[0]=RlFault, result[1]=0x5102, result[2..3]=config_version low/high,
+  // detail=nonce, reserved=0. Only status=0/fault=0 is a successful snapshot.
+  // Snapshot expires 500 ms after request dispatch; actual start checks remain independent.
+  DS5_ACT_STAND_PREFLIGHT = 0x17,
+
   // Pico 2 W 本地处理的桥接管理命令 (0x20..0x2F)
   DS5_ACT_PICO_RUMBLE_LED_TEST = 0x20, // arg_i16 = [r, g, b, rumble]，测试当前配对手柄灯条与震动
   DS5_ACT_PICO_LOCK_DS5_MAC = 0x21,    // arg_u8: 1=绑定当前已连接 DS5 MAC 白名单, 0=解除白名单绑定

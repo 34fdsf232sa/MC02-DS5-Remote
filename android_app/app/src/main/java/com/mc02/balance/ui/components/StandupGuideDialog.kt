@@ -80,7 +80,7 @@ fun StandupGuideDialog(state: BalanceUiState, viewModel: BalanceViewModel) {
                     Text("${when (check.passed) { true -> "通过"; false -> "待调整"; null -> "未验证" }} · ${check.label}\n${check.detail}",
                         color = if (check.passed == true) p.mintInk else p.amberInk, style = Mc02TextStyles.bodyUi)
                 }
-                Text("App 展示可观测条件。固件三轮 MIT、低速、配置身份和最终启动授权仍需独立证据。", color = p.ink2, style = Mc02TextStyles.bodyUi)
+                Text("App 核对遥测，0x17 核对 P2 配置、低速与三轮 MIT。预检从请求发出起有效 500 ms，启动时固件会再次检查。", color = p.ink2, style = Mc02TextStyles.bodyUi)
                 PrimaryKey("进入下一步菜单", viewModel::enterGuideMenu,
                     enabled = guide.confirmedAtMs != null && guide.allVerified, modifier = Modifier.fillMaxWidth())
                 if (guide.stage == GuideStage.MENU) {
