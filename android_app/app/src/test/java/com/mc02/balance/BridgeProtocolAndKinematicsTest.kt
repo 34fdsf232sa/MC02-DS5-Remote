@@ -567,4 +567,101 @@ class BridgeProtocolAndKinematicsTest {
         assertEquals(ChassisMode.SPIN, ChassisMode.fromId(1))
         assertEquals(ChassisMode.FOLLOW, ChassisMode.fromId(42))
     }
+
+    @Test
+    fun hipDiagClearAndIdlePoll_encodeCommandsAndDecodeAcks() {
+        fun buildAck(seq: Int, cmdId: Int, status: Int, result: IntArray, detail: Int = 0): ByteArray {
+            val bb = ByteBuffer.allocate(BridgeProtocol.SIZE_ACK_DOWN).order(ByteOrder.LITTLE_ENDIAN)
+            bb.put(BridgeProtocol.SOF0)
+            bb.put(BridgeProtocol.SOF1)
+            bb.put(BridgeProtocol.MSG_ACK_DOWN.toByte())
+            bb.put((seq and 0xFF).toByte())
+            bb.put((cmdId and 0xFF).toByte())
+            bb.put((status and 0xFF).toByte())
+            for (i in 0 until 4) bb.putShort((if (i < result.size) result[i] else 0).toShort())
+            bb.putInt(detail)
+            bb.putInt(0)
+            val raw = bb.array()
+            val crc = BridgeProtocol.crc16Ccitt(raw, 0, BridgeProtocol.SIZE_ACK_DOWN - 2)
+            bb.putShort(BridgeProtocol.SIZE_ACK_DOWN - 2, crc.toShort())
+            return raw
+        }
+
+        // Verify locked constants and sync metadata
+        assertEquals(0x13, BridgeProtocol.ACT_READ_HIP_DIAG)
+        assertEquals(0x14, BridgeProtocol.ACT_ZERO_HIPS_MEASURED)
+        assertEquals(0x15, BridgeProtocol.ACT_CLEAR_HIP_ERROR)
+        assertEquals(0x16, BridgeProtocol.ACT_SET_IDLE_HIP_POLL)
+        assertEquals("v6.3 bus-isolation · aabaf7a · v3b best", BridgeProtocol.FIRMWARE_SYNC_TAG)
+        assertEquals("FDCAN1 · 4×Mi Hips (ID2..5 / 0x006)", BridgeProtocol.BUS_FDCAN1_SUMMARY)
+        assertEquals(
+            "FDCAN2 · 2×M3508 (0x202/0x204) + M2006 ID5 (0x205/0x1FF)",
+            BridgeProtocol.BUS_FDCAN2_SUMMARY
+        )
+
+        // Verify 0x13 / 0x15 / 0x16 command encodings (length, operands, zero padding, CRC)
+        val diagCmd = BridgeProtocol.encodeAction(seq = 10, cmdId = BridgeProtocol.ACT_READ_HIP_DIAG, argU8 = 8)
+        val clearCmd = BridgeProtocol.encodeAction(seq = 11, cmdId = BridgeProtocol.ACT_CLEAR_HIP_ERROR, argU8 = 2)
+        val pollCmd = BridgeProtocol.encodeAppCommand(
+            seq = 12,
+            cmdId = BridgeProtocol.ACT_SET_IDLE_HIP_POLL,
+            argU8 = 0x0F,
+            argI16 = intArrayOf(5000, 20, 0, 0)
+        )
+
+        listOf(diagCmd to 0x13, clearCmd to 0x15, pollCmd to 0x16).forEachIndexed { idx, (bytes, expectedCmd) ->
+            assertEquals(BridgeProtocol.SIZE_APP_CMD_UP, bytes.size)
+            val bb = ByteBuffer.wrap(bytes).order(ByteOrder.LITTLE_ENDIAN)
+            assertEquals(BridgeProtocol.SOF0, bb.get(0))
+            assertEquals(BridgeProtocol.SOF1, bb.get(1))
+            assertEquals(BridgeProtocol.MSG_APP_CMD_UP, bb.get(2).toInt() and 0xFF)
+            assertEquals(10 + idx, bb.get(3).toInt() and 0xFF)
+            assertEquals(expectedCmd, bb.get(4).toInt() and 0xFF)
+            val wireCrc = bb.getShort(BridgeProtocol.SIZE_APP_CMD_UP - 2).toInt() and 0xFFFF
+            assertEquals(BridgeProtocol.crc16Ccitt(bytes, 0, BridgeProtocol.SIZE_APP_CMD_UP - 2), wireCrc)
+        }
+        assertEquals(8, diagCmd[5].toInt() and 0xFF)
+        assertEquals(2, clearCmd[5].toInt() and 0xFF)
+        val pollBuf = ByteBuffer.wrap(pollCmd).order(ByteOrder.LITTLE_ENDIAN)
+        assertEquals(0x0F, pollBuf.get(5).toInt() and 0xFF)
+        assertEquals(5000, pollBuf.getShort(6).toInt())
+        assertEquals(20, pollBuf.getShort(8).toInt())
+        assertEquals(0, pollBuf.getShort(10).toInt())
+        assertEquals(0, pollBuf.getShort(12).toInt())
+
+        // Verify labels
+        assertEquals("读取髋关节/CAN 诊断", BridgeProtocol.cmdName(BridgeProtocol.ACT_READ_HIP_DIAG))
+        assertEquals("实测/竖直小腿髋关节归零", BridgeProtocol.actionLabel(BridgeProtocol.ACT_ZERO_HIPS_MEASURED))
+        assertEquals("清除单髋电机故障 (MIT 0xFB)", BridgeProtocol.cmdName(BridgeProtocol.ACT_CLEAR_HIP_ERROR))
+        assertEquals("设置失能髋关节轮询租约", BridgeProtocol.actionLabel(BridgeProtocol.ACT_SET_IDLE_HIP_POLL))
+
+        // Verify ACK wire decode and formatted status messages
+        val diagOk = requireNotNull(BridgeProtocol.decodeAck(buildAck(10, 0x13, BridgeProtocol.ACK_OK, intArrayOf(0, 0, 0, 0))))
+        assertTrue(diagOk.isOk)
+        assertTrue(diagOk.statusMessage.contains("0x85"))
+
+        val diagBad = requireNotNull(BridgeProtocol.decodeAck(buildAck(10, 0x13, BridgeProtocol.ACK_ERR_INVALID_ARG, intArrayOf())))
+        assertFalse(diagBad.isOk)
+        assertTrue(diagBad.statusMessage.contains("0..60"))
+
+        val clearOk = requireNotNull(BridgeProtocol.decodeAck(buildAck(11, 0x15, BridgeProtocol.ACK_OK, intArrayOf(2, 4, 1, 0))))
+        assertTrue(clearOk.isOk)
+        assertTrue(clearOk.statusMessage.contains("RF"))
+        assertTrue(clearOk.statusMessage.contains("ID4"))
+        assertTrue(clearOk.statusMessage.contains("FDCAN1"))
+
+        val clearArmed = requireNotNull(BridgeProtocol.decodeAck(buildAck(11, 0x15, BridgeProtocol.ACK_ERR_ARMED, intArrayOf())))
+        assertFalse(clearArmed.isOk)
+        assertTrue(clearArmed.statusMessage.contains("0xFB"))
+
+        val pollOk = requireNotNull(BridgeProtocol.decodeAck(buildAck(12, 0x16, BridgeProtocol.ACK_OK, intArrayOf(0x0F, 5000, 20, 0))))
+        assertTrue(pollOk.isOk)
+        assertTrue(pollOk.statusMessage.contains("mask=0xF"))
+        assertTrue(pollOk.statusMessage.contains("5000ms"))
+        assertTrue(pollOk.statusMessage.contains("20ms"))
+
+        val pollBad = requireNotNull(BridgeProtocol.decodeAck(buildAck(12, 0x16, BridgeProtocol.ACK_ERR_INVALID_ARG, intArrayOf())))
+        assertFalse(pollBad.isOk)
+        assertTrue(pollBad.statusMessage.contains("duration"))
+    }
 }

@@ -83,6 +83,10 @@ enum {
   DS5_ACT_TRIGGER_RECOVERY = 0x10,     // [RESERVED / FUTURE] arg_u8: 1=触发 360 自扶正, 0=取消（rl-v6.3 MCU 暂未实现）
   DS5_ACT_SET_CHASSIS_MODE = 0x11,     // [RESERVED / FUTURE] arg_u8: 0=Follow, 1=Spin, 2=Independent, 3=Crouch（rl-v6.3 MCU 暂未实现）
   DS5_ACT_ZERO_HIPS_FLOOR = 0x12,      // arg_u8 = ZERO_FLOOR_OP_*，arg_i16 / arg_f32 全零
+  DS5_ACT_READ_HIP_DIAG = 0x13,        // 0..3 hips, 4..7 raw, 8..34 CAN, 35..38 heartbeat, 39..56 clear-TX/errors/queues, 57..60 SETUP count/time/raw-count；其余参数全零
+  DS5_ACT_ZERO_HIPS_MEASURED = 0x14,   // arg_u8: 0/1 实测预览/应用 [Lx,Lz,Rx,Rz]mm; 2/3 竖直小腿预览/应用 (i16 全零), f32 全零；仅 RAM 偏移
+  DS5_ACT_CLEAR_HIP_ERROR = 0x15,      // arg_u8: LF/LR/RF/RR 索引 0..3（仅失能态）；排队标准 MIT 0xFB 清错，其余参数全零
+  DS5_ACT_SET_IDLE_HIP_POLL = 0x16,    // 失能态诊断轮询租约：arg_u8=mask(0..15), i16[0]=duration(1..30000ms), i16[1]=interval(8..1000ms), 其余全零；到期/停机恢复默认
 
   // Read-only P2 preflight V1. arg_u8=1, i16[0..1]=nonce low/high signed bit patterns.
   // Nonzero nonce; i16[2..3] and all f32 bytes zero. No drive/config side effects.

@@ -75,9 +75,17 @@ object BridgeProtocol {
     const val ACT_TRIGGER_RECOVERY = 0x10
     const val ACT_SET_CHASSIS_MODE = 0x11
     const val ACT_ZERO_HIPS_FLOOR = 0x12
+    const val ACT_READ_HIP_DIAG = 0x13
+    const val ACT_ZERO_HIPS_MEASURED = 0x14
+    const val ACT_CLEAR_HIP_ERROR = 0x15
+    const val ACT_SET_IDLE_HIP_POLL = 0x16
     const val ACT_STAND_PREFLIGHT = 0x17
     const val STAND_PREFLIGHT_V1_P2 = 0x5102
-    const val ACT_ZERO_HIPS_MEASURED = 0x14
+
+    // Firmware & CAN bus isolation sync metadata (MC02-Infantry feat/rl-v6.3-deploy)
+    const val FIRMWARE_SYNC_TAG = "v6.3 bus-isolation · aabaf7a · v3b best"
+    const val BUS_FDCAN1_SUMMARY = "FDCAN1 · 4×Mi Hips (ID2..5 / 0x006)"
+    const val BUS_FDCAN2_SUMMARY = "FDCAN2 · 2×M3508 (0x202/0x204) + M2006 ID5 (0x205/0x1FF)"
 
     const val ZERO_FLOOR_OP_CHECK = 0
     const val ZERO_FLOOR_OP_COMMIT = 1
@@ -321,6 +329,51 @@ object BridgeProtocol {
         else -> "未知应答状态 ($status)"
     }
 
+    fun formatCommandAckMessage(
+        cmdId: Int,
+        status: Int,
+        resultI16: IntArray = IntArray(4),
+        detailU32: Long = 0L
+    ): String {
+        if (cmdId == ACT_ZERO_HIPS_FLOOR && status != ACK_OK) {
+            return floorZeroDetailReasons(detailU32).firstOrNull() ?: ackStatusMessage(status)
+        }
+        if (status != ACK_OK) return when (cmdId) {
+            ACT_READ_HIP_DIAG -> when (status) {
+                ACK_ERR_INVALID_ARG -> "诊断索引或附加参数非法（索引须为 0..60，其余参数全零）"
+                ACK_ERR_UNSUPPORTED -> "控制器忙，无法获取诊断快照"
+                else -> ackStatusMessage(status, detailU32)
+            }
+            ACT_CLEAR_HIP_ERROR -> when (status) {
+                ACK_ERR_ARMED -> "底盘未完全失能或忙，拒绝排队 MIT 0xFB 清错"
+                ACK_ERR_INVALID_ARG -> "髋关节索引非法（须为 0..3，其余参数全零）"
+                else -> ackStatusMessage(status, detailU32)
+            }
+            ACT_SET_IDLE_HIP_POLL -> when (status) {
+                ACK_ERR_ARMED -> "底盘未完全失能或忙，拒绝开启诊断轮询租约"
+                ACK_ERR_INVALID_ARG -> "轮询租约参数越界（mask 0..15, duration 1..30000ms, interval 8..1000ms）"
+                else -> ackStatusMessage(status, detailU32)
+            }
+            else -> ackStatusMessage(status, detailU32)
+        }
+        return when (cmdId) {
+            ACT_READ_HIP_DIAG -> "诊断快照已读取（通过 0x85 终端流返回）"
+            ACT_CLEAR_HIP_ERROR -> if (resultI16.size >= 3 && resultI16[2] > 0) {
+                val hipIdx = resultI16[0]
+                val hipName = HIP_NAMES.getOrNull(hipIdx)?.substringBefore(' ') ?: "HIP#$hipIdx"
+                "已排队 MIT 0xFB 清错：$hipName (ID${resultI16[1]}, FDCAN${resultI16[2]})"
+            } else {
+                "已排队 MIT 0xFB 单髋清错"
+            }
+            ACT_SET_IDLE_HIP_POLL -> if (resultI16.size >= 3 && resultI16[1] > 0) {
+                "诊断轮询租约已启动：mask=0x${(resultI16[0] and 0x0F).toString(16).uppercase()}, ${resultI16[1]}ms @ ${resultI16[2]}ms"
+            } else {
+                "诊断轮询租约已更新"
+            }
+            else -> ackStatusMessage(status, detailU32)
+        }
+    }
+
     fun actionLabel(cmdId: Int): String = cmdName(cmdId)
 
     @Suppress("DEPRECATION")
@@ -343,6 +396,10 @@ object BridgeProtocol {
         ACT_TRIGGER_RECOVERY -> "触发 360° 倒地自扶正"
         ACT_SET_CHASSIS_MODE -> "切换底盘运动模态"
         ACT_ZERO_HIPS_FLOOR -> "平地髋关节归零"
+        ACT_READ_HIP_DIAG -> "读取髋关节/CAN 诊断"
+        ACT_ZERO_HIPS_MEASURED -> "实测/竖直小腿髋关节归零"
+        ACT_CLEAR_HIP_ERROR -> "清除单髋电机故障 (MIT 0xFB)"
+        ACT_SET_IDLE_HIP_POLL -> "设置失能髋关节轮询租约"
         ACT_PICO_RUMBLE_LED_TEST -> "手柄灯条与震动测试"
         ACT_PICO_LOCK_DS5_MAC -> "手柄蓝牙 MAC 白名单绑定"
         ACT_PICO_FORGET_BT_KEYS -> "清除 Pico 蓝牙配对密钥"
@@ -810,12 +867,7 @@ data class AckFrame(
 
     // Floor diagnostics are a bitmap, even where bits overlap the 0x0C / 0x0D subcodes.
     val statusMessage: String
-        get() = if (cmdId == BridgeProtocol.ACT_ZERO_HIPS_FLOOR && !isOk) {
-            BridgeProtocol.floorZeroDetailReasons(detailU32).firstOrNull()
-                ?: BridgeProtocol.ackStatusMessage(status)
-        } else {
-            BridgeProtocol.ackStatusMessage(status, detailU32)
-        }
+        get() = BridgeProtocol.formatCommandAckMessage(cmdId, status, resultI16, detailU32)
 }
 
 data class BridgeStatusFrame(

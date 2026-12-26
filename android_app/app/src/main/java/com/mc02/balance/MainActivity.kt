@@ -67,7 +67,7 @@ class MainActivity : ComponentActivity() {
             KeepScreenOnEffect(keepOn = state.linkConnected)
 
             Mc02BalanceTheme(mode = themeMode) {
-                Mc02CompanionApp(viewModel = viewModel)
+                Mc02CompanionApp(viewModel = viewModel, themeMode = themeMode)
             }
         }
     }
@@ -90,13 +90,13 @@ private fun KeepScreenOnEffect(keepOn: Boolean) {
 }
 
 @Composable
-private fun Mc02CompanionApp(viewModel: BalanceViewModel) {
+private fun Mc02CompanionApp(viewModel: BalanceViewModel, themeMode: Mc02ThemeMode) {
     val state by viewModel.uiState.collectAsState()
     var currentTab by rememberSaveable { mutableIntStateOf(0) }
     val safeTab = currentTab.coerceIn(0, NAV_TABS.lastIndex)
 
     if (state.virtualPadOpen) {
-        VirtualGamepadOverlay(state, viewModel)
+        VirtualGamepadOverlay(state, viewModel, themeMode = themeMode)
     }
     StandupGuideDialog(state, viewModel)
 

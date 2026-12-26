@@ -32,12 +32,17 @@ import androidx.lifecycle.compose.LocalLifecycleOwner
 import com.mc02.balance.keymap.GamepadProfile
 import com.mc02.balance.keymap.PhysicalAxisSource
 import com.mc02.balance.protocol.BridgeProtocol
+import com.mc02.balance.protocol.StandupPhase
 import com.mc02.balance.transport.LinkMode
 import com.mc02.balance.ui.theme.Mc02BalanceTheme
+import com.mc02.balance.ui.theme.Mc02Dimens
+import com.mc02.balance.ui.theme.Mc02TextStyles
 import com.mc02.balance.ui.theme.Mc02Theme
+import com.mc02.balance.ui.theme.Mc02ThemeMode
 import com.mc02.balance.viewmodel.BalanceUiState
 import com.mc02.balance.viewmodel.BalanceViewModel
 import com.mc02.balance.viewmodel.virtualAxis
+import java.util.Locale
 
 // Pointer handlers share one live state so simultaneous changes never overwrite another finger.
 private class PadTouches(private val viewModel: BalanceViewModel) {
@@ -55,7 +60,11 @@ private class PadTouches(private val viewModel: BalanceViewModel) {
 }
 
 @Composable
-fun VirtualGamepadOverlay(state: BalanceUiState, viewModel: BalanceViewModel) {
+fun VirtualGamepadOverlay(
+    state: BalanceUiState,
+    viewModel: BalanceViewModel,
+    themeMode: Mc02ThemeMode = Mc02ThemeMode.VOID
+) {
     val lifecycle = LocalLifecycleOwner.current.lifecycle
     val physical = state.linkMode != LinkMode.DEMO_SIM && state.bridgeStatus.isBtConnected
     val available = state.linkConnected && !physical
@@ -79,7 +88,7 @@ fun VirtualGamepadOverlay(state: BalanceUiState, viewModel: BalanceViewModel) {
         onDismissRequest = close,
         properties = DialogProperties(usePlatformDefaultWidth = false, dismissOnClickOutside = false)
     ) {
-        Mc02BalanceTheme {
+        Mc02BalanceTheme(mode = themeMode) {
             val p = Mc02Theme.palette
             BoxWithConstraints(Modifier.fillMaxSize().background(p.bg).safeDrawingPadding().padding(6.dp)) {
                 val wide = maxWidth >= 560.dp && maxWidth > maxHeight
@@ -142,24 +151,63 @@ fun VirtualGamepadOverlay(state: BalanceUiState, viewModel: BalanceViewModel) {
 private fun PadReadout(state: BalanceUiState, modifier: Modifier) {
     val p = Mc02Theme.palette
     val t = state.telemetry
-    val link = when {
-        !state.linkConnected -> "OFF"
-        state.isTelemetryStale -> "STALE"
-        state.linkMode == LinkMode.DEMO_SIM -> "SIM"
-        state.linkMode == LinkMode.WIFI_UDP -> "UDP"
-        else -> "BLE"
+    val hasFault = t.rlMode == 3 || t.rlFault != 0
+    val linkKind = when {
+        !state.linkConnected -> LinkKind.OFFLINE
+        state.linkMode == LinkMode.WIFI_UDP -> LinkKind.UDP
+        state.linkMode == LinkMode.BLE_GATT -> LinkKind.BLE
+        state.linkMode == LinkMode.DEMO_SIM -> LinkKind.SIM
+        else -> LinkKind.OFFLINE
     }
-    Row(modifier, horizontalArrangement = Arrangement.SpaceEvenly) {
-        @Composable fun metric(name: String, value: String, color: Color = p.ink) {
-            Column(horizontalAlignment = Alignment.CenterHorizontally) {
-                Text(name, color = p.ink2, fontSize = 10.sp, lineHeight = 13.sp, maxLines = 1)
-                Text(value, color = color, fontSize = 15.sp, lineHeight = 19.sp, fontWeight = FontWeight.Bold)
-            }
+    val stateKind = when {
+        hasFault -> StateKind.FAULT
+        state.activeStandupPhase == StandupPhase.RECOVERY -> StateKind.RECOVERY
+        t.isArmed && t.rlMode == 2 -> StateKind.ACTIVE
+        t.isArmed && t.rlMode == 1 -> StateKind.SOFT
+        t.isArmed -> StateKind.ARMED
+        else -> StateKind.LOCKED
+    }
+    Row(
+        modifier = modifier
+            .background(p.surfaceRaised)
+            .exposedMatrix(cols = 4, rows = 1, lineColor = p.matrixLine, drawOuterBorder = true),
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        MatrixCell(
+            label = "V",
+            value = String.format(Locale.ROOT, "%.2f", t.cmdVxMps),
+            unit = "m/s",
+            valueStyle = Mc02TextStyles.metricValue,
+            modifier = Modifier.weight(1f)
+        )
+        MatrixCell(
+            label = "WZ",
+            value = String.format(Locale.ROOT, "%.2f", t.cmdWzRadS),
+            unit = "rad/s",
+            valueStyle = Mc02TextStyles.metricValue,
+            modifier = Modifier.weight(1f)
+        )
+        MatrixCell(
+            label = "PITCH",
+            value = String.format(Locale.ROOT, "%+.1f", t.pitchDeg),
+            unit = "°",
+            valueStyle = Mc02TextStyles.metricValue,
+            modifier = Modifier.weight(1f)
+        )
+        Column(
+            modifier = Modifier
+                .weight(1f)
+                .padding(horizontal = 2.dp, vertical = 4.dp),
+            verticalArrangement = Arrangement.spacedBy(3.dp),
+            horizontalAlignment = Alignment.CenterHorizontally
+        ) {
+            LinkStatusBlock(
+                kind = linkKind,
+                hz = state.telemetryHz,
+                stale = state.isTelemetryStale
+            )
+            MachineStateBlock(kind = stateKind)
         }
-        metric("V m/s", "%.2f".format(t.cmdVxMps))
-        metric("WZ rad/s", "%.2f".format(t.cmdWzRadS))
-        metric("PITCH", "%.1f°".format(t.pitchDeg))
-        metric("LINK", link, if (state.hasFreshTelemetry) p.mint else p.amber)
     }
 }
 
@@ -267,6 +315,7 @@ private fun StickWell(
     val y = profile.virtualAxis(if (left) PhysicalAxisSource.LY else PhysicalAxisSource.RY)
     val value = if (left) touches.left else touches.right
     val accent = if (!active) p.ink3 else if (left) p.mint else p.cobaltInk
+    val fidColor = if (active) accent else p.matrixStrong
     fun setStick(position: Offset) {
         if (left) touches.left = position else touches.right = position
         touches.publish()
@@ -277,24 +326,73 @@ private fun StickWell(
                 .trackFinger(active, { position, _ -> setStick(position) }, { setStick(Offset.Zero) })
         ) {
             val axes = if (left) "LX / LY" else "RX / RY"
-            Text(
-                "$axes   DZ ${x.deadzonePct}/${y.deadzonePct}%", Modifier.padding(6.dp),
-                color = p.ink2, fontSize = 10.sp, maxLines = 1
-            )
             Canvas(Modifier.matchParentSize()) {
+                // 8.dp faint matrix grid
+                val gridStep = 8.dp.toPx().coerceAtLeast(4f)
+                var gx = gridStep
+                while (gx < size.width) {
+                    drawLine(p.matrixFaint, Offset(gx, 0f), Offset(gx, size.height), strokeWidth = 1f)
+                    gx += gridStep
+                }
+                var gy = gridStep
+                while (gy < size.height) {
+                    drawLine(p.matrixFaint, Offset(0f, gy), Offset(size.width, gy), strokeWidth = 1f)
+                    gy += gridStep
+                }
+
+                // Crosshair datum lines
                 val c = center
                 val dz = Offset(c.x * x.deadzonePct / 100f, c.y * y.deadzonePct / 100f)
                 val dash = PathEffect.dashPathEffect(floatArrayOf(3.dp.toPx(), 2.dp.toPx()))
                 drawLine(p.matrixStrong, Offset(0f, c.y), Offset(size.width, c.y), 1.dp.toPx())
                 drawLine(p.matrixStrong, Offset(c.x, 0f), Offset(c.x, size.height), 1.dp.toPx())
+
+                // Dashed amber deadzone rectangle
                 drawRect(
                     p.amber, c - dz, Size(dz.x * 2, dz.y * 2),
                     style = Stroke(width = 1.dp.toPx(), pathEffect = dash)
                 )
+
+                // Vector & rectangular cursor cap
                 val tip = c + Offset(value.x * c.x, -value.y * c.y)
                 drawLine(accent, c, tip, 2.dp.toPx())
                 val half = 6.dp.toPx()
                 drawRect(accent, tip - Offset(half, half), Size(half * 2, half * 2))
+
+                // 4x4.dp corner fiducial squares
+                val sq = Mc02Dimens.Fiducial.toPx()
+                val inset = 2.dp.toPx()
+                val fsz = Size(sq, sq)
+                drawRect(fidColor, Offset(inset, inset), fsz)
+                drawRect(fidColor, Offset(size.width - inset - sq, inset), fsz)
+                drawRect(fidColor, Offset(inset, size.height - inset - sq), fsz)
+                drawRect(fidColor, Offset(size.width - inset - sq, size.height - inset - sq), fsz)
+            }
+            Text(
+                "$axes   DZ ${x.deadzonePct}/${y.deadzonePct}%",
+                Modifier.align(Alignment.TopStart).padding(8.dp),
+                color = p.ink2,
+                style = Mc02TextStyles.microLabel,
+                maxLines = 1
+            )
+            Row(
+                Modifier.align(Alignment.BottomCenter).fillMaxWidth().padding(horizontal = 8.dp, vertical = 6.dp),
+                horizontalArrangement = Arrangement.SpaceBetween
+            ) {
+                Text(
+                    String.format(Locale.ROOT, "X %+.2f", value.x),
+                    color = if (active) p.ink else p.ink3,
+                    style = Mc02TextStyles.metricCompact,
+                    maxLines = 1,
+                    softWrap = false
+                )
+                Text(
+                    String.format(Locale.ROOT, "Y %+.2f", value.y),
+                    color = if (active) p.ink else p.ink3,
+                    style = Mc02TextStyles.metricCompact,
+                    maxLines = 1,
+                    softWrap = false
+                )
             }
         }
     }

@@ -27,7 +27,10 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
+import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -64,6 +67,8 @@ import com.mc02.balance.ui.components.ScaleTickLabels
 import com.mc02.balance.ui.components.SecondaryKey
 import com.mc02.balance.ui.components.SegmentedKeyChip
 import com.mc02.balance.ui.components.StatusBlock
+import com.mc02.balance.ui.components.VERTICAL_SHIN_REF_HIPS_RAD
+import com.mc02.balance.ui.components.VerticalShinSchematic
 import com.mc02.balance.ui.components.exposedMatrix
 import com.mc02.balance.ui.shell.LocalMc02WidthClass
 import com.mc02.balance.ui.shell.Mc02WidthClass
@@ -310,14 +315,33 @@ private fun FloorZeroPanel(
     }
     val detail = if (floor.lastStatus == null) "—" else "0x%08X".format(Locale.ROOT, floor.lastDetailU32)
     val op = floor.lastOp?.let { " · op=$it" }.orEmpty()
+    val t = state.telemetry
+    val freshHips = state.hasFreshTelemetry && t.areHipsOnline
+    val diagEnabled = state.isDisarmedForFloorZero && !state.hipDiagPending
+    var selectedDiagSubcode by rememberSaveable { mutableIntStateOf(0) }
+    var selectedHipIndex by rememberSaveable { mutableIntStateOf(0) }
+    var legacy0x12Expanded by rememberSaveable { mutableStateOf(false) }
+    val diagMessageColor = when {
+        state.hipDiagPending -> p.amberInk
+        state.hipDiagMessage.contains("status=0 ") -> p.mintInk
+        state.hipDiagMessage.contains("超时") || state.hipDiagMessage.contains("status=") -> p.amberInk
+        else -> p.ink2
+    }
+    val diagBorderColor = when {
+        state.hipDiagPending -> p.amber
+        state.hipDiagMessage.contains("status=0 ") -> p.mint
+        state.hipDiagMessage.contains("超时") || state.hipDiagMessage.contains("status=") -> p.amber
+        else -> p.matrixLine
+    }
 
     Panel(
         index = 8,
         title = "小腿垂直标定与起身准备",
-        tag = "0x14 // RAM",
-        subtitle = "双侧小腿垂直标定",
+        tag = "0x14 // RAM // CAN",
+        subtitle = "双侧小腿垂直标定与失能态 CAN/髋快捷诊断",
         accentShardColor = p.mint
     ) {
+        // ---- 上半区：0x14 小腿垂直标定（RAM） ----
         Text(
             "保持底盘完全失能、松开 L1。在硬质水平地面正放车身，让机腹导轮和两个主轮同时贴地。" +
                 "用直角尺将左右两侧的膝轴到主轮轴连线分别对齐地面垂线，放稳后预览。",
@@ -329,118 +353,340 @@ private fun FloorZeroPanel(
             color = p.ink2,
             style = Mc02TextStyles.bodyUi
         )
-        SecondaryKey(text = "垂直标定预览", enabled = state.isDisarmedForFloorZero && !state.measuredZeroPending,
-            onClick = { viewModel.verticalHipCalibration(false) }, modifier = Modifier.fillMaxWidth())
-        HoldToConfirmKey(text = "垂直标定写入 RAM", sublabel = "保持垂直姿态，长按提交", durationMs = 1200,
+
+        VerticalShinSchematic(
+            telemetry = t,
+            hasFreshTelemetry = state.hasFreshTelemetry,
+            leftLegPose = state.leftLegPose,
+            rightLegPose = state.rightLegPose
+        )
+
+        // 4 栏 ExposedMatrix：LF/LR/RF/RR 参考角与实测值
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .background(p.surfaceRaised)
+                .exposedMatrix(cols = 4, rows = 1, lineColor = p.matrixLine, drawOuterBorder = true)
+        ) {
+            for (i in 0 until 4) {
+                val measured = if (freshHips) String.format(Locale.ROOT, "%+.3f", t.qHipRad[i]) else "--"
+                val refLabel = String.format(Locale.ROOT, "%+.3f", VERTICAL_SHIN_REF_HIPS_RAD[i])
+                MatrixCell(
+                    label = BridgeProtocol.HIP_NAMES[i].substringBefore(' '),
+                    value = measured,
+                    unit = refLabel,
+                    valueColor = if (freshHips) p.ink else p.ink3,
+                    valueStyle = Mc02TextStyles.metricCompact,
+                    modifier = Modifier.weight(1f)
+                )
+            }
+        }
+
+        SecondaryKey(
+            text = "垂直标定预览",
             enabled = state.isDisarmedForFloorZero && !state.measuredZeroPending,
-            onConfirm = { viewModel.verticalHipCalibration(true) }, modifier = Modifier.fillMaxWidth())
-        if (state.measuredZeroMessage.isNotEmpty()) Text(state.measuredZeroMessage, color = p.amberInk, style = Mc02TextStyles.bodyUi)
-        PrimaryKey("打开起身准备引导", viewModel::openStandupGuide, Modifier.fillMaxWidth())
-        Text("旧版 0x12 持久化诊断 · 当前 NUC 缺参考和存储，操作将被拒绝", color = p.ink2, style = Mc02TextStyles.bodyUi)
-        if (floor.unknownOutcome) {
-            Text(
-                "OUTCOME UNKNOWN — 请点击 SHOW 查询",
-                color = p.amberInk,
-                style = Mc02TextStyles.labelUi,
-                modifier = Modifier.fillMaxWidth().border(1.dp, p.amber).padding(10.dp)
-            )
-        }
-        Row(Modifier.fillMaxWidth().height(IntrinsicSize.Min), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-            SecondaryKey(
-                text = "校验 CHECK (op=0)",
-                enabled = ready,
-                onClick = { viewModel.calibrateHipsOnFloor(BridgeProtocol.ZERO_FLOOR_OP_CHECK) },
-                modifier = Modifier.weight(1f).fillMaxHeight()
-            )
-            SecondaryKey(
-                text = "读取记录 SHOW (op=2)",
-                enabled = ready,
-                accent = if (floor.unknownOutcome) p.amberInk else p.mintInk,
-                onClick = { viewModel.calibrateHipsOnFloor(BridgeProtocol.ZERO_FLOOR_OP_SHOW) },
-                modifier = Modifier.weight(1f).fillMaxHeight()
-            )
-        }
-        HoldToConfirmKey(
-            text = "平地归零 CALIBRATE (op=1)",
-            sublabel = when {
-                floor.inFlight -> "等待车端应答"
-                !state.isDisarmedForFloorZero -> "等待失能遥测，松开 L1"
-                !state.canCommitFloorZero -> "先通过 CHECK"
-                else -> "保持标定姿态，按住 1 秒提交"
-            },
-            durationMs = 1000,
-            enabled = state.canCommitFloorZero,
-            onConfirm = { viewModel.calibrateHipsOnFloor(BridgeProtocol.ZERO_FLOOR_OP_COMMIT) },
+            onClick = { viewModel.verticalHipCalibration(false) },
             modifier = Modifier.fillMaxWidth()
         )
-        Text(
-            "STATUS $status$op   //   DETAIL $detail",
-            color = when {
-                success -> p.mintInk
-                floor.unknownOutcome || floor.lastStatus != null -> p.amberInk
-                else -> p.ink2
-            },
-            style = Mc02TextStyles.metricCompact
+        HoldToConfirmKey(
+            text = "垂直标定写入 RAM",
+            sublabel = "保持垂直姿态，长按提交",
+            durationMs = 1200,
+            enabled = state.isDisarmedForFloorZero && !state.measuredZeroPending,
+            onConfirm = { viewModel.verticalHipCalibration(true) },
+            modifier = Modifier.fillMaxWidth()
         )
-        if (saved || (floor.unknownOutcome && floor.lastOp == BridgeProtocol.ZERO_FLOOR_OP_COMMIT)) {
-            FloorZeroRecoveryGuidance(state)
+        if (state.measuredZeroMessage.isNotEmpty()) {
+            Box(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .background(p.surfaceRaised)
+                    .border(1.dp, p.amber)
+                    .padding(horizontal = 10.dp, vertical = 8.dp)
+            ) {
+                Text(state.measuredZeroMessage, color = p.ink, style = Mc02TextStyles.bodyUi)
+            }
+        }
+        PrimaryKey("打开起身准备引导", viewModel::openStandupGuide, Modifier.fillMaxWidth())
+
+        HorizontalDivider(thickness = Mc02Dimens.hairlineDp(), color = p.matrixLine)
+
+        // ---- 中区：v6.3 CAN 总线硬隔离与失能限定髋诊断 ----
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(6.dp),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Text(
+                text = "v6.3 CAN ISOLATION // 髋诊断",
+                color = p.ink3,
+                style = Mc02TextStyles.microLabel,
+                modifier = Modifier.weight(1f),
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis
+            )
+            StatusBlock(
+                text = "v3b best · kd_min=1.00",
+                fillColor = p.surfaceRaised,
+                textColor = p.mintInk,
+                borderColor = p.mint
+            )
         }
         Column(
-            Modifier.fillMaxWidth().background(p.surfaceRaised)
-                .exposedMatrix(cols = columns, rows = 4 / columns, lineColor = p.matrixLine, drawOuterBorder = true)
+            modifier = Modifier
+                .fillMaxWidth()
+                .background(p.surfaceRaised)
+                .border(1.dp, p.matrixLine)
         ) {
-            for (row in 0 until 4 / columns) {
-                Row(Modifier.fillMaxWidth()) {
-                    for (col in 0 until columns) {
-                        val i = row * columns + col
-                        val mrad = floor.canonicalMrad[i]
-                        MatrixCell(
-                            label = BridgeProtocol.HIP_NAMES[i].substringBefore(' '),
-                            value = if (success) "$mrad mrad" else "— mrad",
-                            unit = if (success) "%.3f rad".format(Locale.ROOT, mrad / 1000.0) else "— rad",
-                            valueColor = if (success) p.mintInk else p.ink3,
-                            modifier = Modifier.weight(1f)
-                        )
-                    }
+            listOf(
+                Triple("FIRMWARE SYNC", "TAG", BridgeProtocol.FIRMWARE_SYNC_TAG to p.cobaltInk),
+                Triple("FDCAN1", "BUS 1", BridgeProtocol.BUS_FDCAN1_SUMMARY to p.ink),
+                Triple("FDCAN2", "BUS 2", BridgeProtocol.BUS_FDCAN2_SUMMARY to p.ink)
+            ).forEachIndexed { idx, (label, unit, valAndColor) ->
+                if (idx > 0) {
+                    HorizontalDivider(thickness = Mc02Dimens.hairlineDp(), color = p.matrixLine)
                 }
-            }
-        }
-        if (floor.reasons.isNotEmpty()) {
-            val bits = remember(floor.lastDetailU32) {
-                (0..31).filter { floor.lastDetailU32 and (1L shl it) != 0L }
-            }
-            Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                floor.reasons.forEachIndexed { i, reason ->
-                    val bit = bits[i]
-                    val highlight = bit == 19 || bit == 23 || bit == 28
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 8.dp, vertical = 6.dp),
+                    verticalArrangement = Arrangement.spacedBy(2.dp)
+                ) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Text(label, color = p.ink3, style = Mc02TextStyles.microLabel, maxLines = 1)
+                        Text(unit, color = p.ink2, style = Mc02TextStyles.microLabel, maxLines = 1, softWrap = false)
+                    }
                     Text(
-                        "BIT $bit  ·  $reason",
-                        color = if (highlight) p.amberInk else p.ink,
-                        style = Mc02TextStyles.bodyUi,
-                        fontWeight = if (highlight) FontWeight.Bold else FontWeight.Normal
+                        text = valAndColor.first,
+                        color = valAndColor.second,
+                        style = Mc02TextStyles.codeTag,
+                        softWrap = true
                     )
                 }
             }
-        } else if (floor.lastStatus != null && !success) {
-            Text(BridgeProtocol.ackStatusMessage(floor.lastStatus), color = p.amberInk, style = Mc02TextStyles.bodyUi)
         }
+
+        Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            Text(
+                text = "DISARMED ONLY // 失能限定快捷诊断 (0x13 / 0x15 / 0x16)",
+                color = p.ink3,
+                style = Mc02TextStyles.microLabel
+            )
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(4.dp)
+            ) {
+                listOf(0, 8, 35).forEach { sub ->
+                    SegmentedKeyChip(
+                        label = "SUB $sub",
+                        selected = selectedDiagSubcode == sub,
+                        onClick = { selectedDiagSubcode = sub },
+                        minHeight = 40.dp,
+                        modifier = Modifier.weight(1f)
+                    )
+                }
+            }
+            SecondaryKey(
+                text = "0x13 读髋/CAN诊断",
+                sublabel = "SUB=$selectedDiagSubcode · READ ONLY",
+                enabled = diagEnabled,
+                onClick = { viewModel.requestHipDiagnostic(selectedDiagSubcode) },
+                modifier = Modifier.fillMaxWidth()
+            )
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(4.dp)
+            ) {
+                arrayOf("LF", "LR", "RF", "RR").forEachIndexed { idx, hip ->
+                    SegmentedKeyChip(
+                        label = hip,
+                        selected = selectedHipIndex == idx,
+                        onClick = { selectedHipIndex = idx },
+                        minHeight = 40.dp,
+                        modifier = Modifier.weight(1f)
+                    )
+                }
+            }
+            Row(
+                modifier = Modifier.fillMaxWidth().height(IntrinsicSize.Min),
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                SecondaryKey(
+                    text = "0x15 清除单髋故障",
+                    sublabel = BridgeProtocol.HIP_NAMES[selectedHipIndex].substringBefore(' '),
+                    enabled = diagEnabled,
+                    onClick = { viewModel.clearHipMotorError(selectedHipIndex) },
+                    modifier = Modifier.weight(1f).fillMaxHeight()
+                )
+                SecondaryKey(
+                    text = "0x16 失能轮询租约 3s",
+                    sublabel = "MASK=0x0F · 50ms",
+                    enabled = diagEnabled,
+                    onClick = { viewModel.setIdleHipPollLease(mask = 0x0F, durationMs = 3000, intervalMs = 50) },
+                    modifier = Modifier.weight(1f).fillMaxHeight()
+                )
+            }
+            Box(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .background(p.surfaceRaised)
+                    .border(1.dp, diagBorderColor)
+                    .padding(horizontal = 10.dp, vertical = 8.dp)
+            ) {
+                Text(
+                    text = state.hipDiagMessage.ifBlank { "> 等待失能态髋/CAN 诊断指令应答_" },
+                    color = if (state.hipDiagMessage.isBlank()) p.ink3 else diagMessageColor,
+                    style = Mc02TextStyles.codeTag
+                )
+            }
+        }
+
         HorizontalDivider(thickness = Mc02Dimens.hairlineDp(), color = p.matrixLine)
-        Text("DEBUG // 快捷调试", color = p.ink3, style = Mc02TextStyles.microLabel)
-        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-            SecondaryKey(
-                text = "锁定底盘 DISARM",
-                enabled = connected,
-                onClick = { viewModel.setArmTeleop(false) },
+
+        // ---- 下半区：旧版 0x12 持久化诊断（默认折叠抽屉） ----
+        val toggleInteraction = remember { MutableInteractionSource() }
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .heightIn(min = Mc02Dimens.MinTouch)
+                .background(p.surfaceRaised)
+                .border(1.dp, if (floor.unknownOutcome) p.amber else p.matrixLine)
+                .clickable(
+                    interactionSource = toggleInteraction,
+                    indication = PressInvertIndication(p.ink),
+                    role = Role.Button,
+                    onClick = { legacy0x12Expanded = !legacy0x12Expanded }
+                )
+                .padding(horizontal = 10.dp, vertical = 8.dp),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Text(
+                text = "旧版 0x12 持久化诊断 [${if (legacy0x12Expanded) "收起" else "展开"}]",
+                color = p.ink,
+                style = Mc02TextStyles.labelUi,
                 modifier = Modifier.weight(1f)
             )
-            SecondaryKey(
-                text = "标记日志 MARK",
-                onClick = {
-                    val offsets = if (success) floor.canonicalMrad.joinToString() else "—"
-                    viewModel.addRecordingMarker("FLAT-FLOOR ZERO$op status=$status detail=$detail mrad=[$offsets]")
-                },
-                modifier = Modifier.weight(1f)
+            Text(
+                text = if (floor.unknownOutcome) "UNKNOWN" else status,
+                color = if (floor.unknownOutcome) p.amberInk else p.ink3,
+                style = Mc02TextStyles.microLabel
             )
+        }
+
+        if (legacy0x12Expanded) {
+            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                Text("旧版 0x12 持久化诊断 · 当前 NUC 缺参考和存储，操作将被拒绝", color = p.ink2, style = Mc02TextStyles.bodyUi)
+                if (floor.unknownOutcome) {
+                    Text(
+                        "OUTCOME UNKNOWN — 请点击 SHOW 查询",
+                        color = p.amberInk,
+                        style = Mc02TextStyles.labelUi,
+                        modifier = Modifier.fillMaxWidth().border(1.dp, p.amber).padding(10.dp)
+                    )
+                }
+                Row(Modifier.fillMaxWidth().height(IntrinsicSize.Min), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    SecondaryKey(
+                        text = "校验 CHECK (op=0)",
+                        enabled = ready,
+                        onClick = { viewModel.calibrateHipsOnFloor(BridgeProtocol.ZERO_FLOOR_OP_CHECK) },
+                        modifier = Modifier.weight(1f).fillMaxHeight()
+                    )
+                    SecondaryKey(
+                        text = "读取记录 SHOW (op=2)",
+                        enabled = ready,
+                        accent = if (floor.unknownOutcome) p.amberInk else p.mintInk,
+                        onClick = { viewModel.calibrateHipsOnFloor(BridgeProtocol.ZERO_FLOOR_OP_SHOW) },
+                        modifier = Modifier.weight(1f).fillMaxHeight()
+                    )
+                }
+                HoldToConfirmKey(
+                    text = "平地归零 CALIBRATE (op=1)",
+                    sublabel = when {
+                        floor.inFlight -> "等待车端应答"
+                        !state.isDisarmedForFloorZero -> "等待失能遥测，松开 L1"
+                        !state.canCommitFloorZero -> "先通过 CHECK"
+                        else -> "保持标定姿态，按住 1 秒提交"
+                    },
+                    durationMs = 1000,
+                    enabled = state.canCommitFloorZero,
+                    onConfirm = { viewModel.calibrateHipsOnFloor(BridgeProtocol.ZERO_FLOOR_OP_COMMIT) },
+                    modifier = Modifier.fillMaxWidth()
+                )
+                Text(
+                    "STATUS $status$op   //   DETAIL $detail",
+                    color = when {
+                        success -> p.mintInk
+                        floor.unknownOutcome || floor.lastStatus != null -> p.amberInk
+                        else -> p.ink2
+                    },
+                    style = Mc02TextStyles.metricCompact
+                )
+                if (saved || (floor.unknownOutcome && floor.lastOp == BridgeProtocol.ZERO_FLOOR_OP_COMMIT)) {
+                    FloorZeroRecoveryGuidance(state)
+                }
+                Column(
+                    Modifier.fillMaxWidth().background(p.surfaceRaised)
+                        .exposedMatrix(cols = columns, rows = 4 / columns, lineColor = p.matrixLine, drawOuterBorder = true)
+                ) {
+                    for (row in 0 until 4 / columns) {
+                        Row(Modifier.fillMaxWidth()) {
+                            for (col in 0 until columns) {
+                                val i = row * columns + col
+                                val mrad = floor.canonicalMrad[i]
+                                MatrixCell(
+                                    label = BridgeProtocol.HIP_NAMES[i].substringBefore(' '),
+                                    value = if (success) "$mrad mrad" else "— mrad",
+                                    unit = if (success) "%.3f rad".format(Locale.ROOT, mrad / 1000.0) else "— rad",
+                                    valueColor = if (success) p.mintInk else p.ink3,
+                                    modifier = Modifier.weight(1f)
+                                )
+                            }
+                        }
+                    }
+                }
+                if (floor.reasons.isNotEmpty()) {
+                    val bits = remember(floor.lastDetailU32) {
+                        (0..31).filter { floor.lastDetailU32 and (1L shl it) != 0L }
+                    }
+                    Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                        floor.reasons.forEachIndexed { i, reason ->
+                            val bit = bits[i]
+                            val highlight = bit == 19 || bit == 23 || bit == 28
+                            Text(
+                                "BIT $bit  ·  $reason",
+                                color = if (highlight) p.amberInk else p.ink,
+                                style = Mc02TextStyles.bodyUi,
+                                fontWeight = if (highlight) FontWeight.Bold else FontWeight.Normal
+                            )
+                        }
+                    }
+                } else if (floor.lastStatus != null && !success) {
+                    Text(BridgeProtocol.ackStatusMessage(floor.lastStatus), color = p.amberInk, style = Mc02TextStyles.bodyUi)
+                }
+                HorizontalDivider(thickness = Mc02Dimens.hairlineDp(), color = p.matrixLine)
+                Text("DEBUG // 快捷调试", color = p.ink3, style = Mc02TextStyles.microLabel)
+                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    SecondaryKey(
+                        text = "锁定底盘 DISARM",
+                        enabled = connected,
+                        onClick = { viewModel.setArmTeleop(false) },
+                        modifier = Modifier.weight(1f)
+                    )
+                    SecondaryKey(
+                        text = "标记日志 MARK",
+                        onClick = {
+                            val offsets = if (success) floor.canonicalMrad.joinToString() else "—"
+                            viewModel.addRecordingMarker("FLAT-FLOOR ZERO$op status=$status detail=$detail mrad=[$offsets]")
+                        },
+                        modifier = Modifier.weight(1f)
+                    )
+                }
+            }
         }
     }
 }
@@ -1199,7 +1445,14 @@ private fun TetheredDwtAndArmPanel(
                     modifier = Modifier.weight(1f)
                 )
             }
-            FloorZeroRecoveryGuidance(state)
+            StatusBlock(
+                text = "标定后需推回双轮 · 请走上方起身准备引导",
+                fillColor = p.cautionSurface,
+                textColor = p.amberInk,
+                borderColor = p.amber,
+                showDot = true,
+                modifier = Modifier.fillMaxWidth()
+            )
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.spacedBy(8.dp)

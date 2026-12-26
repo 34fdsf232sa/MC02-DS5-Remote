@@ -119,6 +119,8 @@ data class BalanceUiState(
     val standupGuide: StandupGuideState = StandupGuideState(),
     val measuredZeroPending: Boolean = false,
     val measuredZeroMessage: String = "",
+    val hipDiagMessage: String = "",
+    val hipDiagPending: Boolean = false,
     val virtualPadOpen: Boolean = false,
     val virtualPadActive: Boolean = false,
     val linkMode: LinkMode = LinkMode.DISCONNECTED,
@@ -333,6 +335,10 @@ class BalanceViewModel(application: Application) : AndroidViewModel(application)
     private val cmdSeq = AtomicInteger(1)
     private var pendingFloorZeroSeq: Int? = null
     private var floorZeroTimeout: Job? = null
+    private var pendingHipDiagSeq: Int? = null
+    private var pendingHipDiagCmdId: Int? = null
+    private var pendingHipDiagGeneration: Long = -1L
+    private var hipDiagTimeout: Job? = null
     private val rxWindowCount = AtomicInteger(0)
     private val scopeLock = Any()
     private val scopeRing = ArrayDeque<ScopeSample>(MAX_SCOPE_SAMPLES)
@@ -422,6 +428,7 @@ class BalanceViewModel(application: Application) : AndroidViewModel(application)
             setVirtualPadOpen(false)
             clearDispatchQueue()
             pendingFloorZeroSeq?.let { finishFloorZeroUnknown(it, "link closed") }
+            clearPendingHipDiag("连接已断开，髋诊断请求已取消")
         }
         diagnostics.connection(_uiState.value.linkMode.name, connected)
         _uiState.update {
@@ -671,6 +678,40 @@ class BalanceViewModel(application: Application) : AndroidViewModel(application)
             if (wrote) openStandupGuide()
             return
         }
+        if (ack.cmdId == BridgeProtocol.ACT_READ_HIP_DIAG ||
+            ack.cmdId == BridgeProtocol.ACT_CLEAR_HIP_ERROR ||
+            ack.cmdId == BridgeProtocol.ACT_SET_IDLE_HIP_POLL
+        ) {
+            if (ack.seq == pendingHipDiagSeq &&
+                ack.cmdId == pendingHipDiagCmdId &&
+                connectionGeneration == pendingHipDiagGeneration
+            ) {
+                hipDiagTimeout?.cancel()
+                pendingHipDiagSeq = null
+                pendingHipDiagCmdId = null
+                val cmdLabel = BridgeProtocol.actionLabel(ack.cmdId)
+                val detailHex = "0x%08X".format(java.util.Locale.ROOT, ack.detailU32)
+                val resultText = ack.resultI16.joinToString(",")
+                val statusDesc = BridgeProtocol.formatCommandAckMessage(
+                    cmdId = ack.cmdId,
+                    status = ack.status,
+                    resultI16 = ack.resultI16,
+                    detailU32 = ack.detailU32
+                )
+                val msg = "[$cmdLabel] status=${ack.status} · $statusDesc · result=[$resultText] · detail=$detailHex"
+                _uiState.update {
+                    it.copy(
+                        hipDiagPending = false,
+                        hipDiagMessage = msg,
+                        lastAckBanner = msg,
+                        lastAckSuccess = ack.isOk,
+                        lastAckTimestamp = nowHms(),
+                        ackBannerVisible = true
+                    )
+                }
+            }
+            return
+        }
         if (ack.cmdId == BridgeProtocol.ACT_ARM_TELEOP || ack.cmdId == BridgeProtocol.ACT_TIMED_RUN) {
             startRequests.take(ack, connectionGeneration, SystemClock.elapsedRealtime()) ?: return
             _uiState.update { it.copy(standupGuide = it.standupGuide.copy(commandOutcome = startAckOutcome(ack))) }
@@ -834,6 +875,7 @@ class BalanceViewModel(application: Application) : AndroidViewModel(application)
         setVirtualPadOpen(false)
         clearDispatchQueue()
         pendingFloorZeroSeq?.let { finishFloorZeroUnknown(it, "link closed") }
+        clearPendingHipDiag("连接已切换，髋诊断请求已取消")
         val wasDemoWpm = _uiState.value.linkMode == LinkMode.DEMO_SIM && !_uiState.value.wpmPollingActive
         _uiState.update {
             it.copy(
@@ -1117,6 +1159,7 @@ class BalanceViewModel(application: Application) : AndroidViewModel(application)
         measuredZeroRequests.cancel()
         // Never replay a queued pre-stop command after the stop burst.
         clearDispatchQueue()
+        clearPendingHipDiag("急停已触发，髋诊断请求已取消")
         fun sendStop() = transmit(
             BridgeProtocol.encodeAppCommand(
                 seq = cmdSeq.getAndIncrement(),
@@ -1169,6 +1212,101 @@ class BalanceViewModel(application: Application) : AndroidViewModel(application)
         )
         _uiState.update { it.copy(floorZero = result) }
         diagnostics.addMarker("FLAT-FLOOR ZERO op=${result.lastOp} seq=$seq $cause OUTCOME UNKNOWN")
+    }
+
+    // ---- Disarmed-only Hip/CAN Diagnostics (0x13 / 0x15 / 0x16) ----
+
+    @Synchronized fun requestHipDiagnostic(subcode: Int) {
+        val state = _uiState.value
+        if (!state.isDisarmedForFloorZero || state.hipDiagPending) return
+        val safeSub = subcode.coerceIn(0, 60)
+        sendHipDiagCommand(
+            cmdId = BridgeProtocol.ACT_READ_HIP_DIAG,
+            argU8 = safeSub,
+            argI16 = IntArray(4),
+            label = "0x13 读髋/CAN诊断 (sub=$safeSub)"
+        )
+    }
+
+    @Synchronized fun clearHipMotorError(hipIndex: Int) {
+        val state = _uiState.value
+        if (!state.isDisarmedForFloorZero || state.hipDiagPending || hipIndex !in 0..3) return
+        val hipLabel = BridgeProtocol.HIP_NAMES[hipIndex].substringBefore(' ')
+        sendHipDiagCommand(
+            cmdId = BridgeProtocol.ACT_CLEAR_HIP_ERROR,
+            argU8 = hipIndex,
+            argI16 = IntArray(4),
+            label = "0x15 清除单髋故障 ($hipLabel)"
+        )
+    }
+
+    @Synchronized fun setIdleHipPollLease(mask: Int, durationMs: Int, intervalMs: Int) {
+        val state = _uiState.value
+        if (!state.isDisarmedForFloorZero || state.hipDiagPending) return
+        val safeMask = mask.coerceIn(0, 15)
+        val safeDuration = durationMs.coerceIn(1, 30000)
+        val safeInterval = intervalMs.coerceIn(8, 1000)
+        sendHipDiagCommand(
+            cmdId = BridgeProtocol.ACT_SET_IDLE_HIP_POLL,
+            argU8 = safeMask,
+            argI16 = intArrayOf(safeDuration, safeInterval, 0, 0),
+            label = "0x16 失能轮询租约 (mask=0x${safeMask.toString(16).uppercase(java.util.Locale.ROOT)}, ${safeDuration}ms/${safeInterval}ms)"
+        )
+    }
+
+    private fun sendHipDiagCommand(cmdId: Int, argU8: Int, argI16: IntArray, label: String) {
+        val seq = cmdSeq.getAndIncrement() and 0xFF
+        val gen = connectionGeneration
+        hipDiagTimeout?.cancel()
+        pendingHipDiagSeq = seq
+        pendingHipDiagCmdId = cmdId
+        pendingHipDiagGeneration = gen
+        _uiState.update { it.copy(hipDiagPending = true, hipDiagMessage = "等待应答 · $label") }
+        hipDiagTimeout = viewModelScope.launch {
+            delay(6000L)
+            synchronized(this@BalanceViewModel) {
+                if (pendingHipDiagSeq == seq &&
+                    pendingHipDiagCmdId == cmdId &&
+                    connectionGeneration == gen
+                ) {
+                    pendingCommands.removeAll {
+                        it.size == BridgeProtocol.SIZE_APP_CMD_UP &&
+                            it[2].toInt() == BridgeProtocol.MSG_APP_CMD_UP &&
+                            (it[3].toInt() and 0xFF) == seq &&
+                            (it[4].toInt() and 0xFF) == cmdId
+                    }
+                    pendingHipDiagSeq = null
+                    pendingHipDiagCmdId = null
+                    _uiState.update {
+                        it.copy(
+                            hipDiagPending = false,
+                            hipDiagMessage = "应答超时 · $label"
+                        )
+                    }
+                }
+            }
+        }
+        dispatchRawCommand(
+            BridgeProtocol.encodeAppCommand(
+                seq = seq,
+                cmdId = cmdId,
+                argU8 = argU8,
+                argI16 = argI16
+            )
+        )
+    }
+
+    private fun clearPendingHipDiag(message: String? = null) {
+        if (pendingHipDiagSeq == null && !_uiState.value.hipDiagPending) return
+        hipDiagTimeout?.cancel()
+        pendingHipDiagSeq = null
+        pendingHipDiagCmdId = null
+        _uiState.update {
+            it.copy(
+                hipDiagPending = false,
+                hipDiagMessage = message ?: it.hipDiagMessage
+            )
+        }
     }
 
     fun applyStandupMode(
