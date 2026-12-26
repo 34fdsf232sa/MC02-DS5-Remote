@@ -291,6 +291,136 @@ class ProtocolAndKeymapTest(unittest.TestCase):
         for key in ("loop", "infer", "tilt", "pair_diff", "lr_sym", "temp", "wpm_sag"):
             self.assertEqual(res_fail["checks"][key]["status"], "FAIL")
 
+    def test_v63_constants_and_0x17_preflight_exact_wire_vectors(self):
+        self.assertEqual(proto.ACT_ZERO_HIPS_FLOOR, 0x12)
+        self.assertEqual(proto.ACT_READ_HIP_DIAG, 0x13)
+        self.assertEqual(proto.ACT_ZERO_HIPS_MEASURED, 0x14)
+        self.assertEqual(proto.ACT_CLEAR_HIP_ERROR, 0x15)
+        self.assertEqual(proto.ACT_SET_IDLE_HIP_POLL, 0x16)
+        self.assertEqual(proto.ACT_STAND_PREFLIGHT, 0x17)
+        self.assertEqual(proto.STAND_PREFLIGHT_V1_P2, 0x5102)
+        self.assertEqual(proto.ZERO_FLOOR_OP_CHECK, 0)
+        self.assertEqual(proto.ZERO_FLOOR_OP_COMMIT, 1)
+        self.assertEqual(proto.ZERO_FLOOR_OP_SHOW, 2)
+        self.assertEqual(proto.FIRMWARE_SYNC_TAG, "v6.3 bus-isolation · aabaf7a · v3b best")
+        self.assertIn("FDCAN1", proto.BUS_FDCAN1_SUMMARY)
+        self.assertIn("FDCAN2", proto.BUS_FDCAN2_SUMMARY)
+
+        # Exact C++/Kotlin cross-language byte vectors
+        vec1 = proto.encode_stand_preflight(seq=0x2A, nonce=0x12345678)
+        self.assertEqual(vec1.hex(), "a55a022a17017856341200000000000000000000000000000000a4fe")
+        vec2 = proto.encode_stand_preflight(seq=0x2B, nonce=0xFFFEFFFF)
+        self.assertEqual(vec2.hex(), "a55a022b1701fffffeff00000000000000000000000000000000c7b8")
+
+        for bad_nonce in (0, -1, 0x100000000, True):
+            with self.assertRaises(ValueError):
+                proto.encode_stand_preflight(seq=1, nonce=bad_nonce)
+
+        # 0x17 ACK decode + reserved_u32 roundtrip + unsigned config_version reconstruction
+        raw_ok = proto.encode_ack(
+            proto.AckFrame(
+                seq=0x2B,
+                cmd_id=proto.ACT_STAND_PREFLIGHT,
+                status=proto.ACK_OK,
+                result_i16=(0, proto.STAND_PREFLIGHT_V1_P2, -1, -32768),
+                detail_u32=0xFFFEFFFF,
+                reserved_u32=0,
+            )
+        )
+        decoded_ok = proto.decode_ack(raw_ok)
+        self.assertIsNotNone(decoded_ok)
+        self.assertEqual(decoded_ok.reserved_u32, 0)
+        parsed_ok = proto.parse_stand_preflight_ack(decoded_ok, expected_nonce=0xFFFEFFFF)
+        self.assertTrue(parsed_ok["passed"])
+        self.assertTrue(parsed_ok["schema_ok"])
+        self.assertEqual(parsed_ok["config_version"], 0x8000FFFF)
+
+        # Reject malformed reserved_u32 / wrong nonce / fault code 10 (START_FOLD)
+        bad_rsv = proto.decode_ack(
+            proto.encode_ack(
+                proto.AckFrame(
+                    seq=0x2B,
+                    cmd_id=proto.ACT_STAND_PREFLIGHT,
+                    status=proto.ACK_OK,
+                    result_i16=(0, proto.STAND_PREFLIGHT_V1_P2, 1, 0),
+                    detail_u32=0xFFFEFFFF,
+                    reserved_u32=1,
+                )
+            )
+        )
+        parsed_bad_rsv = proto.parse_stand_preflight_ack(bad_rsv, expected_nonce=0xFFFEFFFF)
+        self.assertFalse(parsed_bad_rsv["passed"])
+        self.assertFalse(parsed_bad_rsv["schema_ok"])
+        self.assertIsNone(parsed_bad_rsv["config_version"])
+
+        bad_nonce_ack = proto.AckFrame(
+            seq=0x2B,
+            cmd_id=proto.ACT_STAND_PREFLIGHT,
+            status=proto.ACK_OK,
+            result_i16=(0, proto.STAND_PREFLIGHT_V1_P2, 1, 0),
+            detail_u32=0x12345678,
+            reserved_u32=0,
+        )
+        self.assertFalse(proto.parse_stand_preflight_ack(bad_nonce_ack, expected_nonce=0xFFFEFFFF)["passed"])
+
+        fold_fault_ack = proto.AckFrame(
+            seq=0x2C,
+            cmd_id=proto.ACT_STAND_PREFLIGHT,
+            status=proto.ACK_ERR_NOT_STATIONARY,
+            result_i16=(10, proto.STAND_PREFLIGHT_V1_P2, 5, 2),
+            detail_u32=0x01020304,
+            reserved_u32=0,
+        )
+        parsed_fault = proto.parse_stand_preflight_ack(fold_fault_ack, expected_nonce=0x01020304)
+        self.assertFalse(parsed_fault["passed"])
+        self.assertTrue(parsed_fault["schema_ok"])
+        self.assertEqual(parsed_fault["config_version"], 0x00020005)
+        self.assertIn("START_FOLD", parsed_fault["fault_message"])
+        self.assertIn("START_FOLD", fold_fault_ack.to_dict()["detail_message"])
+
+    def test_v63_diag_and_measured_zero_encoders(self):
+        # 0x14
+        for op in range(4):
+            raw = proto.encode_zero_hips_measured(seq=10 + op, op=op)
+            dec = proto.decode_app_command(raw)
+            self.assertEqual(dec["cmd_id"], proto.ACT_ZERO_HIPS_MEASURED)
+            self.assertEqual(dec["arg_u8"], op)
+            self.assertEqual(dec["arg_i16"], [0, 0, 0, 0])
+            self.assertEqual(dec["arg_f32"], [0.0, 0.0, 0.0])
+        with self.assertRaises(ValueError):
+            proto.encode_zero_hips_measured(seq=1, op=4)
+
+        # 0x13
+        raw13 = proto.encode_read_hip_diag(seq=20, subcode=3)
+        dec13 = proto.decode_app_command(raw13)
+        self.assertEqual(dec13["cmd_id"], proto.ACT_READ_HIP_DIAG)
+        self.assertEqual(dec13["arg_u8"], 3)
+        self.assertEqual(dec13["arg_i16"], [0, 0, 0, 0])
+        with self.assertRaises(ValueError):
+            proto.encode_read_hip_diag(seq=20, subcode=256)
+
+        # 0x15
+        for idx in (0, 1, 2, 3, 0xFF):
+            raw15 = proto.encode_clear_hip_error(seq=30, hip_index=idx)
+            dec15 = proto.decode_app_command(raw15)
+            self.assertEqual(dec15["cmd_id"], proto.ACT_CLEAR_HIP_ERROR)
+            self.assertEqual(dec15["arg_u8"], idx)
+            self.assertEqual(dec15["arg_i16"], [0, 0, 0, 0])
+        with self.assertRaises(ValueError):
+            proto.encode_clear_hip_error(seq=30, hip_index=4)
+
+        # 0x16
+        raw16 = proto.encode_set_idle_hip_poll(seq=40, mask=0x0F, duration_ms=5000, interval_ms=200)
+        dec16 = proto.decode_app_command(raw16)
+        self.assertEqual(dec16["cmd_id"], proto.ACT_SET_IDLE_HIP_POLL)
+        self.assertEqual(dec16["arg_u8"], 0x0F)
+        self.assertEqual(dec16["arg_i16"], [5000, 200, 0, 0])
+        self.assertEqual(dec16["arg_f32"], [0.0, 0.0, 0.0])
+        with self.assertRaises(ValueError):
+            proto.encode_set_idle_hip_poll(seq=40, mask=0x10, duration_ms=1000, interval_ms=100)
+        with self.assertRaises(ValueError):
+            proto.encode_set_idle_hip_poll(seq=40, mask=0x01, duration_ms=40000, interval_ms=100)
+
 
 if __name__ == "__main__":
     unittest.main()

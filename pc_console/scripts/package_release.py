@@ -72,6 +72,14 @@ def _collect_payload_entries(pc_dir: Path) -> List[Tuple[str, bytes, int]]:
             raise FileNotFoundError(f"Missing required chassis asset: {ap}")
         add_file(f"assets/chassis/{asset_name}", ap)
 
+    # Optional animated placement/standup guide (include automatically when present)
+    for opt_asset in ("p2_guide.json",):
+        for cand_dir in (bundled_assets, repo_assets):
+            opt_path = cand_dir / opt_asset
+            if opt_path.is_file():
+                add_file(f"assets/chassis/{opt_asset}", opt_path)
+                break
+
     return [(k, *entries[k]) for k in sorted(entries.keys())]
 
 

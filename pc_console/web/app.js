@@ -15,6 +15,7 @@
     { id: 3, code: "04", title: "SCOPE", sub: "示波器" },
     { id: 4, code: "05", title: "POLICY", sub: "策略控制" },
     { id: 5, code: "06", title: "SERIAL", sub: "串口/錄製" },
+    { id: 6, code: "07", title: "DEBUG", sub: "HAJIMI IDE" },
   ];
 
   const state = {
@@ -35,6 +36,36 @@
     standupModes: [],
     groundProfiles: [],
     screeningThresholds: {},
+    v63Specs: {},
+    lastPreflight: null,
+    lastPreflightMonoMs: 0,
+    lastZeroEcho: "",
+    lastDiagEcho: "",
+    pendingZeroOp: -1,
+    zeroConfirmTimer: null,
+    guideStageLabel: "待命",
+    guide: {
+      loaded: false,
+      loading: false,
+      error: "",
+      statusCode: 0,
+      version: 0,
+      clips: {},
+      columns: [],
+      meta: {},
+      clip: "stand",
+      playing: false,
+      frameIdx: 0,
+      playStartMs: 0,
+      playStartFrameT: 0,
+      showGhost: true,
+      activePreview: false,
+      diagSubcode: 0,
+      clearHipIdx: 255,
+      pollMask: 0x0F,
+      pollDurMs: 5000,
+      pollIntMs: 200,
+    },
     rlDump: null,
     serialPorts: [],
     wpm: null,
@@ -63,6 +94,9 @@
     uiChassisMode: 0,
     recovery250N: false,
     uiTorquePct: 60,
+    hajimiLoaded: false,
+    hajimiBoard: "dm_mc02",
+    hajimiReloadSeq: 0,
     uiMaxVx: 1.2,
     uiMaxWz: 2.5,
     uiMaxDz: 0.04,
@@ -102,6 +136,7 @@
       "04": ["0E11131519110E", "02060A121F0202"],
       "05": ["0E11131519110E", "1F10101E01011E"],
       "06": ["0E11131519110E", "0610101E11110E"],
+      "07": ["0E11131519110E", "1F010204080808"],
     };
     const arr = glyphs[numOrStar] || glyphs["*"];
     let d = "";
@@ -145,6 +180,7 @@
       ui.renderScopeTab,
       ui.renderPolicyTab,
       ui.renderSerialRecTab,
+      ui.renderHajimiTab,
     ][state.tab](state);
     view.innerHTML = html;
     view.scrollTop = scrollTop;
@@ -185,10 +221,92 @@
     }
   }
 
+  function computeGuideStageLabel(clip, row) {
+    if (!row || !Array.isArray(row)) return "待命";
+    const t = Number(row[0] || 0);
+    const z = Number(row[3] || 0);
+    if (clip === "calibrate") return t < 500 ? "水平貼地基準" : "小腿垂直標定參考";
+    if (clip === "manual") return z < 0.21 ? "收腿貼地擺放" : "手工對齊目標位";
+    if (clip === "stand_p5") {
+      if (t < 300) return "P5 起始收腿";
+      if (z < 0.30) return "P5 LQR 門控抬升";
+      return "P5 目標站穩保持";
+    }
+    if (t < 200) return "收腿貼地起始";
+    if (z < 0.30) return "v3b 起立發力";
+    if (z < 0.36) return "v3b 阻尼過渡";
+    return "v3b 站穩保持";
+  }
+
+  function applyGuideFrame(renderNow = false) {
+    const g = state.guide;
+    const rows = g.clips[g.clip] || [];
+    if (!rows.length) {
+      state.guideStageLabel = "待命";
+      state.cad.setGuideFrame(null);
+      state.cad.setTargetGhost(null);
+      return;
+    }
+    const idx = Math.max(0, Math.min(rows.length - 1, g.frameIdx | 0));
+    g.frameIdx = idx;
+    const row = rows[idx];
+    const ghostRow = g.showGhost ? rows[rows.length - 1] : null;
+    state.guideStageLabel = computeGuideStageLabel(g.clip, row);
+    state.cad.setTargetGhost(ghostRow);
+    state.cad.setGuideFrame(g.activePreview ? row : null);
+    if (renderNow && state.tab === 2) {
+      const scrub = $("guide-scrubber");
+      if (scrub && document.activeElement !== scrub) scrub.value = String(idx);
+      put("guide-stage-badge", state.guideStageLabel);
+      put("guide-time-out", `${row[0]} ms / base_z ${Number(row[3]).toFixed(3)} m`);
+      put("guide-pose-summary", `frame=${idx + 1}/${rows.length} | q=[${Number(row[11]).toFixed(3)}, ${Number(row[8]).toFixed(3)}, ${Number(row[18]).toFixed(3)}, ${Number(row[15]).toFixed(3)}] rad`);
+      const chip = $("cad-ghost-chip");
+      if (chip) chip.hidden = !ghostRow;
+    }
+  }
+
+  async function ensureGuideLoaded(force = false) {
+    const g = state.guide;
+    if (g.loading) return;
+    if (g.loaded && !force) {
+      applyGuideFrame(true);
+      return;
+    }
+    if (force) {
+      state.cad.guideData = null;
+      g.loaded = false;
+    }
+    g.loading = true;
+    const res = await state.cad.loadGuideAnimation("/assets/chassis/p2_guide.json");
+    g.loading = false;
+    g.statusCode = res.status || 0;
+    if (!res.ok) {
+      g.loaded = false;
+      g.error = res.error || "無法載入 p2_guide.json";
+      g.clips = {};
+      if (state.tab === 2) renderActiveTab(true);
+      return;
+    }
+    g.loaded = true;
+    g.error = "";
+    g.version = res.version || 1;
+    g.clips = res.clips || {};
+    g.columns = res.columns || [];
+    g.meta = res.meta || {};
+    if (!g.clips[g.clip] || !g.clips[g.clip].length) {
+      const fallback = ["stand", "manual", "calibrate", "stand_p5"].find((k) => g.clips[k] && g.clips[k].length);
+      if (fallback) g.clip = fallback;
+    }
+    g.frameIdx = 0;
+    applyGuideFrame(true);
+    if (state.tab === 2) renderActiveTab(true);
+  }
+
   function attachPoseListeners() {
     const canvas = $("cad-canvas");
     if (!canvas) return;
     state.cad.attach(canvas);
+    ensureGuideLoaded(false);
     let dragging = false, lastX = 0, lastY = 0;
     canvas.onpointerdown = (e) => {
       dragging = true;
@@ -460,7 +578,41 @@
         });
       }
     } else if (state.tab === 2) {
+      const g = state.guide;
+      if (g.playing && g.activePreview) {
+        const rows = g.clips[g.clip] || [];
+        if (rows.length > 1) {
+          const targetT = g.playStartFrameT + (performance.now() - g.playStartMs);
+          let idx = g.frameIdx;
+          while (idx + 1 < rows.length && Number(rows[idx + 1][0]) <= targetT) {
+            idx += 1;
+          }
+          g.frameIdx = idx;
+          applyGuideFrame(true);
+          if (idx >= rows.length - 1) {
+            g.playing = false;
+            const pb = document.querySelector('[data-act="guide-play"]');
+            if (pb) {
+              pb.textContent = "播放";
+              pb.className = "primary";
+            }
+          }
+        } else {
+          g.playing = false;
+        }
+      }
       state.cad.render(tlm, ext, state.leftLeg, state.rightLeg, state.palette);
+      put("cad-z-chip", `base_z ${state.cad.getFrameBaseZ().toFixed(3)} m`);
+      if (state.lastPreflight && state.lastPreflight.passed && state.lastPreflightMonoMs > 0) {
+        const ageMs = performance.now() - state.lastPreflightMonoMs;
+        if (ageMs >= 500) {
+          const pfb = $("v63-pf-badge");
+          if (pfb && pfb.textContent !== "EXPIRED (>500ms)") {
+            pfb.textContent = "EXPIRED (>500ms)";
+            pfb.className = "badge warn";
+          }
+        }
+      }
       window.MC02Cad.drawSagittalLeg($("leg-canvas-0"), state.leftLeg, 0, state.palette);
       window.MC02Cad.drawSagittalLeg($("leg-canvas-1"), state.rightLeg, 1, state.palette);
       window.MC02Cad.drawAdi($("adi-canvas"), tlm?.roll_deg || 0, tlm?.pitch_deg || 0, state.palette);
@@ -712,6 +864,8 @@
       state.standupModes = msg.standup_modes || [];
       state.groundProfiles = msg.ground_profiles || [];
       state.screeningThresholds = msg.screening_thresholds || {};
+      state.v63Specs = msg.v63_specs || {};
+      if (msg.last_preflight) state.lastPreflight = msg.last_preflight;
       state.rlDump = msg.rl_dump || msg.status?.rl_dump || null;
       state.serialPorts = msg.serial_ports || [];
       state.wpm = msg.wpm_pro || state.status.wpm_pro || null;
@@ -795,6 +949,27 @@
         state.uiStandupMode = Number(a.result_i16[2] || 0);
         state.uiRouteMode = state.uiStandupMode === 4 ? "legacy" : (state.uiStandupMode === 1 || state.uiStandupMode === 3 ? "lqr" : "unified");
         if (state.tab === 4) renderActiveTab(true);
+      } else if (a.cmd_id === 0x17) {
+        if (a.preflight) {
+          state.lastPreflight = a.preflight;
+          state.lastPreflightMonoMs = performance.now();
+        } else {
+          state.lastPreflight = {
+            passed: false,
+            config_version: null,
+            nonce: a.detail_u32 || 0,
+            reserved_u32: a.reserved_u32 ?? 0,
+            detail: a.detail_message || a.status_message || "0x17 預檢拒絕",
+          };
+          state.lastPreflightMonoMs = 0;
+        }
+        if (state.tab === 2 || state.tab === 4) renderActiveTab(true);
+      } else if (a.cmd_id === 0x14 || a.cmd_id === 0x12) {
+        state.lastZeroEcho = `${a.ts || ""} [0x${Number(a.cmd_id).toString(16).toUpperCase()}] status=${a.status} ${a.status_message}${detail}${rtt}`;
+        if (state.tab === 2) put("v63-zero-echo", state.lastZeroEcho);
+      } else if (a.cmd_id === 0x13 || a.cmd_id === 0x15 || a.cmd_id === 0x16) {
+        state.lastDiagEcho = `${a.ts || ""} [0x${Number(a.cmd_id).toString(16).toUpperCase()}] status=${a.status} ${a.status_message}${detail}${rtt}`;
+        if (state.tab === 2) put("v63-diag-echo", state.lastDiagEcho);
       }
     } else if (type === "keymap") {
       if (msg.data) {
@@ -1057,6 +1232,109 @@
         state.cad.setTare(arg, state.tlm);
         renderActiveTab(true);
         return;
+      case "guide-reload":
+        ensureGuideLoaded(true);
+        return;
+      case "guide-clip":
+        if (state.guide.clips[arg] && state.guide.clips[arg].length) {
+          state.guide.clip = arg;
+          state.guide.frameIdx = 0;
+          state.guide.playing = false;
+          state.guide.activePreview = true;
+          applyGuideFrame(false);
+          renderActiveTab(true);
+        }
+        return;
+      case "guide-play": {
+        const g = state.guide;
+        const rows = g.clips[g.clip] || [];
+        if (!rows.length) return;
+        g.activePreview = true;
+        if (!g.playing) {
+          if (g.frameIdx >= rows.length - 1) g.frameIdx = 0;
+          g.playStartMs = performance.now();
+          g.playStartFrameT = Number(rows[g.frameIdx][0] || 0);
+          g.playing = true;
+        } else {
+          g.playing = false;
+        }
+        applyGuideFrame(false);
+        renderActiveTab(true);
+        return;
+      }
+      case "guide-replay": {
+        const g = state.guide;
+        const rows = g.clips[g.clip] || [];
+        if (!rows.length) return;
+        g.frameIdx = 0;
+        g.activePreview = true;
+        g.playStartMs = performance.now();
+        g.playStartFrameT = Number(rows[0][0] || 0);
+        g.playing = true;
+        applyGuideFrame(false);
+        renderActiveTab(true);
+        return;
+      }
+      case "guide-live":
+        state.guide.playing = false;
+        state.guide.activePreview = false;
+        applyGuideFrame(false);
+        renderActiveTab(true);
+        return;
+      case "guide-ghost":
+        state.guide.showGhost = !state.guide.showGhost;
+        applyGuideFrame(false);
+        renderActiveTab(true);
+        return;
+      case "v63-zero": {
+        const op = Number(arg);
+        if (op === 1 || op === 3) {
+          if (state.pendingZeroOp !== op) {
+            state.pendingZeroOp = op;
+            clearTimeout(state.zeroConfirmTimer);
+            state.zeroConfirmTimer = setTimeout(() => {
+              state.pendingZeroOp = -1;
+              if (state.tab === 2) renderActiveTab(true);
+            }, 5000);
+            showAckBanner(`請在 5 秒內再次點擊確認執行 0x14 op=${op} 寫入 RAM（保持機器人靜止垂直對齊）`, false);
+            renderActiveTab(true);
+            return;
+          }
+          clearTimeout(state.zeroConfirmTimer);
+          state.pendingZeroOp = -1;
+        }
+        sendWs({ type: "zero_measured", op });
+        if (state.tab === 2) renderActiveTab(true);
+        return;
+      }
+      case "v63-preflight":
+        sendWs({ type: "stand_preflight" });
+        return;
+      case "v63-hip-diag": {
+        const sub = Number($("v63-diag-sub")?.value ?? state.guide.diagSubcode ?? 0);
+        state.guide.diagSubcode = sub;
+        sendWs({ type: "hip_diag", subcode: sub });
+        return;
+      }
+      case "v63-clear-hip": {
+        const idx = Number($("v63-clr-hip")?.value ?? state.guide.clearHipIdx ?? 255);
+        state.guide.clearHipIdx = idx;
+        sendWs({ type: "clear_hip_error", hip_index: idx });
+        return;
+      }
+      case "v63-idle-poll": {
+        const dur = Number($("v63-poll-dur")?.value ?? state.guide.pollDurMs ?? 5000);
+        const itv = Number($("v63-poll-int")?.value ?? state.guide.pollIntMs ?? 200);
+        state.guide.pollDurMs = dur;
+        state.guide.pollIntMs = itv;
+        sendWs({
+          type: "idle_hip_poll",
+          mask: state.guide.pollMask & 0x0F,
+          duration_ms: dur,
+          interval_ms: itv,
+        });
+        return;
+      }
       case "sc-group":
         state.scope.groupIdx = Number(arg);
         state.scope.mutedMask = 0;
@@ -1283,6 +1561,29 @@
           renderActiveTab(true);
         }
         return;
+      case "hajimi-board":
+        state.hajimiBoard = arg || "dm_mc02";
+        renderActiveTab(true);
+        return;
+      case "hajimi-load":
+        state.hajimiLoaded = true;
+        renderActiveTab(true);
+        return;
+      case "hajimi-reload":
+        state.hajimiReloadSeq += 1;
+        state.hajimiLoaded = true;
+        renderActiveTab(true);
+        return;
+      case "hajimi-unload":
+        state.hajimiLoaded = false;
+        renderActiveTab(true);
+        return;
+      case "hajimi-open": {
+        const board = state.hajimiBoard || "dm_mc02";
+        const url = `https://captainkaz.github.io/hajimi/?board=${encodeURIComponent(board)}`;
+        window.open(url, "_blank", "noopener,noreferrer");
+        return;
+      }
     }
   }
 
@@ -1318,6 +1619,28 @@
     } else if (el.id === "cli-search") {
       state.cliSearch = el.value;
       renderCliTerminal();
+    } else if (el.id === "guide-scrubber") {
+      const g = state.guide;
+      g.playing = false;
+      g.activePreview = true;
+      g.frameIdx = Number(el.value) | 0;
+      applyGuideFrame(true);
+      const badge = $("guide-mode-badge");
+      if (badge) {
+        badge.textContent = `PREVIEW · ${g.clip}`;
+        badge.className = "badge warn";
+      }
+      const pb = document.querySelector('[data-act="guide-play"]');
+      if (pb) {
+        pb.textContent = "播放";
+        pb.className = "primary";
+      }
+    } else if (el.id === "v63-diag-sub") {
+      state.guide.diagSubcode = Number(el.value);
+    } else if (el.id === "v63-poll-dur") {
+      state.guide.pollDurMs = Number(el.value);
+    } else if (el.id === "v63-poll-int") {
+      state.guide.pollIntMs = Number(el.value);
     } else if (el.dataset.kmAxis !== undefined) {
       const idx = Number(el.dataset.kmAxis);
       const field = el.dataset.kmField;
@@ -1353,7 +1676,13 @@
 
   document.addEventListener("change", (e) => {
     const el = e.target;
-    if (el.dataset.kmMask !== undefined) {
+    if (el.id === "v63-clr-hip") {
+      state.guide.clearHipIdx = Number(el.value);
+    } else if (el.dataset.v63PollBit !== undefined) {
+      const bit = 1 << Number(el.dataset.v63PollBit);
+      if (el.checked) state.guide.pollMask |= bit;
+      else state.guide.pollMask &= (~bit) & 0x0F;
+    } else if (el.dataset.kmMask !== undefined) {
       const actIdx = Number(el.dataset.kmMask);
       const bitMask = Number(el.dataset.btnMask);
       if (el.checked) state.keymapDraft.actionMasks[actIdx] |= bitMask;

@@ -83,6 +83,25 @@ ACT_RUN_BENCHMARK = 0x0E
 ACT_SET_STANDUP_MODE = 0x0F
 ACT_TRIGGER_RECOVERY = 0x10
 ACT_SET_CHASSIS_MODE = 0x11
+ACT_ZERO_HIPS_FLOOR = 0x12
+ACT_READ_HIP_DIAG = 0x13
+ACT_ZERO_HIPS_MEASURED = 0x14
+ACT_CLEAR_HIP_ERROR = 0x15
+ACT_SET_IDLE_HIP_POLL = 0x16
+ACT_STAND_PREFLIGHT = 0x17
+
+# 0x17 read-only P2 preflight schema tag
+STAND_PREFLIGHT_V1_P2 = 0x5102
+
+# 0x12 floor zero ops
+ZERO_FLOOR_OP_CHECK = 0
+ZERO_FLOOR_OP_COMMIT = 1
+ZERO_FLOOR_OP_SHOW = 2
+
+# Firmware sync & bus isolation metadata
+FIRMWARE_SYNC_TAG = "v6.3 bus-isolation · aabaf7a · v3b best"
+BUS_FDCAN1_SUMMARY = "FDCAN1: 四髖 CyberGear (LF=5, LR=3, RF=4, RR=2) · 獨立匯流排"
+BUS_FDCAN2_SUMMARY = "FDCAN2: 雙輪電調 / 雲台 (與四髖 FDCAN1 硬隔離)"
 
 # Command / observation physical limits (v6.3)
 OBS_DIM_V63 = 145
@@ -326,11 +345,63 @@ def ack_status_message(status: int) -> str:
     }.get(status, f"未知應答狀態 ({status})")
 
 
+def preflight_fault_message(fault: int) -> str:
+    return {
+        0: "無故障",
+        4: "TILT_EXCEEDED · 啟動傾角超限",
+        5: "關節角或髖差超限",
+        9: "擺角超限",
+        10: "START_FOLD · 折疊量超限（以韌體拒絕為準）",
+        11: "左右腿不對稱",
+        12: "運動速度超限",
+        13: "缺少三輪新鮮有效 MIT 回饋",
+        14: "回饋幀異常",
+        15: "控制採樣間隙超限",
+        16: "急停狀態",
+    }.get(fault, f"韌體拒絕 fault={fault}")
+
+
 def ack_detail_message(
-    cmd_id: int, status: int, result_i16: Sequence[int], detail_u32: int
+    cmd_id: int,
+    status: int,
+    result_i16: Sequence[int],
+    detail_u32: int,
+    reserved_u32: int = 0,
 ) -> str:
-    if cmd_id in (ACT_ARM_TELEOP, ACT_TIMED_RUN) and status == ACK_ERR_SENSOR_OFFLINE:
+    if cmd_id == ACT_STAND_PREFLIGHT:
+        fault_code = int(result_i16[0]) if len(result_i16) >= 1 else -1
+        schema_tag = (int(result_i16[1]) & 0xFFFF) if len(result_i16) >= 2 else 0
+        schema_ok = (
+            len(result_i16) >= 4
+            and schema_tag == STAND_PREFLIGHT_V1_P2
+            and reserved_u32 == 0
+        )
+        if status == ACK_ERR_UNSUPPORTED:
+            return "韌體不支援 0x17 V1 P2，或當前配置不符合 P2"
+        if not schema_ok:
+            return f"schema=0x{schema_tag:04X}, nonce=0x{detail_u32:08X}, rsv=0x{reserved_u32:X}"
+        cfg_ver = (int(result_i16[2]) & 0xFFFF) | ((int(result_i16[3]) & 0xFFFF) << 16)
+        if status == ACK_OK and fault_code == 0:
+            return f"P2 V1 通過 (0x5102), cfg=0x{cfg_ver:08X}, nonce=0x{detail_u32:08X}"
+        if status == ACK_ERR_NOT_STATIONARY:
+            return f"{preflight_fault_message(fault_code)} (cfg=0x{cfg_ver:08X}, nonce=0x{detail_u32:08X})"
+        return f"fault={fault_code} ({preflight_fault_message(fault_code)}), cfg=0x{cfg_ver:08X}, nonce=0x{detail_u32:08X}"
+    if cmd_id in (ACT_ZERO_HIPS_FLOOR, ACT_ZERO_HIPS_MEASURED) and len(result_i16) >= 4:
+        mrad = f"LF/LR/RF/RR={result_i16[0]}/{result_i16[1]}/{result_i16[2]}/{result_i16[3]} mrad"
+        if detail_u32 != 0:
+            return f"{mrad}, detail=0x{detail_u32:X}"
+        return mrad
+    if cmd_id in (ACT_READ_HIP_DIAG, ACT_CLEAR_HIP_ERROR, ACT_SET_IDLE_HIP_POLL):
         parts: List[str] = []
+        if len(result_i16) >= 4 and any(v != 0 for v in result_i16):
+            parts.append(f"r={result_i16[0]}/{result_i16[1]}/{result_i16[2]}/{result_i16[3]}")
+        if detail_u32 != 0:
+            parts.append(f"detail=0x{detail_u32:X}")
+        if reserved_u32 != 0:
+            parts.append(f"rsv=0x{reserved_u32:X}")
+        return ", ".join(parts)
+    if cmd_id in (ACT_ARM_TELEOP, ACT_TIMED_RUN) and status == ACK_ERR_SENSOR_OFFLINE:
+        parts = []
         if (detail_u32 & ACK_DETAIL_IMU_OFFLINE) != 0:
             parts.append("IMU 離線 (0x100)")
         if (detail_u32 & ACK_DETAIL_STOP_INCOMPLETE) != 0:
@@ -379,6 +450,12 @@ def cmd_name(cmd_id: int) -> str:
         ACT_SET_STANDUP_MODE: "切換起身模式 / 雲台保持",
         ACT_TRIGGER_RECOVERY: "觸發 360° 倒地自扶正 [v6.3 保留]",
         ACT_SET_CHASSIS_MODE: "切換底盤運動模態 [v6.3 保留]",
+        ACT_ZERO_HIPS_FLOOR: "平地髖關節歸零 [舊版 0x12]",
+        ACT_READ_HIP_DIAG: "讀取四髖失能診斷 [0x13]",
+        ACT_ZERO_HIPS_MEASURED: "小腿垂直/實測髖歸零 [0x14]",
+        ACT_CLEAR_HIP_ERROR: "清除髖關節電機故障 [0x15]",
+        ACT_SET_IDLE_HIP_POLL: "設定失能髖關節限時輪詢 [0x16]",
+        ACT_STAND_PREFLIGHT: "P2 只讀起身預檢 V1 [0x17]",
         ACT_PICO_RUMBLE_LED_TEST: "手柄燈條與震動測試",
         ACT_PICO_LOCK_DS5_MAC: "手柄藍牙 MAC 白名單綁定",
         ACT_PICO_FORGET_BT_KEYS: "清除 Pico 藍牙配對金鑰",
@@ -823,6 +900,7 @@ class AckFrame:
     status: int
     result_i16: Tuple[int, int, int, int] = (0, 0, 0, 0)
     detail_u32: int = 0
+    reserved_u32: int = 0
 
     @property
     def is_ok(self) -> bool:
@@ -836,11 +914,12 @@ class AckFrame:
             "status": self.status,
             "status_message": ack_status_message(self.status),
             "detail_message": ack_detail_message(
-                self.cmd_id, self.status, self.result_i16, self.detail_u32
+                self.cmd_id, self.status, self.result_i16, self.detail_u32, self.reserved_u32
             ),
             "ok": self.is_ok,
             "result_i16": list(self.result_i16),
             "detail_u32": self.detail_u32,
+            "reserved_u32": self.reserved_u32,
         }
 
 
@@ -951,6 +1030,121 @@ def encode_app_command(
         *f32_vals,
     )
     return body + struct.pack("<H", crc16_ccitt(body))
+
+
+def _to_i16_bits(u16: int) -> int:
+    val = u16 & 0xFFFF
+    return val - 0x10000 if val >= 0x8000 else val
+
+
+def encode_stand_preflight(seq: int, nonce: int) -> bytes:
+    """Encode 0x17 read-only P2 preflight V1 with signed 16-bit nonce low/high halfwords."""
+    if isinstance(nonce, bool) or not isinstance(nonce, int) or not (1 <= nonce <= 0xFFFFFFFF):
+        raise ValueError(f"nonce must be int in 1..0xFFFFFFFF, got {nonce!r}")
+    lo_i16 = _to_i16_bits(nonce & 0xFFFF)
+    hi_i16 = _to_i16_bits((nonce >> 16) & 0xFFFF)
+    return encode_app_command(
+        seq=seq,
+        cmd_id=ACT_STAND_PREFLIGHT,
+        arg_u8=1,
+        arg_i16=(lo_i16, hi_i16, 0, 0),
+        arg_f32=(0.0, 0.0, 0.0),
+    )
+
+
+def parse_stand_preflight_ack(ack: AckFrame, expected_nonce: int) -> Dict[str, object]:
+    """Validate and decode a 0x17 V1 P2 preflight ACK matching StandPreflight.kt."""
+    fault_code = int(ack.result_i16[0]) if len(ack.result_i16) >= 1 else None
+    schema_version = int(ack.result_i16[1]) if len(ack.result_i16) >= 2 else None
+    cmd_ok = ack.cmd_id == ACT_STAND_PREFLIGHT
+    schema_ok = (
+        cmd_ok
+        and len(ack.result_i16) == 4
+        and ack.result_i16[1] == STAND_PREFLIGHT_V1_P2
+        and (ack.detail_u32 & 0xFFFFFFFF) == (expected_nonce & 0xFFFFFFFF)
+        and ack.reserved_u32 == 0
+    )
+    config_version: Optional[int] = None
+    if schema_ok:
+        config_version = (ack.result_i16[2] & 0xFFFF) | ((ack.result_i16[3] & 0xFFFF) << 16)
+    passed = schema_ok and ack.status == ACK_OK and fault_code == 0
+
+    if not cmd_ok:
+        detail = f"ACK 指令 ID 不匹配: 0x{ack.cmd_id:02X} != 0x17"
+    elif ack.status == ACK_ERR_UNSUPPORTED:
+        detail = "韌體不支援 0x17 V1 P2，或當前配置不符合 P2"
+    elif not schema_ok:
+        detail = "只讀預檢協議 (0x5102)、隨機數 nonce 或 reserved_u32 欄位不匹配"
+    elif passed:
+        detail = "P2 Headless 純力矩、保護參數、低速及三輪有效 MIT 已由韌體瞬時核驗（500 ms 有效）"
+    elif ack.status == ACK_ERR_ARMED:
+        detail = "韌體忙或尚未完全失能"
+    elif ack.status == ACK_ERR_INVALID_ARG:
+        detail = "只讀預檢請求參數非法"
+    elif ack.status == ACK_ERR_NOT_STATIONARY and fault_code is not None:
+        detail = preflight_fault_message(fault_code)
+    else:
+        detail = f"只讀預檢拒絕 status={ack.status} fault={fault_code}"
+
+    return {
+        "passed": passed,
+        "schema_ok": schema_ok,
+        "cmd_id": ack.cmd_id,
+        "seq": ack.seq,
+        "status": ack.status,
+        "fault_code": fault_code,
+        "fault_message": preflight_fault_message(fault_code) if fault_code is not None else "",
+        "schema_version": schema_version,
+        "config_version": config_version,
+        "nonce": ack.detail_u32,
+        "expected_nonce": expected_nonce,
+        "reserved_u32": ack.reserved_u32,
+        "detail": detail,
+    }
+
+
+def encode_zero_hips_measured(seq: int, op: int) -> bytes:
+    """Encode 0x14 measured/vertical hip zero calibration (op 0..3)."""
+    if isinstance(op, bool) or not isinstance(op, int) or not (0 <= op <= 3):
+        raise ValueError(f"zero_hips_measured op must be int in 0..3, got {op!r}")
+    return encode_app_command(seq=seq, cmd_id=ACT_ZERO_HIPS_MEASURED, arg_u8=op)
+
+
+def encode_read_hip_diag(seq: int, subcode: int = 0) -> bytes:
+    """Encode 0x13 disarmed hip diagnostic read."""
+    if isinstance(subcode, bool) or not isinstance(subcode, int) or not (0 <= subcode <= 0xFF):
+        raise ValueError(f"read_hip_diag subcode must be int in 0..255, got {subcode!r}")
+    return encode_app_command(seq=seq, cmd_id=ACT_READ_HIP_DIAG, arg_u8=subcode)
+
+
+def encode_clear_hip_error(seq: int, hip_index: int = 0xFF) -> bytes:
+    """Encode 0x15 clear hip motor error (0..3 for LF/LR/RF/RR, 0xFF for all)."""
+    if isinstance(hip_index, bool) or not isinstance(hip_index, int) or not (
+        0 <= hip_index <= 3 or hip_index == 0xFF
+    ):
+        raise ValueError(f"clear_hip_error hip_index must be 0..3 or 0xFF, got {hip_index!r}")
+    return encode_app_command(seq=seq, cmd_id=ACT_CLEAR_HIP_ERROR, arg_u8=hip_index)
+
+
+def encode_set_idle_hip_poll(seq: int, mask: int, duration_ms: int, interval_ms: int) -> bytes:
+    """Encode 0x16 timed idle hip diagnostic polling window."""
+    if isinstance(mask, bool) or not isinstance(mask, int) or not (0 <= mask <= 0x0F):
+        raise ValueError(f"idle_hip_poll mask must be int in 0..0x0F, got {mask!r}")
+    if isinstance(duration_ms, bool) or not isinstance(duration_ms, int) or not (
+        0 <= duration_ms <= 32767
+    ):
+        raise ValueError(f"idle_hip_poll duration_ms must be int in 0..32767, got {duration_ms!r}")
+    if isinstance(interval_ms, bool) or not isinstance(interval_ms, int) or not (
+        0 <= interval_ms <= 32767
+    ):
+        raise ValueError(f"idle_hip_poll interval_ms must be int in 0..32767, got {interval_ms!r}")
+    return encode_app_command(
+        seq=seq,
+        cmd_id=ACT_SET_IDLE_HIP_POLL,
+        arg_u8=mask,
+        arg_i16=(duration_ms, interval_ms, 0, 0),
+        arg_f32=(0.0, 0.0, 0.0),
+    )
 
 
 def decode_app_command(raw: Union[bytes, bytearray, memoryview]) -> Optional[Dict[str, object]]:
@@ -1089,7 +1283,7 @@ def encode_ack(ack: AckFrame) -> bytes:
         ack.status & 0xFF,
         *res,
         ack.detail_u32 & 0xFFFFFFFF,
-        0,
+        ack.reserved_u32 & 0xFFFFFFFF,
     )
     return body + struct.pack("<H", crc16_ccitt(body))
 
@@ -1219,6 +1413,7 @@ def decode_ack(raw: Union[bytes, bytearray, memoryview], offset: int = 0) -> Opt
         status=vals[5],
         result_i16=tuple(vals[6:10]),
         detail_u32=vals[10],
+        reserved_u32=vals[11],
     )
 
 

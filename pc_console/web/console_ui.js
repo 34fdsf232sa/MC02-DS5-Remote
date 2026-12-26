@@ -324,8 +324,43 @@
   function renderPoseTab(st) {
     const tare = st.cadTare || "none";
     const cam = st.cadCam || "iso";
+    const g = st.guide || {};
+    const clips = g.clips || {};
+    const clipDefs = [
+      { id: "calibrate", label: "calibrate", sub: "垂直标定" },
+      { id: "manual", label: "manual", sub: "手工摆放" },
+      { id: "stand", label: "stand", sub: "v3b 起身" },
+      { id: "stand_p5", label: "stand_p5", sub: "P5 LQR" },
+    ];
+    const activeRows = clips[g.clip] || [];
+    const maxIdx = Math.max(0, activeRows.length - 1);
+    const frameIdx = Math.min(g.frameIdx || 0, maxIdx);
+    const curRow = activeRows[frameIdx] || null;
+    const tlm = st.tlm || {};
+    const disarmed = !tlm.is_armed && !tlm.is_hw_enabled && !tlm.is_ds5_deadman;
+    const specs = st.v63Specs || {};
+    const syncTag = specs.firmware_sync_tag || "v6.3 bus-isolation · aabaf7a · v3b best";
+    const bus1 = specs.bus_fdcan1_summary || "FDCAN1: 四髖 CyberGear (LF=5, LR=3, RF=4, RR=2) · 獨立匯流排";
+    const bus2 = specs.bus_fdcan2_summary || "FDCAN2: 雙輪電調 / 雲台 (與四髖 FDCAN1 硬隔離)";
+    const guideBadge = g.loaded
+      ? (Object.keys(clips).length >= 4 ? "GUIDE V2 · 4-CLIP" : `GUIDE V${g.version || 1} · ${Object.keys(clips).length}-CLIP`)
+      : (g.statusCode === 404 ? "GUIDE 404 · 待同步" : (g.loading ? "GUIDE LOADING..." : "GUIDE STANDBY"));
+    const pf = st.lastPreflight || null;
+    const pfBadgeCls = !pf ? "outline" : (pf.passed ? "" : "fail");
+    const pfBadgeTxt = !pf ? "WAIT" : (pf.passed ? "PASS · V1 P2" : "REJECT");
+    const mMask = g.pollMask ?? 0x0F;
+
     const cadBody = `
-      <canvas id="cad-canvas" class="stage"></canvas>
+      <div class="cad-viewport-wrap">
+        <canvas id="cad-canvas" class="stage"></canvas>
+        <div class="cad-overlay-legend mono">
+          <span class="leg-chip passText">━ +X FRONT</span>
+          <span class="leg-chip accentText">━ +Y LEFT</span>
+          <span class="leg-chip">Z=0 · 0.10m GRID</span>
+          <span class="leg-chip warnText" id="cad-ghost-chip" ${g.showGhost && activeRows.length ? "" : "hidden"}>┆ TARGET GHOST</span>
+          <span class="leg-chip" id="cad-z-chip">base_z -- m</span>
+        </div>
+      </div>
       <div class="between" style="flex-wrap:wrap;gap:8px">
         <div class="group" style="flex:1">
           <button type="button" data-act="cad-cam:iso" aria-pressed="${cam === "iso"}">ISO</button>
@@ -340,7 +375,21 @@
           <button type="button" data-act="cad-tare:full" aria-pressed="${tare === "full"}">UI 全姿態歸零</button>
         </div>
       </div>
-      <small>左鍵拖曳旋轉、滾輪縮放。Display Tare 僅於前端疊加參考系，絕不改動下位機標定。</small>
+      <div class="well stack" style="gap:8px">
+        <div class="between" style="flex-wrap:wrap;gap:6px">
+          <span class="badge ${g.activePreview ? "warn" : "outline"}" id="guide-mode-badge">${g.activePreview ? `PREVIEW · ${esc(g.clip)}` : "LIVE TELEMETRY"}</span>
+          <span class="badge outline" id="guide-stage-badge">${esc(st.guideStageLabel || "待命")}</span>
+          <output id="guide-time-out" class="mono">${curRow ? `${curRow[0]} ms / base_z ${Number(curRow[3]).toFixed(3)} m` : "-- ms"}</output>
+        </div>
+        <div class="row" style="flex-wrap:wrap">
+          <button type="button" data-act="guide-play" class="${g.playing ? "caution-btn" : "primary"}" ${activeRows.length ? "" : "disabled"} style="min-height:36px">${g.playing ? "暫停" : "播放"}</button>
+          <button type="button" data-act="guide-replay" ${activeRows.length ? "" : "disabled"} style="min-height:36px">重播</button>
+          <button type="button" data-act="guide-live" aria-pressed="${!g.activePreview}" style="min-height:36px">實時遙測</button>
+          <button type="button" data-act="guide-ghost" aria-pressed="${Boolean(g.showGhost)}" ${activeRows.length ? "" : "disabled"} style="min-height:36px">琥珀虛影</button>
+        </div>
+        <input type="range" id="guide-scrubber" min="0" max="${maxIdx}" step="1" value="${frameIdx}" ${activeRows.length ? "" : "disabled"} aria-label="動畫進度條">
+      </div>
+      <small>左鍵拖曳旋轉、滾輪縮放。已啟用 Z=0 地面網格（0.10 m）與動態 base_z 取景，避免起立至 0.41 m 截頂。</small>
     `;
 
     const legsBody = `
@@ -396,12 +445,105 @@
       </div>
     `;
 
-    return bandHtml(3, "38 連桿全車 3D 姿態與閉鏈運動學", "3D CAD // SAGITTAL // ADI")
+    const v63Body = `
+      <div class="v63-sync-strip">
+        <span class="badge knock">${esc(syncTag)}</span>
+        <div class="bus-iso-chip"><strong>FDCAN1</strong><span>${esc(bus1)}</span></div>
+        <div class="bus-iso-chip"><strong>FDCAN2</strong><span>${esc(bus2)}</span></div>
+        <span class="badge ${g.loaded ? "" : "warn"}" id="guide-asset-badge">${esc(guideBadge)}</span>
+      </div>
+      <div class="v63-grid">
+        <div class="well stack">
+          <div class="between">
+            <strong>机器人摆放与 v3b 动画预览 (p2_guide.json)</strong>
+            <button type="button" data-act="guide-reload" style="flex:0 0 110px;min-height:30px">重新載入</button>
+          </div>
+          <div class="group">
+            ${clipDefs.map((c) => {
+              const has = Array.isArray(clips[c.id]) && clips[c.id].length > 0;
+              return `<button type="button" data-act="guide-clip:${c.id}" aria-pressed="${g.clip === c.id}" ${has ? "" : "disabled"} title="${has ? `${clips[c.id].length} 幀` : "當前 p2_guide.json 尚未包含此段"}">
+                <div>${esc(c.label)}</div><small>${esc(c.sub)}${has ? ` (${clips[c.id].length})` : " [待同步]"}</small>
+              </button>`;
+            }).join("")}
+          </div>
+          <div class="group">
+            <button type="button" data-act="cad-cam:iso" aria-pressed="${cam === "iso"}" style="min-height:34px">ISO</button>
+            <button type="button" data-act="cad-cam:side" aria-pressed="${cam === "side"}" style="min-height:34px">SIDE</button>
+            <button type="button" data-act="cad-cam:front" aria-pressed="${cam === "front"}" style="min-height:34px">FRONT</button>
+            <button type="button" data-act="cad-cam:top" aria-pressed="${cam === "top"}" style="min-height:34px">TOP</button>
+            <button type="button" data-act="cad-cam:reset" style="min-height:34px">RESET</button>
+          </div>
+          <small class="mono" id="guide-pose-summary">${curRow ? `frame=${frameIdx + 1}/${activeRows.length} | q=[${Number(curRow[11]).toFixed(3)}, ${Number(curRow[8]).toFixed(3)}, ${Number(curRow[18]).toFixed(3)}, ${Number(curRow[15]).toFixed(3)}] rad` : esc(g.error || "等待 /assets/chassis/p2_guide.json 就緒…")}</small>
+        </div>
+
+        <div class="well stack">
+          <div class="between">
+            <strong>0x14 垂直 / 实测髋零点标定 (RAM)</strong>
+            <span class="badge ${disarmed ? "" : "fail"}">${disarmed ? "DISARMED OK" : "LOCKED · ARMED"}</span>
+          </div>
+          <small>模型垂直小腿參考角：前髖 ≈ +0.724 rad、後髖 ≈ +1.188 rad。寫入 RAM 前請確認機腹導輪與雙主輪貼地並使用直角尺對齊。</small>
+          <div class="grid-2">
+            <button type="button" data-act="v63-zero:0" style="min-height:36px">平地實測預覽 (op=0)</button>
+            <button type="button" data-act="v63-zero:1" class="${st.pendingZeroOp === 1 ? "danger" : "caution-btn"}" ${disarmed ? "" : "disabled"} style="min-height:36px">${st.pendingZeroOp === 1 ? "再點確認寫 RAM (op=1)" : "平地寫入 RAM (op=1)"}</button>
+            <button type="button" data-act="v63-zero:2" style="min-height:36px">小腿垂直預覽 (op=2)</button>
+            <button type="button" data-act="v63-zero:3" class="${st.pendingZeroOp === 3 ? "danger" : "caution-btn"}" ${disarmed ? "" : "disabled"} style="min-height:36px">${st.pendingZeroOp === 3 ? "再點確認寫 RAM (op=3)" : "小腿垂直寫入 RAM (op=3)"}</button>
+          </div>
+          <div class="well mono v63-echo" id="v63-zero-echo">${esc(st.lastZeroEcho || "尚未收到 0x14 標定應答")}</div>
+        </div>
+
+        <div class="well stack">
+          <div class="between">
+            <strong>0x17 V1 P2 只读预检 (0x5102 · 500 ms)</strong>
+            <span class="badge ${pfBadgeCls}" id="v63-pf-badge">${esc(pfBadgeTxt)}</span>
+          </div>
+          <small>嚴格編碼 <code>arg_u8=1</code> 與有符號 16-bit 隨機數低/高半字；核對 <code>0x5102</code>、<code>nonce</code>、<code>reserved_u32==0</code>。</small>
+          <div class="row">
+            <button type="button" data-act="v63-preflight" class="primary" style="min-height:38px">執行 0x17 只讀預檢</button>
+          </div>
+          <div class="well mono v63-echo" id="v63-pf-echo">${pf ? esc(`cfg=0x${pf.config_version != null ? Number(pf.config_version).toString(16).padStart(8, "0").toUpperCase() : "--------"} | nonce=0x${Number(pf.nonce || 0).toString(16).padStart(8, "0").toUpperCase()} | rsv=${pf.reserved_u32}\n${pf.detail}`) : "尚未執行 0x17 V1 P2 預檢"}</div>
+        </div>
+
+        <div class="well stack">
+          <div class="between">
+            <strong>0x13 / 0x15 / 0x16 失能诊断控制</strong>
+            <span class="badge outline">BUS ISOLATED</span>
+          </div>
+          <div class="row">
+            <label class="stack" style="flex:0 0 92px"><small>0x13 SUB</small><input type="number" id="v63-diag-sub" min="0" max="255" value="${esc(g.diagSubcode ?? 0)}"></label>
+            <button type="button" data-act="v63-hip-diag" style="align-self:end;min-height:40px">讀取四髖診斷 (0x13)</button>
+          </div>
+          <div class="row">
+            <label class="stack" style="flex:1"><small>0x15 清除故障目標</small>
+              <select id="v63-clr-hip">
+                <option value="255" ${(g.clearHipIdx ?? 255) === 255 ? "selected" : ""}>ALL 四髖 (0xFF)</option>
+                <option value="0" ${g.clearHipIdx === 0 ? "selected" : ""}>LF 左前 (0 / ID5)</option>
+                <option value="1" ${g.clearHipIdx === 1 ? "selected" : ""}>LR 左後 (1 / ID3)</option>
+                <option value="2" ${g.clearHipIdx === 2 ? "selected" : ""}>RF 右前 (2 / ID4)</option>
+                <option value="3" ${g.clearHipIdx === 3 ? "selected" : ""}>RR 右後 (3 / ID2)</option>
+              </select>
+            </label>
+            <button type="button" data-act="v63-clear-hip" class="caution-btn" ${disarmed ? "" : "disabled"} style="align-self:end;min-height:40px">清除髖故障 (0x15)</button>
+          </div>
+          <div class="row" style="flex-wrap:wrap">
+            <div class="hip-mask-row" style="flex:1.2">
+              ${["LF", "LR", "RF", "RR"].map((lbl, i) => `<label class="hip-chk"><input type="checkbox" data-v63-poll-bit="${i}" ${(mMask & (1 << i)) ? "checked" : ""}><span>${lbl}</span></label>`).join("")}
+            </div>
+            <label class="stack" style="flex:0 0 86px"><small>時長 ms</small><input type="number" id="v63-poll-dur" min="0" max="32767" value="${esc(g.pollDurMs ?? 5000)}"></label>
+            <label class="stack" style="flex:0 0 86px"><small>間隔 ms</small><input type="number" id="v63-poll-int" min="0" max="32767" value="${esc(g.pollIntMs ?? 200)}"></label>
+          </div>
+          <button type="button" data-act="v63-idle-poll" ${disarmed ? "" : "disabled"} style="min-height:36px">設定失能限時輪詢 (0x16)</button>
+          <div class="well mono v63-echo" id="v63-diag-echo">${esc(st.lastDiagEcho || "尚未收到 0x13 / 0x15 / 0x16 診斷應答")}</div>
+        </div>
+      </div>
+    `;
+
+    return bandHtml(3, "38 連桿全車 3D 姿態與閉鏈運動學", "3D CAD // SAGITTAL // ADI // V6.3 GUIDE")
       + `<div class="panels">
-        ${panel(1, "全車 3D CAD 實時視口", "38-LINK WEBGL", cadBody)}
+        ${panel(1, "全車 3D CAD 實時視口", "38-LINK WEBGL · Z=0 GRID", cadBody)}
         ${panel(2, "左右閉鏈矢狀面解算", "O-A-C-E-F-Q-K-W", legsBody)}
         ${panel(3, "關節與力矩限位守衛", "|q|<0.80 // (-1.16,+1.06) // 18Nm", guardsBody)}
         ${panel(4, "姿態儀 (ADI) 與雲台/供電遙測", "IMU // GIMBAL // POWER", adiBody)}
+        ${panel(5, "v6.3 总线硬隔离 / 0x14 垂直标定 / 0x17 只读预检 / 机器人摆放与 v3b 动画预览", syncTag, v63Body, true)}
       </div>`;
   }
 
@@ -657,7 +799,22 @@
       <div class="grid-3">${profileCards}</div>
     `;
 
-    return bandHtml(5, "策略參數、模態與 Round 1 地面安全配置", "0x09..0x11 // P0..P5 // SCREENING // PASSIVE BUS")
+    const specs = st.v63Specs || {};
+    const pf = st.lastPreflight || null;
+    const v63QuickBody = `
+      <div class="v63-sync-strip">
+        <span class="badge knock">${esc(specs.firmware_sync_tag || "v6.3 bus-isolation · aabaf7a · v3b best")}</span>
+        <div class="bus-iso-chip"><strong>FDCAN1</strong><span>${esc(specs.bus_fdcan1_summary || "FDCAN1: 四髖 CyberGear (LF=5, LR=3, RF=4, RR=2)")}</span></div>
+        <div class="bus-iso-chip"><strong>FDCAN2</strong><span>${esc(specs.bus_fdcan2_summary || "FDCAN2: 雙輪電調 / 雲台 (硬隔離)")}</span></div>
+      </div>
+      <div class="row" style="flex-wrap:wrap">
+        <button type="button" data-act="v63-preflight" class="primary">執行 0x17 只讀預檢 (0x5102)</button>
+        <button type="button" data-act="tab:2">前往 03 POSE · 0x14 標定 / 診斷 / 動畫預覽</button>
+      </div>
+      <div class="well mono v63-echo">${pf ? esc(`${pf.passed ? "PASS" : "REJECT"} | cfg=0x${pf.config_version != null ? Number(pf.config_version).toString(16).padStart(8, "0").toUpperCase() : "--------"} | ${pf.detail}`) : "尚未執行 0x17 V1 P2 只讀預檢"}</div>
+    `;
+
+    return bandHtml(5, "策略參數、模態與 Round 1 地面安全配置", "0x09..0x17 // P0..P5 // SCREENING // PASSIVE BUS")
       + `<div class="panels">
         ${panel(1, "起身模式與 360° 自扶正", "0x0F // 0x10", standupBody, true)}
         ${panel(2, "被動總線節點、門控與 6D 輸出", "0x82 + 0x86", passiveBody)}
@@ -665,6 +822,7 @@
         ${panel(4, "力矩縮放與遙控限幅", "0x0A // 0x0B", limitsBody)}
         ${panel(5, "定時試運行與 DWT 算力負載", "0x0D // 0x0E", benchBody, true)}
         ${panel(6, "Round 1 安全檔位 p0..p5、即時篩查與 rl dump", "ROUND1 // SCREENING // DUMP", round1Body, true)}
+        ${panel(7, "v6.3 总线硬隔离与 0x17 只读预检快捷栏", "0x13..0x17 // BUS ISOLATION", v63QuickBody, true)}
       </div>`;
   }
 
@@ -820,6 +978,57 @@
       </div>`;
   }
 
+  function renderHajimiTab(st) {
+    const board = st.hajimiBoard || "dm_mc02";
+    const boards = [
+      { id: "dm_mc02", label: "DM-MC02 (CMSIS-DAP)" },
+      { id: "robomaster_board_c", label: "RM Board C (ST-Link)" },
+      { id: "robomaster_board_a", label: "RM Board A (ST-Link)" },
+    ];
+    const url = `https://captainkaz.github.io/hajimi/?board=${encodeURIComponent(board)}${st.hajimiReloadSeq ? `&r=${st.hajimiReloadSeq}` : ""}`;
+    const controlsPanel = `
+      <div class="row wrap">
+        ${boards.map((b) => `<button type="button" data-act="hajimi-board:${b.id}" aria-pressed="${board === b.id}">${esc(b.label)}</button>`).join("")}
+      </div>
+      <div class="row wrap" style="margin-top:8px">
+        <button type="button" data-act="hajimi-load" class="primary">${st.hajimiLoaded ? "已載入工作台" : "載入 HAJIMI Web IDE"}</button>
+        <button type="button" data-act="hajimi-reload" ${st.hajimiLoaded ? "" : "disabled"}>重新載入</button>
+        <button type="button" data-act="hajimi-unload" ${st.hajimiLoaded ? "" : "disabled"}>卸載釋放</button>
+        <button type="button" data-act="hajimi-open">新分頁開啟 (推薦)</button>
+      </div>
+      <p class="dim" style="margin-top:8px">
+        目標網址: <code>${esc(url)}</code>。使用 WebUSB (ST-Link) / WebHID (CMSIS-DAP) 燒錄與 Web GDB 除錯時，建議桌面版 Chrome / Edge 並確保在 <code>http://localhost</code> 或 HTTPS 下開啟。
+        使用探針連接 MC02 前，請先確認底盤已失能，避免與本控制台搶佔同一除錯埠。
+      </p>
+    `;
+    const framePanel = st.hajimiLoaded
+      ? `<div class="hajimi-frame-wrap">
+          <iframe
+            id="hajimi-iframe"
+            class="hajimi-frame"
+            src="${esc(url)}"
+            title="HAJIMI Web IDE (${esc(board)})"
+            allow="usb; hid; serial; clipboard-read; clipboard-write; fullscreen"
+            allowfullscreen
+          ></iframe>
+        </div>`
+      : `<div class="hajimi-placeholder">
+          <strong>HAJIMI Web IDE (Mambo) 尚未載入</strong>
+          <p class="dim">為避免離線環境或賽場網路下出現空白畫面，此頁面採按需載入。點擊上方「載入 HAJIMI Web IDE」即可於本頁嵌入，或點擊「新分頁開啟」以取得完整 WebUSB / WebHID 授權體驗。</p>
+          <div class="hajimi-feature-grid">
+            <div><strong>Web GDB 17.2 + SVD</strong><small>硬體斷點、暫存器位域、Hex Memory 與 Live Watch</small></div>
+            <div><strong>Perfetto v60 / SystemView</strong><small>中斷與任務調度時序、棧水位分析</small></div>
+            <div><strong>ARES Plotter</strong><small>多通道 RTT / SWD / 串口波形與 FFT 頻譜</small></div>
+            <div><strong>Build Analyzer</strong><small>Flash / SRAM Treemap、Pinout &amp; DTS 檢查</small></div>
+          </div>
+        </div>`;
+    return bandHtml(7, "HAJIMI Web IDE (Mambo)", "WASM LLVM // WEB GDB // PERFETTO // ARES PLOTTER", `<span class="badge outline">Apache-2.0</span>`)
+      + `<div class="panels">
+        ${panel(1, "目標板卡與嵌入控制", "DM_MC02 // WEBUSB & WEBHID", controlsPanel, true)}
+        ${panel(2, "瀏覽器端除錯與分析工作台", st.hajimiLoaded ? "IFRAME LIVE" : "STANDBY", framePanel, true)}
+      </div>`;
+  }
+
   global.MC02Ui = {
     esc,
     fmtBytes,
@@ -830,5 +1039,6 @@
     renderScopeTab,
     renderPolicyTab,
     renderSerialRecTab,
+    renderHajimiTab,
   };
 })(window);

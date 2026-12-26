@@ -127,13 +127,116 @@
       this.slots = [];
       this.linkKinds = [];
       this.models = [];
+      this.ghostModels = [];
       this.buffers = [];
       this.counts = [];
       this.picoVertices = 0;
       this.program = null;
       this.uMatrix = null;
       this.uColor = null;
+      this.uScale = null;
+      this.gridBuf = null;
+      this.gridCount = 0;
+      this.axisXBuf = null;
+      this.axisXCount = 0;
+      this.axisYBuf = null;
+      this.axisYCount = 0;
       this._rawAssetCache = null;
+      this.guideData = null;
+      this.guideRow = null;
+      this.targetGhostRow = null;
+      this.lastBaseZ = 0.193;
+      this.guideLoading = false;
+      this.guideLoadError = "";
+      this.guideStatusCode = 0;
+    }
+
+    async loadGuideAnimation(url = "/assets/chassis/p2_guide.json") {
+      if (this.guideData) {
+        return {
+          ok: true,
+          version: this.guideData.version,
+          clips: this.guideData.clips,
+          columns: this.guideData.columns,
+          meta: this.guideData.meta,
+          status: 200,
+          error: "",
+        };
+      }
+      if (this.guideLoading) {
+        return { ok: false, status: 0, error: "載入中…", clips: {} };
+      }
+      this.guideLoading = true;
+      this.guideLoadError = "";
+      try {
+        const res = await fetch(url, { cache: "no-store" });
+        this.guideStatusCode = res.status;
+        if (!res.ok) {
+          let errMsg = `HTTP ${res.status}`;
+          try {
+            const j = await res.json();
+            if (j && j.error) errMsg = j.error;
+          } catch (_) {}
+          this.guideLoadError = errMsg;
+          return { ok: false, status: res.status, error: errMsg, clips: {} };
+        }
+        const raw = await res.json();
+        const clipNames = ["calibrate", "manual", "stand", "stand_p5"];
+        const clips = {};
+        const srcClips = (raw && typeof raw.clips === "object" && raw.clips) ? raw.clips : {};
+        for (const name of clipNames) {
+          const entry = raw[name] ?? srcClips[name];
+          if (Array.isArray(entry) && entry.length > 0) {
+            clips[name] = entry;
+          } else if (entry && Array.isArray(entry.frames) && entry.frames.length > 0) {
+            clips[name] = entry.frames;
+          } else if (entry && Array.isArray(entry.rows) && entry.rows.length > 0) {
+            clips[name] = entry.rows;
+          }
+        }
+        this.guideData = {
+          version: raw.version || 1,
+          columns: Array.isArray(raw.columns) ? raw.columns : [],
+          jointOrder: Array.isArray(raw.joint_order) ? raw.joint_order : [],
+          clips,
+          meta: raw.meta || raw.phases || {},
+        };
+        return {
+          ok: true,
+          version: this.guideData.version,
+          clips,
+          columns: this.guideData.columns,
+          meta: this.guideData.meta,
+          status: 200,
+          error: "",
+        };
+      } catch (err) {
+        this.guideLoadError = err.message || "p2_guide.json 載入失敗";
+        return { ok: false, status: this.guideStatusCode || 0, error: this.guideLoadError, clips: {} };
+      } finally {
+        this.guideLoading = false;
+      }
+    }
+
+    getGuideClips() {
+      return this.guideData ? this.guideData.clips : {};
+    }
+
+    setGuideFrame(row, opts = {}) {
+      this.guideRow = Array.isArray(row) && row.length >= 22 ? row : null;
+      if (opts && Object.prototype.hasOwnProperty.call(opts, "ghostRow")) {
+        this.targetGhostRow = Array.isArray(opts.ghostRow) && opts.ghostRow.length >= 22
+          ? opts.ghostRow
+          : null;
+      }
+    }
+
+    setTargetGhost(row) {
+      this.targetGhostRow = Array.isArray(row) && row.length >= 22 ? row : null;
+    }
+
+    getFrameBaseZ() {
+      return this.lastBaseZ;
     }
 
     async ensureAssets() {
@@ -198,6 +301,7 @@
       const size = links.length;
       this.linksCount = size;
       this.models = Array.from({ length: size }, () => mat4Identity());
+      this.ghostModels = Array.from({ length: size }, () => mat4Identity());
       this.parents = new Int32Array(size);
       this.origins = Array.from({ length: size }, () => [0, 0, 0]);
       this.axes = Array.from({ length: size }, () => [0, 0, 0]);
@@ -260,7 +364,7 @@
         this.buffers[i] = buf;
       }
 
-      const vsSrc = "attribute vec3 v;uniform mat4 m;void main(){gl_Position=m*vec4(v*0.00001,1.0);}";
+      const vsSrc = "attribute vec3 v;uniform mat4 m;uniform float uScale;void main(){gl_Position=m*vec4(v*uScale,1.0);}";
       const fsSrc = "precision mediump float;uniform vec3 c;void main(){gl_FragColor=vec4(c,1.0);}";
       const prog = gl.createProgram();
       const compile = (type, src) => {
@@ -279,9 +383,100 @@
       this.program = prog;
       this.uMatrix = gl.getUniformLocation(prog, "m");
       this.uColor = gl.getUniformLocation(prog, "c");
+      this.uScale = gl.getUniformLocation(prog, "uScale");
       gl.enable(gl.DEPTH_TEST);
       gl.depthFunc(gl.LEQUAL);
       gl.polygonOffset(1.0, 2.0);
+
+      this._initWorldHelpers(gl);
+    }
+
+    _initWorldHelpers(gl) {
+      // World Z = 0 reference grid, 0.10 m spacing across [-0.60, +0.60] m
+      const gridVerts = [];
+      for (let i = -6; i <= 6; i++) {
+        const p = i * 0.1;
+        gridVerts.push(p, -0.6, 0.0, p, 0.6, 0.0);
+        gridVerts.push(-0.6, p, 0.0, 0.6, p, 0.0);
+      }
+      this.gridCount = gridVerts.length / 3;
+      this.gridBuf = gl.createBuffer();
+      gl.bindBuffer(gl.ARRAY_BUFFER, this.gridBuf);
+      gl.bufferData(gl.ARRAY_BUFFER, new Float32Array(gridVerts), gl.STATIC_DRAW);
+
+      // +X FRONT arrow at Z = 0.002 m plus small vector "X" glyph at tip
+      const axX = [
+        0.0, 0.0, 0.002, 0.44, 0.0, 0.002,
+        0.0, 0.004, 0.002, 0.42, 0.004, 0.002,
+        0.0, -0.004, 0.002, 0.42, -0.004, 0.002,
+        0.44, 0.0, 0.002, 0.36, 0.048, 0.002,
+        0.44, 0.0, 0.002, 0.36, -0.048, 0.002,
+        0.47, -0.025, 0.002, 0.52, 0.025, 0.002,
+        0.47, 0.025, 0.002, 0.52, -0.025, 0.002,
+      ];
+      this.axisXCount = axX.length / 3;
+      this.axisXBuf = gl.createBuffer();
+      gl.bindBuffer(gl.ARRAY_BUFFER, this.axisXBuf);
+      gl.bufferData(gl.ARRAY_BUFFER, new Float32Array(axX), gl.STATIC_DRAW);
+
+      // +Y LEFT reference tick at Z = 0.002 m
+      const axY = [
+        0.0, 0.0, 0.002, 0.0, 0.24, 0.002,
+        0.0, 0.24, 0.002, 0.03, 0.19, 0.002,
+        0.0, 0.24, 0.002, -0.03, 0.19, 0.002,
+      ];
+      this.axisYCount = axY.length / 3;
+      this.axisYBuf = gl.createBuffer();
+      gl.bindBuffer(gl.ARRAY_BUFFER, this.axisYBuf);
+      gl.bufferData(gl.ARRAY_BUFFER, new Float32Array(axY), gl.STATIC_DRAW);
+    }
+
+    _solveLinkModels(modelsOut, bx, by, bz, dispQ, angles) {
+      const baseM = quatToColMajorMat4(dispQ);
+      baseM[12] = bx;
+      baseM[13] = by;
+      baseM[14] = bz;
+      modelsOut[0].set(baseM);
+      for (let i = 1; i < this.linksCount; i++) {
+        const o = this.origins[i];
+        mat4Translate(modelsOut[i], modelsOut[this.parents[i]], o[0], o[1], o[2]);
+        const rpy = this.rpysDeg[i];
+        if (rpy[2] !== 0) mat4Rotate(modelsOut[i], rpy[2], 0, 0, 1);
+        if (rpy[1] !== 0) mat4Rotate(modelsOut[i], rpy[1], 0, 1, 0);
+        if (rpy[0] !== 0) mat4Rotate(modelsOut[i], rpy[0], 1, 0, 0);
+        const slot = this.slots[i];
+        if (slot >= 0) {
+          const ax = this.axes[i];
+          if (ax[0] !== 0 || ax[1] !== 0 || ax[2] !== 0) {
+            mat4Rotate(modelsOut[i], angles[slot] * RAD_TO_DEG, ax[0], ax[1], ax[2]);
+          }
+        }
+      }
+    }
+
+    _rowToPose(row) {
+      const bx = Number(row[1]) || 0;
+      const by = Number(row[2]) || 0;
+      const bz = Number(row[3]) || 0;
+      const dispQ = [
+        Number(row[4]) || 1,
+        Number(row[5]) || 0,
+        Number(row[6]) || 0,
+        Number(row[7]) || 0,
+      ];
+      const angles = new Float32Array(16);
+      for (let i = 0; i < 14; i++) {
+        angles[i] = Number(row[8 + i]) || 0;
+      }
+      return { bx, by, bz, dispQ, angles };
+    }
+
+    _estimateLiveBaseZ(leftPose, rightPose) {
+      const wzL = leftPose && leftPose.wheel_axle_w ? -leftPose.wheel_axle_w[1] : null;
+      const wzR = rightPose && rightPose.wheel_axle_w ? -rightPose.wheel_axle_w[1] : null;
+      if (wzL === null && wzR === null) return 0.193;
+      const maxDrop = Math.max(wzL ?? 0.118, wzR ?? 0.118);
+      return Math.max(0.12, Math.min(0.48, maxDrop + 0.075));
     }
 
     setCameraPreset(preset) {
@@ -324,7 +519,7 @@
       }
 
       const nowMs = performance.now();
-      if (tlm && this.lastMs > 0) {
+      if (!this.guideRow && tlm && this.lastMs > 0) {
         const dt = nowMs - this.lastMs;
         if (dt > 0 && dt < 200) {
           const dq = tlm.dq_wheel_rad_s || [0, 0];
@@ -335,8 +530,37 @@
       }
       this.lastMs = nowMs;
 
+      let bx = 0, by = 0, bz = 0.193, dispQ = [1, 0, 0, 0];
+      const angles = new Float32Array(16);
+      if (this.guideRow) {
+        const gp = this._rowToPose(this.guideRow);
+        bx = gp.bx; by = gp.by; bz = gp.bz; dispQ = gp.dispQ;
+        angles.set(gp.angles);
+      } else {
+        const rawQ = tlm ? [tlm.qw, tlm.qx, tlm.qy, tlm.qz] : [1, 0, 0, 0];
+        dispQ = this.tareMode === "none" ? rawQ : quatMul(this.tareQuat, rawQ);
+        bz = this._estimateLiveBaseZ(leftPose, rightPose);
+        const sides = [leftPose, rightPose];
+        for (let side = 0; side < 2; side++) {
+          const leg = sides[side];
+          const base = side * 7;
+          if (leg) {
+            angles[base] = leg.q_rear_rad || 0;
+            angles[base + 1] = leg.knee_rel_angle_rad || 0;
+            angles[base + 2] = this.wheelAngle[side];
+            angles[base + 3] = leg.q_front_rad || 0;
+            angles[base + 4] = leg.coupler_rel_angle_rad || 0;
+            angles[base + 5] = leg.knee_rel_angle_rad || 0;
+            angles[base + 6] = -(leg.knee_rel_angle_rad || 0);
+          }
+        }
+        angles[14] = ext ? (ext.gimbal_yaw_rad || 0) : 0;
+        angles[15] = ext ? (ext.gimbal_pitch_rad || 0) : 0;
+      }
+      this.lastBaseZ = bz;
+
       if (this.fallback2d || !this.loaded || !this.gl) {
-        this._renderFallback2d(cw, ch, dpr, tlm, ext, leftPose, rightPose, palette);
+        this._renderFallback2d(cw, ch, dpr, tlm, ext, leftPose, rightPose, palette, bz, bx, by);
         return;
       }
 
@@ -346,51 +570,21 @@
       gl.clearColor(bg[0], bg[1], bg[2], 1.0);
       gl.clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT);
 
+      const ghostZ = this.targetGhostRow ? (Number(this.targetGhostRow[3]) || 0) : 0;
+      const frameZ = Math.max(bz, ghostZ);
+      const focusZ = Math.max(0.0, frameZ) * 0.72 + 0.04;
+      const spanHalf = Math.max(0.44, (frameZ + 0.32) * 0.62);
       const aspect = cw / Math.max(1, ch);
-      const scale = Math.min(2.04, 2.25 * aspect) * this.zoom;
+      const fitScale = 0.90 / spanHalf;
+      const scale = Math.min(fitScale, 2.25 * aspect) * this.zoom;
+
       const view = mat4Identity();
-      mat4Scale(view, scale / aspect, scale, -1);
+      mat4Scale(view, scale / aspect, scale, -0.45);
       mat4Rotate(view, this.el - 90, 1, 0, 0);
       mat4Rotate(view, this.az - 90, 0, 0, 1);
-      mat4Translate(view, view, 0, 0, 0.055);
+      mat4Translate(view, view, -bx * 0.35, -by * 0.35, -focusZ);
 
-      const rawQ = tlm ? [tlm.qw, tlm.qx, tlm.qy, tlm.qz] : [1, 0, 0, 0];
-      const dispQ = this.tareMode === "none" ? rawQ : quatMul(this.tareQuat, rawQ);
-      this.models[0].set(quatToColMajorMat4(dispQ));
-
-      const angles = new Float32Array(16);
-      const sides = [leftPose, rightPose];
-      for (let side = 0; side < 2; side++) {
-        const leg = sides[side];
-        const base = side * 7;
-        if (leg) {
-          angles[base] = leg.q_rear_rad || 0;
-          angles[base + 1] = leg.knee_rel_angle_rad || 0;
-          angles[base + 2] = this.wheelAngle[side];
-          angles[base + 3] = leg.q_front_rad || 0;
-          angles[base + 4] = leg.coupler_rel_angle_rad || 0;
-          angles[base + 5] = leg.knee_rel_angle_rad || 0;
-          angles[base + 6] = -(leg.knee_rel_angle_rad || 0);
-        }
-      }
-      angles[14] = ext ? (ext.gimbal_yaw_rad || 0) : 0;
-      angles[15] = ext ? (ext.gimbal_pitch_rad || 0) : 0;
-
-      for (let i = 1; i < this.linksCount; i++) {
-        const o = this.origins[i];
-        mat4Translate(this.models[i], this.models[this.parents[i]], o[0], o[1], o[2]);
-        const rpy = this.rpysDeg[i];
-        if (rpy[2] !== 0) mat4Rotate(this.models[i], rpy[2], 0, 0, 1);
-        if (rpy[1] !== 0) mat4Rotate(this.models[i], rpy[1], 0, 1, 0);
-        if (rpy[0] !== 0) mat4Rotate(this.models[i], rpy[0], 1, 0, 0);
-        const slot = this.slots[i];
-        if (slot >= 0) {
-          const ax = this.axes[i];
-          if (ax[0] !== 0 || ax[1] !== 0 || ax[2] !== 0) {
-            mat4Rotate(this.models[i], angles[slot] * RAD_TO_DEG, ax[0], ax[1], ax[2]);
-          }
-        }
-      }
+      this._solveLinkModels(this.models, bx, by, bz, dispQ, angles);
 
       const depthRgb = hexToRgb01(palette.surface);
       const kindRgb = [
@@ -402,10 +596,40 @@
         hexToRgb01(palette.cad5),
         hexToRgb01(palette.cad4),
       ];
+      const gridRgb = hexToRgb01(palette.matrixStrong);
+      const xRgb = hexToRgb01(palette.pass);
+      const yRgb = hexToRgb01(palette.accentSoft);
+      const ghostRgb = hexToRgb01(palette.caution);
       const mvp = new Float32Array(16);
 
       gl.useProgram(this.program);
       gl.enableVertexAttribArray(0);
+
+      // 1) World Z = 0 reference grid and +X FRONT / +Y LEFT arrows (meter-scale: uScale = 1.0)
+      gl.disable(gl.POLYGON_OFFSET_FILL);
+      gl.uniform1f(this.uScale, 1.0);
+      gl.uniformMatrix4fv(this.uMatrix, false, view);
+      if (this.gridBuf && this.gridCount > 0) {
+        gl.uniform3f(this.uColor, gridRgb[0], gridRgb[1], gridRgb[2]);
+        gl.bindBuffer(gl.ARRAY_BUFFER, this.gridBuf);
+        gl.vertexAttribPointer(0, 3, gl.FLOAT, false, 0, 0);
+        gl.drawArrays(gl.LINES, 0, this.gridCount);
+      }
+      if (this.axisXBuf && this.axisXCount > 0) {
+        gl.uniform3f(this.uColor, xRgb[0], xRgb[1], xRgb[2]);
+        gl.bindBuffer(gl.ARRAY_BUFFER, this.axisXBuf);
+        gl.vertexAttribPointer(0, 3, gl.FLOAT, false, 0, 0);
+        gl.drawArrays(gl.LINES, 0, this.axisXCount);
+      }
+      if (this.axisYBuf && this.axisYCount > 0) {
+        gl.uniform3f(this.uColor, yRgb[0], yRgb[1], yRgb[2]);
+        gl.bindBuffer(gl.ARRAY_BUFFER, this.axisYBuf);
+        gl.vertexAttribPointer(0, 3, gl.FLOAT, false, 0, 0);
+        gl.drawArrays(gl.LINES, 0, this.axisYCount);
+      }
+
+      // 2) 38-link CAD int16 mesh (0.00001 scale)
+      gl.uniform1f(this.uScale, 0.00001);
       for (let pass = 0; pass <= 1; pass++) {
         if (pass === 0) gl.enable(gl.POLYGON_OFFSET_FILL);
         else gl.disable(gl.POLYGON_OFFSET_FILL);
@@ -430,9 +654,31 @@
           }
         }
       }
+
+      // 3) Optional amber wireframe target ghost overlay
+      if (this.targetGhostRow) {
+        const gPose = this._rowToPose(this.targetGhostRow);
+        this._solveLinkModels(this.ghostModels, gPose.bx, gPose.by, gPose.bz, gPose.dispQ, gPose.angles);
+        gl.depthMask(false);
+        gl.disable(gl.POLYGON_OFFSET_FILL);
+        gl.uniform1f(this.uScale, 0.00001);
+        gl.uniform3f(this.uColor, ghostRgb[0], ghostRgb[1], ghostRgb[2]);
+        // Draw core chassis + leg wireframe links (0..14) for clean unambiguous target ghost
+        const maxGhostLinks = Math.min(this.linksCount, 15);
+        for (let i = 0; i < maxGhostLinks; i++) {
+          mat4Mul(mvp, view, this.ghostModels[i]);
+          gl.uniformMatrix4fv(this.uMatrix, false, mvp);
+          const b = i * 2 + 1;
+          gl.bindBuffer(gl.ARRAY_BUFFER, this.buffers[b]);
+          gl.vertexAttribPointer(0, 3, gl.SHORT, false, 0, 0);
+          const cnt = this.counts[b];
+          if (cnt > 0) gl.drawArrays(gl.LINES, 0, cnt);
+        }
+        gl.depthMask(true);
+      }
     }
 
-    _renderFallback2d(w, h, dpr, tlm, ext, leftPose, rightPose, palette) {
+    _renderFallback2d(w, h, dpr, tlm, ext, leftPose, rightPose, palette, baseZ = 0.193, baseX = 0, baseY = 0) {
       const ctx = this.canvas.getContext("2d");
       if (!ctx) return;
       ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
@@ -449,49 +695,71 @@
 
       const az = this.az * DEG_TO_RAD;
       const el = this.el * DEG_TO_RAD;
-      const s = Math.min(w, h) * 1.15 * this.zoom;
+      const frameZ = Math.max(baseZ, this.targetGhostRow ? (Number(this.targetGhostRow[3]) || 0) : 0);
+      const focusZ = Math.max(0.0, frameZ) * 0.72 + 0.04;
+      const s = Math.min(w, h) * (0.98 / Math.max(0.88, (frameZ + 0.32) * 1.24)) * this.zoom;
       const proj = ([x, y, z]) => [
         w / 2 + s * (x * Math.cos(az) - y * Math.sin(az)),
-        h / 2 - s * ((x * Math.sin(az) + y * Math.cos(az)) * Math.sin(el) + (z - 0.1) * Math.cos(el)),
+        h / 2 - s * ((x * Math.sin(az) + y * Math.cos(az)) * Math.sin(el) + (z - focusZ) * Math.cos(el)),
       ];
-      const seg = (a, b, col, lw = 1.5) => {
+      const seg = (a, b, col, lw = 1.5, dash = null) => {
         const pa = proj(a), pb = proj(b);
+        ctx.save();
+        if (dash) ctx.setLineDash(dash);
         ctx.strokeStyle = col;
         ctx.lineWidth = lw;
         ctx.beginPath();
         ctx.moveTo(pa[0], pa[1]);
         ctx.lineTo(pb[0], pb[1]);
         ctx.stroke();
+        ctx.restore();
       };
 
-      for (let i = -3; i <= 3; i++) {
-        seg([i * 0.1, -0.3, -0.25], [i * 0.1, 0.3, -0.25], palette.hairline, 1);
-        seg([-0.3, i * 0.1, -0.25], [0.3, i * 0.1, -0.25], palette.hairline, 1);
+      // World Z = 0 grid (0.10 m spacing)
+      for (let i = -6; i <= 6; i++) {
+        seg([i * 0.1, -0.6, 0], [i * 0.1, 0.6, 0], palette.matrixStrong, 1);
+        seg([-0.6, i * 0.1, 0], [0.6, i * 0.1, 0], palette.matrixStrong, 1);
       }
+      // +X FRONT arrow
+      seg([0, 0, 0.002], [0.44, 0, 0.002], palette.pass, 2.2);
+      seg([0.44, 0, 0.002], [0.36, 0.048, 0.002], palette.pass, 2.2);
+      seg([0.44, 0, 0.002], [0.36, -0.048, 0.002], palette.pass, 2.2);
+      const tip = proj([0.48, 0, 0.002]);
+      ctx.fillStyle = palette.passInk;
+      ctx.font = "700 10px monospace";
+      ctx.fillText("+X FRONT", tip[0] + 4, tip[1] + 3);
 
-      const cw = 0.18, cd = 0.16, ch = 0.055;
-      const boxPts = [
-        [-cw, -cd, -ch], [cw, -cd, -ch], [cw, cd, -ch], [-cw, cd, -ch],
-        [-cw, -cd, ch], [cw, -cd, ch], [cw, cd, ch], [-cw, cd, ch],
-      ];
-      const edges = [[0,1],[1,2],[2,3],[3,0],[4,5],[5,6],[6,7],[7,4],[0,4],[1,5],[2,6],[3,7]];
-      edges.forEach(([i, j]) => seg(boxPts[i], boxPts[j], palette.cad1, 1.8));
+      const drawBox = (cx, cy, cz, col, dash = null) => {
+        const cw2 = 0.18, cd2 = 0.16, ch2 = 0.055;
+        const pts = [
+          [cx - cw2, cy - cd2, cz - ch2], [cx + cw2, cy - cd2, cz - ch2],
+          [cx + cw2, cy + cd2, cz - ch2], [cx - cw2, cy + cd2, cz - ch2],
+          [cx - cw2, cy - cd2, cz + ch2], [cx + cw2, cy - cd2, cz + ch2],
+          [cx + cw2, cy + cd2, cz + ch2], [cx - cw2, cy + cd2, cz + ch2],
+        ];
+        [[0,1],[1,2],[2,3],[3,0],[4,5],[5,6],[6,7],[7,4],[0,4],[1,5],[2,6],[3,7]]
+          .forEach(([i, j]) => seg(pts[i], pts[j], col, 1.8, dash));
+      };
+      if (this.targetGhostRow) {
+        drawBox(Number(this.targetGhostRow[1]) || 0, Number(this.targetGhostRow[2]) || 0, Number(this.targetGhostRow[3]) || 0.35, palette.caution, [4, 3]);
+      }
+      drawBox(baseX, baseY, baseZ, palette.cad1);
 
       const sides = [leftPose, rightPose];
       sides.forEach((pose, idx) => {
         const y = idx === 0 ? 0.2 : -0.2;
         const col = idx === 0 ? palette.cad5 : palette.cad2;
         if (pose) {
-          const O = [pose.hip_o[0], y, pose.hip_o[1]];
-          const K = [pose.knee_bearing_k[0], y, pose.knee_bearing_k[1]];
-          const W = [pose.wheel_axle_w[0], y, pose.wheel_axle_w[1]];
+          const O = [baseX + pose.hip_o[0], baseY + y, baseZ + pose.hip_o[1]];
+          const K = [baseX + pose.knee_bearing_k[0], baseY + y, baseZ + pose.knee_bearing_k[1]];
+          const W = [baseX + pose.wheel_axle_w[0], baseY + y, baseZ + pose.wheel_axle_w[1]];
           seg(O, K, col, 3);
           seg(K, W, col, 3);
         }
       });
 
       const gy = ext ? (ext.gimbal_yaw_rad || 0) : 0;
-      seg([0, 0, ch], [0.16 * Math.cos(gy), 0.16 * Math.sin(gy), ch + 0.1], palette.cad3, 2.5);
+      seg([baseX, baseY, baseZ + 0.055], [baseX + 0.16 * Math.cos(gy), baseY + 0.16 * Math.sin(gy), baseZ + 0.155], palette.cad3, 2.5);
     }
   }
 

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import secrets
 import time
 from datetime import datetime
 from pathlib import Path
@@ -103,6 +104,10 @@ class Mc02ConsoleApp:
             on_ws_message=self._on_ws_message,
             on_ws_disconnect=self._on_ws_disconnect,
         )
+        # Intercept /assets/chassis/p2_guide.json so missing guide returns 404 JSON gracefully
+        # and newly synced p2_guide.json is served immediately without stale caching.
+        self._orig_route_http = self.server._route_http
+        self.server._route_http = self._route_http_with_guide  # type: ignore[method-assign]
 
         self.transport: Optional[BaseTransport] = None
         self.link_mode: str = "disconnected"
@@ -118,6 +123,10 @@ class Mc02ConsoleApp:
         self._last_tlm_rx_mono: Optional[float] = None
         self._cmd_seq: int = 1
         self._pending_requests: Dict[Tuple[int, int], int] = {}
+        self._pending_preflight: Optional[Dict[str, Any]] = None
+        self._last_preflight_sent_mono: float = 0.0
+        self._used_preflight_nonces: set[int] = set()
+        self.last_preflight: Optional[Dict[str, Any]] = None
 
         self.last_tlm: Optional[proto.TelemetryFrame] = None
         self.last_ext: Optional[proto.TelemetryExtFrame] = None
@@ -349,6 +358,25 @@ class Mc02ConsoleApp:
                 ack_dict = frame.to_dict()
                 ack_dict["rtt_ms"] = rtt_ms
                 ack_dict["ts"] = datetime.now().strftime("%H:%M:%S.%f")[:-3]
+                if frame.cmd_id == proto.ACT_STAND_PREFLIGHT:
+                    pend = self._pending_preflight
+                    if pend is not None and frame.seq == pend["seq"]:
+                        self._pending_preflight = None
+                        elapsed_ms = (time.monotonic() - pend["sent_mono"]) * 1000.0
+                        parsed = proto.parse_stand_preflight_ack(frame, pend["nonce"])
+                        if elapsed_ms >= 500.0 or elapsed_ms < 0.0:
+                            parsed["passed"] = False
+                            parsed["detail"] = "只讀預檢應答已超過 500 ms 有效期，請重新執行預檢"
+                        parsed["elapsed_ms"] = round(elapsed_ms, 1)
+                        parsed["ts"] = ack_dict["ts"]
+                        ack_dict["preflight"] = parsed
+                        ack_dict["ok"] = bool(parsed["passed"])
+                        ack_dict["detail_message"] = str(parsed["detail"])
+                        self.last_preflight = parsed
+                    else:
+                        ack_dict["preflight"] = proto.parse_stand_preflight_ack(frame, frame.detail_u32)
+                        ack_dict["preflight"]["passed"] = False
+                        ack_dict["preflight"]["detail"] = "收到未匹配待處理請求的 0x17 應答（已忽略）"
                 self.last_ack = ack_dict
                 self.recorder.append_frame(frame)
                 if frame.is_ok and frame.cmd_id == proto.ACT_SET_STANDUP_MODE:
@@ -361,7 +389,7 @@ class Mc02ConsoleApp:
                 ev = self.cli.add_event(
                     "ACK",
                     f"seq={frame.seq} {ack_dict['cmd_name']} -> {ack_dict['status_message']}{detail_suffix}{rtt_txt}",
-                    level="INFO" if frame.is_ok else "FAULT",
+                    level="INFO" if ack_dict.get("ok") else "FAULT",
                 )
                 self._cli_batch.append(ev.to_dict())
                 self.server.broadcast_json({"type": "ack", "data": ack_dict}, droppable=False)
@@ -426,6 +454,132 @@ class Mc02ConsoleApp:
         self.transport.send_raw(raw)
         return True
 
+    def _reject_local_ack(self, cmd_id: int, label: str, message: str, status: int = -1) -> bool:
+        ev = self.cli.add_event("SYS", f"已攔截 {label}: {message}", level="WARN")
+        self._cli_batch.append(ev.to_dict())
+        self.server.broadcast_json(
+            {
+                "type": "ack",
+                "data": {
+                    "seq": 0,
+                    "cmd_id": cmd_id,
+                    "cmd_name": label,
+                    "status": status,
+                    "status_message": message,
+                    "detail_message": message,
+                    "ok": False,
+                    "rtt_ms": None,
+                },
+            },
+            droppable=False,
+        )
+        return False
+
+    def _is_live_armed_or_enabled(self) -> bool:
+        t = self.last_tlm
+        return bool(t is not None and (t.is_armed or t.is_hw_enabled or t.is_ds5_deadman))
+
+    def _require_disarmed(self, cmd_id: int, label: str) -> bool:
+        if self._is_live_armed_or_enabled():
+            return self._reject_local_ack(
+                cmd_id,
+                label,
+                "底盤處於解鎖 / 使能 / L1 按下狀態，請先急停鎖定後再執行",
+                status=proto.ACK_ERR_ARMED,
+            )
+        return True
+
+    def _resolve_p2_guide_path(self) -> Optional[Path]:
+        candidates: List[Path] = []
+        if self.assets_dir is not None:
+            candidates.append(self.assets_dir / "p2_guide.json")
+        candidates.append(self.web_dir.parent / "assets" / "chassis" / "p2_guide.json")
+        for cand in candidates:
+            if cand.is_file():
+                return cand
+        return None
+
+    async def _route_http_with_guide(self, req: HttpRequest) -> HttpResponse:
+        if req.path == "/assets/chassis/p2_guide.json" and req.method in ("GET", "HEAD"):
+            guide_path = self._resolve_p2_guide_path()
+            if guide_path is None:
+                expected = str(
+                    (self.assets_dir / "p2_guide.json")
+                    if self.assets_dir is not None
+                    else (self.web_dir.parent / "assets" / "chassis" / "p2_guide.json")
+                )
+                return HttpResponse(
+                    status=404,
+                    reason="Not Found",
+                    content_type="application/json; charset=utf-8",
+                    body=json.dumps(
+                        {
+                            "ok": False,
+                            "error": "p2_guide.json not found",
+                            "expected_path": expected,
+                        },
+                        ensure_ascii=False,
+                    ).encode("utf-8"),
+                    headers={"Cache-Control": "no-store, max-age=0"},
+                )
+            return HttpResponse(
+                status=200,
+                reason="OK",
+                content_type="application/json; charset=utf-8",
+                file_path=guide_path,
+                headers={
+                    "Cache-Control": "no-store, max-age=0",
+                    "X-Content-Type-Options": "nosniff",
+                },
+            )
+        return await self._orig_route_http(req)
+
+    def send_stand_preflight(self, nonce: Optional[int] = None) -> bool:
+        now = time.monotonic()
+        if self._pending_preflight is not None and (now - self._pending_preflight["sent_mono"]) >= 0.5:
+            self._pending_preflight = None
+        if self._pending_preflight is not None:
+            return self._reject_local_ack(
+                proto.ACT_STAND_PREFLIGHT,
+                proto.cmd_name(proto.ACT_STAND_PREFLIGHT),
+                "已有進行中的 0x17 只讀預檢請求，請稍候",
+            )
+        if self._last_preflight_sent_mono > 0.0 and (now - self._last_preflight_sent_mono) < 0.2:
+            return self._reject_local_ack(
+                proto.ACT_STAND_PREFLIGHT,
+                proto.cmd_name(proto.ACT_STAND_PREFLIGHT),
+                "0x17 預檢請求間隔須 ≥ 200 ms",
+            )
+        if nonce is None:
+            nonce = secrets.randbelow(0xFFFFFFFF) + 1
+            while nonce in self._used_preflight_nonces:
+                nonce = secrets.randbelow(0xFFFFFFFF) + 1
+        elif isinstance(nonce, bool) or not isinstance(nonce, int) or not (1 <= nonce <= 0xFFFFFFFF):
+            return self._reject_local_ack(
+                proto.ACT_STAND_PREFLIGHT,
+                proto.cmd_name(proto.ACT_STAND_PREFLIGHT),
+                f"無效 nonce: {nonce!r}",
+                status=proto.ACK_ERR_INVALID_ARG,
+            )
+        elif nonce in self._used_preflight_nonces:
+            return self._reject_local_ack(
+                proto.ACT_STAND_PREFLIGHT,
+                proto.cmd_name(proto.ACT_STAND_PREFLIGHT),
+                f"nonce 不可重複使用: 0x{nonce:08X}",
+                status=proto.ACK_ERR_INVALID_ARG,
+            )
+        seq = self._next_seq()
+        raw = proto.encode_stand_preflight(seq, nonce)
+        ok = self._dispatch_raw(raw, seq, proto.ACT_STAND_PREFLIGHT, proto.cmd_name(proto.ACT_STAND_PREFLIGHT))
+        if ok:
+            self._used_preflight_nonces.add(nonce)
+            if len(self._used_preflight_nonces) > 2048:
+                self._used_preflight_nonces.clear()
+                self._used_preflight_nonces.add(nonce)
+            self._last_preflight_sent_mono = now
+            self._pending_preflight = {"seq": seq & 0xFF, "nonce": nonce, "sent_mono": now}
+        return ok
+
     def send_app_command(
         self,
         cmd_id: int,
@@ -439,6 +593,12 @@ class Mc02ConsoleApp:
             )
             self._cli_batch.append(ev.to_dict())
             return False
+        if cmd_id in (proto.ACT_CLEAR_HIP_ERROR, proto.ACT_SET_IDLE_HIP_POLL):
+            if not self._require_disarmed(cmd_id, proto.cmd_name(cmd_id)):
+                return False
+        elif cmd_id == proto.ACT_ZERO_HIPS_MEASURED and (arg_u8 in (1, 3)):
+            if not self._require_disarmed(cmd_id, proto.cmd_name(cmd_id)):
+                return False
         seq = self._next_seq()
         raw = proto.encode_app_command(seq, cmd_id, arg_u8, arg_i16, arg_f32)
         return self._dispatch_raw(raw, seq, cmd_id, proto.cmd_name(cmd_id))
@@ -601,7 +761,12 @@ class Mc02ConsoleApp:
                 "pair_diff_max_rad": proto.HIP_PAIR_DIFF_MAX_RAD,
                 "hip_torque_limit_nm": proto.HIP_TORQUE_LIMIT_NM,
                 "wheel_torque_limit_nm": proto.WHEEL_TORQUE_LIMIT_NM,
+                "firmware_sync_tag": proto.FIRMWARE_SYNC_TAG,
+                "bus_fdcan1_summary": proto.BUS_FDCAN1_SUMMARY,
+                "bus_fdcan2_summary": proto.BUS_FDCAN2_SUMMARY,
+                "p2_guide_available": self._resolve_p2_guide_path() is not None,
             },
+            "last_preflight": self.last_preflight,
             "wpm_pro": self.wpm_poller.status_dict(),
             "cli_events": self.cli.recent_events(250),
             "cli_buses": self.cli.snapshot_buses(),
@@ -660,6 +825,63 @@ class Mc02ConsoleApp:
             arg_i16 = tuple(int(i16[k]) if k < len(i16) else 0 for k in range(4))
             arg_f32 = tuple(float(f32[k]) if k < len(f32) else 0.0 for k in range(3))
             self.send_app_command(cmd_id, arg_u8, arg_i16, arg_f32)  # type: ignore[arg-type]
+            return
+        if mtype == "stand_preflight":
+            raw_nonce = msg.get("nonce")
+            nonce_val = int(raw_nonce) if raw_nonce is not None else None
+            self.send_stand_preflight(nonce=nonce_val)
+            return
+        if mtype == "zero_measured":
+            label = proto.cmd_name(proto.ACT_ZERO_HIPS_MEASURED)
+            try:
+                op = int(msg.get("op", 2))
+                if op in (1, 3) and not self._require_disarmed(proto.ACT_ZERO_HIPS_MEASURED, label):
+                    return
+                seq = self._next_seq()
+                raw = proto.encode_zero_hips_measured(seq, op)
+            except (TypeError, ValueError) as exc:
+                self._reject_local_ack(proto.ACT_ZERO_HIPS_MEASURED, label, str(exc), status=proto.ACK_ERR_INVALID_ARG)
+                return
+            self._dispatch_raw(raw, seq, proto.ACT_ZERO_HIPS_MEASURED, label)
+            return
+        if mtype == "hip_diag":
+            label = proto.cmd_name(proto.ACT_READ_HIP_DIAG)
+            try:
+                subcode = int(msg.get("subcode", 0))
+                seq = self._next_seq()
+                raw = proto.encode_read_hip_diag(seq, subcode)
+            except (TypeError, ValueError) as exc:
+                self._reject_local_ack(proto.ACT_READ_HIP_DIAG, label, str(exc), status=proto.ACK_ERR_INVALID_ARG)
+                return
+            self._dispatch_raw(raw, seq, proto.ACT_READ_HIP_DIAG, label)
+            return
+        if mtype == "clear_hip_error":
+            label = proto.cmd_name(proto.ACT_CLEAR_HIP_ERROR)
+            if not self._require_disarmed(proto.ACT_CLEAR_HIP_ERROR, label):
+                return
+            try:
+                hip_index = int(msg.get("hip_index", 0xFF))
+                seq = self._next_seq()
+                raw = proto.encode_clear_hip_error(seq, hip_index)
+            except (TypeError, ValueError) as exc:
+                self._reject_local_ack(proto.ACT_CLEAR_HIP_ERROR, label, str(exc), status=proto.ACK_ERR_INVALID_ARG)
+                return
+            self._dispatch_raw(raw, seq, proto.ACT_CLEAR_HIP_ERROR, label)
+            return
+        if mtype == "idle_hip_poll":
+            label = proto.cmd_name(proto.ACT_SET_IDLE_HIP_POLL)
+            if not self._require_disarmed(proto.ACT_SET_IDLE_HIP_POLL, label):
+                return
+            try:
+                mask = int(msg.get("mask", 0x0F))
+                duration_ms = int(msg.get("duration_ms", 5000))
+                interval_ms = int(msg.get("interval_ms", 200))
+                seq = self._next_seq()
+                raw = proto.encode_set_idle_hip_poll(seq, mask, duration_ms, interval_ms)
+            except (TypeError, ValueError) as exc:
+                self._reject_local_ack(proto.ACT_SET_IDLE_HIP_POLL, label, str(exc), status=proto.ACK_ERR_INVALID_ARG)
+                return
+            self._dispatch_raw(raw, seq, proto.ACT_SET_IDLE_HIP_POLL, label)
             return
         if mtype == "keymap_push":
             prof = msg.get("profile")
