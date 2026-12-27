@@ -539,7 +539,12 @@
       const ws = wpm.sample || {};
       const fmtW = (v, u, d = 2) => (v !== null && v !== undefined && Number.isFinite(Number(v))) ? `${Number(v).toFixed(d)} ${u}` : `-- ${u}`;
       put("wpm-v", fmtW(ws.voltage_v, "V", 2));
-      put("wpm-i", fmtW(ws.current_a, "A", 2));
+      put(
+        "wpm-i",
+        ws.current_a != null
+          ? `${Number(ws.current_a).toFixed(2)} A${wpm.i_peak_abs_a != null ? ` (|pk| ${Number(wpm.i_peak_abs_a).toFixed(2)})` : ""}`
+          : "-- A"
+      );
       put("wpm-p", fmtW(ws.power_w, "W", 1));
       const sagEl = $("wpm-sag");
       if (sagEl) {
@@ -556,8 +561,12 @@
       put("wpm-temps", tempsTxt);
       const prot = ws.protect || {};
       const tripped = ["otp", "ovp", "uvp", "ocp"].filter((k) => prot[k]).map((k) => k.toUpperCase());
+      const netExtra = [
+        ws.wifi_ap_ssid ? `SSID:${ws.wifi_ap_ssid}` : "",
+        ws.wifi_ip ? `IP:${ws.wifi_ip}` : "",
+      ].filter(Boolean).join(" | ");
       put("wpm-meta", ws.voltage_v != null
-        ? `OUT:${ws.output_on === false ? "OFF" : "ON"} | BYPASS:${ws.protect_bypassed ? "YES" : "NO"} | PROT:${tripped.length ? tripped.join("+") : "OK"} | WiFi:${ws.wifi_mode || "--"} | meter:${ws.meter_time_ms ?? "--"}ms`
+        ? `OUT:${ws.output_on === false ? "OFF" : "ON"} | BYPASS:${ws.protect_bypassed ? "YES" : "NO"} | PROT:${tripped.length ? tripped.join("+") : "OK"} | WiFi:${ws.wifi_mode || "--"}${netExtra ? ` | ${netExtra}` : ""} | meter:${ws.meter_time_ms ?? "--"}ms`
         : "尚未取得 WPM-PRO 狀態");
       put("wpm-err", wpm.last_error || (wpm.discovering ? "正在掃描 192.168.4.1 / 192.168.4.100..107..." : (wpm.connected ? "WPM-PRO GET /api/state 正常" : "待命 (零代理 GET /api/state)")));
       put("wpm-cnt", `RX ${wpm.rx_count || 0} / ERR ${wpm.error_count || 0}`);

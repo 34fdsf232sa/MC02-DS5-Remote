@@ -548,6 +548,54 @@ class ProtocolAndKeymapTest(unittest.TestCase):
         self.assertEqual(p25["capabilities"], ["CLI_0x05", "PROFILE_0x18", "SWD_STAGE", "SELF_OTA"])
         self.assertIn("v3.3.1", ack25.to_dict()["detail_message"])
 
+    def test_0x14_measured_zero_detail_and_sector7_reserved_bits(self):
+        self.assertEqual(proto.ZERO_MEASURED_NS_HIP_MOVING, 1 << 0)
+        self.assertEqual(proto.ZERO_MEASURED_NS_SAMPLE_SKEW, 1 << 1)
+        self.assertEqual(proto.ZERO_MEASURED_NS_GYRO_MOVING, 1 << 2)
+        self.assertEqual(proto.ZERO_MEASURED_NS_IMU_TILT_Z, 1 << 3)
+        self.assertEqual(proto.ZERO_MEASURED_NS_IMU_TILT_XY, 1 << 4)
+        self.assertEqual(proto.ZERO_MEASURED_OFFLINE_IMU, 0x10)
+        self.assertEqual(proto.ZERO_MEASURED_RSV_FLASH_OK, 1 << 0)
+        self.assertEqual(proto.ZERO_MEASURED_RSV_FLASH_ERR, 1 << 1)
+
+        ack_ns = proto.AckFrame(
+            seq=1,
+            cmd_id=proto.ACT_ZERO_HIPS_MEASURED,
+            status=proto.ACK_ERR_NOT_STATIONARY,
+            detail_u32=0x1F,
+        ).to_dict()
+        for name in ("hip_moving", "sample_skew", "gyro_moving", "imu_tilt_z", "imu_tilt_xy"):
+            self.assertIn(name, ack_ns["detail_message"])
+
+        ack_off = proto.AckFrame(
+            seq=2,
+            cmd_id=proto.ACT_ZERO_HIPS_MEASURED,
+            status=proto.ACK_ERR_SENSOR_OFFLINE,
+            detail_u32=0x11,
+        ).to_dict()
+        self.assertIn("0x11", ack_off["detail_message"])
+        self.assertIn("LF", ack_off["detail_message"])
+        self.assertIn("IMU", ack_off["detail_message"])
+
+        ack_ok_s7 = proto.AckFrame(
+            seq=3,
+            cmd_id=proto.ACT_ZERO_HIPS_MEASURED,
+            status=proto.ACK_OK,
+            result_i16=(724, 1188, 724, 1188),
+            reserved_u32=proto.ZERO_MEASURED_RSV_FLASH_OK,
+        ).to_dict()
+        self.assertIn("724/1188/724/1188 mrad", ack_ok_s7["detail_message"])
+        self.assertIn("Sector 7 Flash persisted OK", ack_ok_s7["detail_message"])
+
+        ack_ok_err = proto.AckFrame(
+            seq=4,
+            cmd_id=proto.ACT_ZERO_HIPS_MEASURED,
+            status=proto.ACK_OK,
+            result_i16=(724, 1188, 724, 1188),
+            reserved_u32=proto.ZERO_MEASURED_RSV_FLASH_ERR,
+        ).to_dict()
+        self.assertIn("Sector 7 Flash write error (RAM updated)", ack_ok_err["detail_message"])
+
 
 if __name__ == "__main__":
     unittest.main()

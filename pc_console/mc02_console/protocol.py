@@ -145,6 +145,22 @@ ACK_DETAIL_IMU_OFFLINE = 0x100
 ACK_DETAIL_STOP_INCOMPLETE = 0x200
 ACK_DETAIL_HIP_ONLINE_HEALTHY = 0x1501
 
+# 0x14 ZERO_HIPS_MEASURED ACK detail_u32 / reserved_u32 bitmasks
+ZERO_MEASURED_NS_HIP_MOVING = 1 << 0
+ZERO_MEASURED_NS_SAMPLE_SKEW = 1 << 1
+ZERO_MEASURED_NS_GYRO_MOVING = 1 << 2
+ZERO_MEASURED_NS_IMU_TILT_Z = 1 << 3
+ZERO_MEASURED_NS_IMU_TILT_XY = 1 << 4
+
+ZERO_MEASURED_OFFLINE_HIP_LF = 1 << 0
+ZERO_MEASURED_OFFLINE_HIP_LR = 1 << 1
+ZERO_MEASURED_OFFLINE_HIP_RF = 1 << 2
+ZERO_MEASURED_OFFLINE_HIP_RR = 1 << 3
+ZERO_MEASURED_OFFLINE_IMU = 1 << 4
+
+ZERO_MEASURED_RSV_FLASH_OK = 1 << 0
+ZERO_MEASURED_RSV_FLASH_ERR = 1 << 1
+
 ACT_PICO_RUMBLE_LED_TEST = 0x20
 ACT_PICO_LOCK_DS5_MAC = 0x21
 ACT_PICO_FORGET_BT_KEYS = 0x22
@@ -421,11 +437,58 @@ def ack_detail_message(
         if status == ACK_ERR_NOT_STATIONARY:
             return f"{preflight_fault_message(fault_code)} (cfg=0x{cfg_ver:08X}, nonce=0x{detail_u32:08X})"
         return f"fault={fault_code} ({preflight_fault_message(fault_code)}), cfg=0x{cfg_ver:08X}, nonce=0x{detail_u32:08X}"
-    if cmd_id in (ACT_ZERO_HIPS_FLOOR, ACT_ZERO_HIPS_MEASURED) and len(result_i16) >= 4:
+    if cmd_id == ACT_ZERO_HIPS_FLOOR and len(result_i16) >= 4:
         mrad = f"LF/LR/RF/RR={result_i16[0]}/{result_i16[1]}/{result_i16[2]}/{result_i16[3]} mrad"
         if detail_u32 != 0:
             return f"{mrad}, detail=0x{detail_u32:X}"
         return mrad
+    if cmd_id == ACT_ZERO_HIPS_MEASURED:
+        parts = []
+        if len(result_i16) >= 4 and (status == ACK_OK or any(v != 0 for v in result_i16[:4])):
+            parts.append(
+                f"LF/LR/RF/RR={result_i16[0]}/{result_i16[1]}/{result_i16[2]}/{result_i16[3]} mrad"
+            )
+        if status == ACK_ERR_NOT_STATIONARY and detail_u32 != 0:
+            ns_bits = (
+                (ZERO_MEASURED_NS_HIP_MOVING, "hip_moving"),
+                (ZERO_MEASURED_NS_SAMPLE_SKEW, "sample_skew"),
+                (ZERO_MEASURED_NS_GYRO_MOVING, "gyro_moving"),
+                (ZERO_MEASURED_NS_IMU_TILT_Z, "imu_tilt_z"),
+                (ZERO_MEASURED_NS_IMU_TILT_XY, "imu_tilt_xy"),
+            )
+            flags = [name for bit, name in ns_bits if (detail_u32 & bit) != 0]
+            known_mask = sum(bit for bit, _ in ns_bits)
+            extra = detail_u32 & ~known_mask
+            if extra != 0:
+                flags.append(f"extra=0x{extra:X}")
+            parts.append(f"not_stationary(0x{detail_u32:X}: {', '.join(flags)})")
+        elif status == ACK_ERR_SENSOR_OFFLINE and detail_u32 != 0:
+            off_bits = (
+                (ZERO_MEASURED_OFFLINE_HIP_LF, "LF"),
+                (ZERO_MEASURED_OFFLINE_HIP_LR, "LR"),
+                (ZERO_MEASURED_OFFLINE_HIP_RF, "RF"),
+                (ZERO_MEASURED_OFFLINE_HIP_RR, "RR"),
+                (ZERO_MEASURED_OFFLINE_IMU, "IMU"),
+            )
+            flags = [name for bit, name in off_bits if (detail_u32 & bit) != 0]
+            known_mask = sum(bit for bit, _ in off_bits)
+            extra = detail_u32 & ~known_mask
+            if extra != 0:
+                flags.append(f"extra=0x{extra:X}")
+            parts.append(f"offline(0x{detail_u32:X}: {', '.join(flags)})")
+        elif detail_u32 != 0:
+            parts.append(f"detail=0x{detail_u32:X}")
+        if status == ACK_OK:
+            if (reserved_u32 & ZERO_MEASURED_RSV_FLASH_OK) != 0:
+                parts.append("Sector 7 Flash persisted OK")
+            if (reserved_u32 & ZERO_MEASURED_RSV_FLASH_ERR) != 0:
+                parts.append("Sector 7 Flash write error (RAM updated)")
+            extra_rsv = reserved_u32 & ~(ZERO_MEASURED_RSV_FLASH_OK | ZERO_MEASURED_RSV_FLASH_ERR)
+            if extra_rsv != 0:
+                parts.append(f"rsv=0x{reserved_u32:X}")
+        elif reserved_u32 != 0:
+            parts.append(f"rsv=0x{reserved_u32:X}")
+        return ", ".join(parts)
     if (
         cmd_id == ACT_CLEAR_HIP_ERROR
         and status == ACK_ERR_UNSUPPORTED

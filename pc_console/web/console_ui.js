@@ -172,12 +172,19 @@
       : "-- / -- C";
     const prot = wpmSample.protect || {};
     const tripped = ["otp", "ovp", "uvp", "ocp"].filter((k) => prot[k]).map((k) => k.toUpperCase());
+    const iTxt = wpmSample.current_a != null
+      ? `${Number(wpmSample.current_a).toFixed(2)} A${wpm.i_peak_abs_a != null ? ` (|pk| ${Number(wpm.i_peak_abs_a).toFixed(2)})` : ""}`
+      : "-- A";
+    const netExtra = [
+      wpmSample.wifi_ap_ssid ? `SSID:${wpmSample.wifi_ap_ssid}` : "",
+      wpmSample.wifi_ip ? `IP:${wpmSample.wifi_ip}` : "",
+    ].filter(Boolean).join(" | ");
     const metaTxt = wpmSample.voltage_v != null
-      ? `OUT:${wpmSample.output_on === false ? "OFF" : "ON"} | BYPASS:${wpmSample.protect_bypassed ? "YES" : "NO"} | PROT:${tripped.length ? tripped.join("+") : "OK"} | WiFi:${wpmSample.wifi_mode || "--"} | meter:${wpmSample.meter_time_ms ?? "--"}ms`
+      ? `OUT:${wpmSample.output_on === false ? "OFF" : "ON"} | BYPASS:${wpmSample.protect_bypassed ? "YES" : "NO"} | PROT:${tripped.length ? tripped.join("+") : "OK"} | WiFi:${wpmSample.wifi_mode || "--"}${netExtra ? ` | ${netExtra}` : ""} | meter:${wpmSample.meter_time_ms ?? "--"}ms`
       : "尚未取得 WPM-PRO 狀態";
     const wpmBody = `
       <div class="between">
-        <small>主機側零代理只讀 HTTP GET /api/state (timeout ≤ 2.5s，不經 Pico/MCU)</small>
+        <small>主機側零代理只讀 HTTP GET /api/state (timeout ≤ 4.0s / poll 3.5s，不經 Pico/MCU)</small>
         <span id="wpm-badge" class="badge ${wpmConnected ? "" : ((wpmEnabled || wpmDiscovering) ? "warn" : "outline")}">${wpmDiscovering ? "SCANNING" : (wpmConnected ? "LIVE" : (wpmEnabled ? (wpm.stale ? "STALE" : "POLLING") : "STOPPED"))}</span>
       </div>
       <div class="row" style="flex-wrap:wrap">
@@ -189,7 +196,7 @@
       </div>
       <div class="matrix" style="--cols:7">
         <div><label>Voltage</label><output id="wpm-v">${fmtW(wpmSample.voltage_v, "V", 2)}</output></div>
-        <div><label>Current</label><output id="wpm-i">${fmtW(wpmSample.current_a, "A", 2)}</output></div>
+        <div><label>Current</label><output id="wpm-i">${esc(iTxt)}</output></div>
         <div><label>Power</label><output id="wpm-p">${fmtW(wpmSample.power_w, "W", 1)}</output></div>
         <div><label>Bus Sag (&lt;10%)</label><output id="wpm-sag">${esc(sagTxt)}</output></div>
         <div><label>Energy</label><output id="wpm-e">${fmtW(wpmSample.energy_mwh, "mWh", 1)}</output></div>
@@ -481,7 +488,7 @@
 
         <div class="well stack">
           <div class="between">
-            <strong>0x14 垂直 / 实测髋零点标定 (RAM)</strong>
+            <strong>0x14 垂直 / 实测髋零点标定 (RAM + Sector 7 Flash)</strong>
             <span class="badge ${disarmed ? "" : "fail"}">${disarmed ? "DISARMED OK" : "LOCKED · ARMED"}</span>
           </div>
           <small>模型垂直小腿參考角：前髖 ≈ +0.724 rad、後髖 ≈ +1.188 rad。寫入 RAM 前請確認機腹導輪與雙主輪貼地並使用直角尺對齊。</small>

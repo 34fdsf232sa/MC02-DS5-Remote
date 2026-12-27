@@ -43,10 +43,12 @@ DEFAULT_WPM_DISCOVERY_HOSTS: Tuple[str, ...] = (
 )
 
 MAX_WPM_RESPONSE_BYTES = 64 * 1024
-MAX_WPM_TIMEOUT_S = 2.5
-DEFAULT_WPM_DISCOVERY_TIMEOUT_S = 2.0
+MAX_WPM_TIMEOUT_S = 4.0
+DEFAULT_WPM_POLL_TIMEOUT_S = 3.5
+DEFAULT_WPM_DISCOVERY_TIMEOUT_S = 2.5
 DEFAULT_WPM_DISCOVERY_CONCURRENCY = 2
-WPM_OFFLINE_ERROR_THRESHOLD = 3
+WPM_OFFLINE_ERROR_THRESHOLD = 4
+WPM_AUTO_REDISCOVER_THRESHOLD = 6
 
 # Strictly bypass any system/environment HTTP proxy for local robot subnet requests
 _NO_PROXY_OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
@@ -92,6 +94,13 @@ def _opt_int(val: Any) -> Optional[int]:
         return None
 
 
+def _opt_str(val: Any) -> Optional[str]:
+    if val is None:
+        return None
+    text = str(val).strip()
+    return text or None
+
+
 def _opt_bool(val: Any) -> Optional[bool]:
     if val is None:
         return None
@@ -126,19 +135,45 @@ def parse_wpm_payload(doc: Any) -> Optional[Dict[str, Any]]:
     sample: Dict[str, Any] = {k: _opt_float(src.get(k)) for k in WPM_FLOAT_FIELDS}
     if sample["power_w"] is None and sample["voltage_v"] is not None and sample["current_a"] is not None:
         sample["power_w"] = round(sample["voltage_v"] * sample["current_a"], 3)
+    sample["current_abs_a"] = (
+        round(abs(sample["current_a"]), 6) if sample["current_a"] is not None else None
+    )
 
     sample["meter_time_ms"] = _opt_int(src.get("meter_time_ms"))
     sample["uptime_ms"] = _opt_int(src.get("uptime_ms"))
     sample["output_on"] = _opt_bool(src.get("output_on"))
     sample["protect_bypassed"] = _opt_bool(src.get("protect_bypassed"))
 
-    wifi_mode = src.get("wifi_mode")
+    wifi_raw = src.get("wifi") if isinstance(src.get("wifi"), dict) else (
+        doc.get("wifi") if isinstance(doc.get("wifi"), dict) else None
+    )
+    wifi_mode: Any = wifi_raw.get("mode") if wifi_raw is not None else None
+    if wifi_mode is None or (isinstance(wifi_mode, str) and not wifi_mode.strip()):
+        wifi_mode = src.get("wifi_mode")
     if wifi_mode is None or (isinstance(wifi_mode, str) and not wifi_mode.strip()):
         wifi_mode = src.get("mode")
     if wifi_mode is None or (isinstance(wifi_mode, str) and not wifi_mode.strip()):
+        wifi_mode = doc.get("wifi_mode")
+    if wifi_mode is None or (isinstance(wifi_mode, str) and not wifi_mode.strip()):
         wifi_mode = doc.get("mode")
-    wifi_mode_str = str(wifi_mode).strip() if wifi_mode is not None else ""
-    sample["wifi_mode"] = wifi_mode_str or None
+    sample["wifi_mode"] = _opt_str(wifi_mode)
+    sample["wifi_state"] = _opt_int(wifi_raw.get("state")) if wifi_raw is not None else None
+    sample["wifi_ip"] = _opt_str(wifi_raw.get("ip")) if wifi_raw is not None else None
+    sample["wifi_ap_ssid"] = _opt_str(wifi_raw.get("ap_ssid")) if wifi_raw is not None else None
+    sample["wifi_last_error"] = _opt_str(wifi_raw.get("last_error")) if wifi_raw is not None else None
+    sample["wifi_boot_enabled"] = _opt_bool(wifi_raw.get("boot_enabled")) if wifi_raw is not None else None
+    sample["wifi"] = (
+        {
+            "mode": sample["wifi_mode"],
+            "state": sample["wifi_state"],
+            "ip": sample["wifi_ip"],
+            "ap_ssid": sample["wifi_ap_ssid"],
+            "boot_enabled": sample["wifi_boot_enabled"],
+            "last_error": sample["wifi_last_error"],
+        }
+        if wifi_raw is not None
+        else None
+    )
 
     protect_raw = src.get("protect")
     protect_dict: Dict[str, bool] = {}
@@ -158,13 +193,17 @@ def parse_wpm_payload(doc: Any) -> Optional[Dict[str, Any]]:
     return sample
 
 
-def fetch_wpm_state_sync(url: str, timeout_s: float = MAX_WPM_TIMEOUT_S) -> Dict[str, Any]:
-    """Strictly read-only, zero-proxy HTTP GET to WPM-PRO /api/state (timeout <= 2.5s)."""
+def fetch_wpm_state_sync(url: str, timeout_s: float = DEFAULT_WPM_POLL_TIMEOUT_S) -> Dict[str, Any]:
+    """Strictly read-only, zero-proxy HTTP GET to WPM-PRO /api/state (timeout <= 4.0s, identity encoding)."""
     safe_timeout = min(MAX_WPM_TIMEOUT_S, max(0.1, float(timeout_s)))
     req = urllib.request.Request(
         url,
         method="GET",
-        headers={"Accept": "application/json", "Cache-Control": "no-cache"},
+        headers={
+            "Accept": "application/json",
+            "Accept-Encoding": "identity",
+            "Cache-Control": "no-cache",
+        },
     )
     with _NO_PROXY_OPENER.open(req, timeout=safe_timeout) as resp:
         raw = resp.read(MAX_WPM_RESPONSE_BYTES)
@@ -280,7 +319,7 @@ class WpmProPoller:
         self.discovering: bool = False
         self.url: str = ""
         self.poll_hz: float = 2.0
-        self.timeout_s: float = MAX_WPM_TIMEOUT_S
+        self.timeout_s: float = DEFAULT_WPM_POLL_TIMEOUT_S
         self.connected: bool = False
         self.rx_count: int = 0
         self.error_count: int = 0
@@ -290,8 +329,10 @@ class WpmProPoller:
         self.sample: Optional[Dict[str, Any]] = None
         self.v_peak_v: Optional[float] = None
         self.v_min_v: Optional[float] = None
+        self.i_peak_abs_a: Optional[float] = None
         self.sag_pct: Optional[float] = None
         self.max_sag_pct: Optional[float] = None
+        self._auto_rediscover_hosts: Optional[Tuple[str, ...]] = None
         self._task: Optional[asyncio.Task] = None
 
     def _emit_update(self) -> None:
@@ -312,6 +353,13 @@ class WpmProPoller:
             self.sag_pct = round(max(0.0, (self.v_peak_v - voltage_v) * 100.0 / self.v_peak_v), 2)
             self.max_sag_pct = round(max(0.0, (self.v_peak_v - self.v_min_v) * 100.0 / self.v_peak_v), 2)
 
+    def _update_current_peak(self, current_a: Optional[float]) -> None:
+        if current_a is None or not math.isfinite(current_a):
+            return
+        mag = round(abs(float(current_a)), 3)
+        if self.i_peak_abs_a is None or mag > self.i_peak_abs_a:
+            self.i_peak_abs_a = mag
+
     def reset_sag_stats(self) -> None:
         cur_v = self.sample.get("voltage_v") if self.sample else None
         if isinstance(cur_v, (int, float)) and math.isfinite(cur_v) and cur_v > 0.5:
@@ -324,6 +372,11 @@ class WpmProPoller:
             self.v_min_v = None
             self.sag_pct = None
             self.max_sag_pct = None
+        cur_i = self.sample.get("current_a") if self.sample else None
+        if isinstance(cur_i, (int, float)) and math.isfinite(cur_i):
+            self.i_peak_abs_a = round(abs(float(cur_i)), 3)
+        else:
+            self.i_peak_abs_a = None
         self._emit_update()
 
     async def start(self, url: str, poll_hz: float = 2.0) -> bool:
@@ -357,8 +410,10 @@ class WpmProPoller:
         self.last_error = ""
         self.v_peak_v = None
         self.v_min_v = None
+        self.i_peak_abs_a = None
         self.sag_pct = None
         self.max_sag_pct = None
+        self._auto_rediscover_hosts = None
         self._task = asyncio.create_task(self._poll_loop())
         self._emit_update()
         return True
@@ -383,14 +438,17 @@ class WpmProPoller:
         url, sample = found
         self.sample = sample
         self._update_sag(sample.get("voltage_v"))
+        self._update_current_peak(sample.get("current_a"))
         await self.start(url, poll_hz=poll_hz)
-        # Preserve discovered initial sample before first loop tick completes
+        # Preserve discovered initial sample and enable auto-rediscovery on prolonged outage
+        self._auto_rediscover_hosts = tuple(hosts)
         self.sample = sample
         self.connected = True
         self.consecutive_errors = 0
         self.rx_count += 1
         self.last_ok_mono = time.monotonic()
         self._update_sag(sample.get("voltage_v"))
+        self._update_current_peak(sample.get("current_a"))
         self._emit_update()
         return url
 
@@ -399,6 +457,7 @@ class WpmProPoller:
         self.connected = False
         self.consecutive_errors = 0
         self.discovering = False
+        self._auto_rediscover_hosts = None
         if self._task is not None:
             self._task.cancel()
             try:
@@ -428,6 +487,7 @@ class WpmProPoller:
                     self.last_error = ""
                     self.last_ok_mono = time.monotonic()
                     self._update_sag(parsed.get("voltage_v"))
+                    self._update_current_peak(parsed.get("current_a"))
                 except asyncio.CancelledError:
                     raise
                 except Exception as exc:
@@ -436,6 +496,26 @@ class WpmProPoller:
                     if self.consecutive_errors >= WPM_OFFLINE_ERROR_THRESHOLD:
                         self.connected = False
                     self.last_error = str(exc)
+                    if (
+                        self._auto_rediscover_hosts
+                        and self.consecutive_errors >= WPM_AUTO_REDISCOVER_THRESHOLD
+                        and self.consecutive_errors % WPM_AUTO_REDISCOVER_THRESHOLD == 0
+                    ):
+                        found = await discover_wpm_pro(
+                            hosts=self._auto_rediscover_hosts,
+                            timeout_s=DEFAULT_WPM_DISCOVERY_TIMEOUT_S,
+                        )
+                        if found is not None:
+                            new_url, new_sample = found
+                            self.url = new_url
+                            self.sample = new_sample
+                            self.connected = True
+                            self.consecutive_errors = 0
+                            self.rx_count += 1
+                            self.last_error = ""
+                            self.last_ok_mono = time.monotonic()
+                            self._update_sag(new_sample.get("voltage_v"))
+                            self._update_current_peak(new_sample.get("current_a"))
                 self._emit_update()
 
                 interval = 1.0 / max(0.5, self.poll_hz)
@@ -445,16 +525,18 @@ class WpmProPoller:
             pass
 
     def status_dict(self) -> Dict[str, Any]:
+        stale_threshold_s = max(6.0, self.timeout_s * 2.0)
         stale = (
             self.enabled
             and self.last_ok_mono is not None
-            and (time.monotonic() - self.last_ok_mono) > 3.0
+            and (time.monotonic() - self.last_ok_mono) > stale_threshold_s
         )
         return {
             "enabled": self.enabled,
             "discovering": self.discovering,
             "url": self.url,
             "poll_hz": self.poll_hz,
+            "timeout_s": self.timeout_s,
             "connected": self.connected,
             "stale": stale,
             "rx_count": self.rx_count,
@@ -463,6 +545,7 @@ class WpmProPoller:
             "last_error": self.last_error,
             "v_peak_v": self.v_peak_v,
             "v_min_v": self.v_min_v,
+            "i_peak_abs_a": self.i_peak_abs_a,
             "sag_pct": self.sag_pct,
             "max_sag_pct": self.max_sag_pct,
             "sample": dict(self.sample) if self.sample is not None else None,
