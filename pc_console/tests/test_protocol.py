@@ -421,6 +421,121 @@ class ProtocolAndKeymapTest(unittest.TestCase):
         with self.assertRaises(ValueError):
             proto.encode_set_idle_hip_poll(seq=40, mask=0x01, duration_ms=40000, interval_ms=100)
 
+    def test_vnext_0x05_cli_tx_0x18_0x19_0x25_and_0x12_retired(self):
+        # Frame sizes & reserved blocks
+        self.assertEqual(proto.MSG_CLI_TX_UP, 0x05)
+        self.assertEqual(proto.SIZE_CLI_TX_UP, 64)
+        self.assertEqual(proto.EXPECTED_FRAME_SIZES[proto.MSG_CLI_TX_UP], 64)
+        self.assertEqual(proto.DEFAULT_PICO_CLI_TCP_PORT, 2323)
+        self.assertEqual(proto.RESERVED_UPLINK_MSG_RANGE, (0x06, 0x07))
+        self.assertEqual(proto.MSG_TELEMETRY_GIMBAL_RESERVED, 0x88)
+        self.assertEqual(proto.MSG_PICO_DIAG_RESERVED, 0x89)
+        self.assertEqual(proto.RESERVED_GIMBAL_CMD_RANGE, (0x30, 0x3F))
+
+        # 0x12 retired
+        self.assertIn(proto.ACT_ZERO_HIPS_FLOOR, proto.RETIRED_ACT_IDS)
+        self.assertIn("已退役", proto.cmd_name(proto.ACT_ZERO_HIPS_FLOOR))
+        self.assertIn("HZC1", proto.cmd_name(proto.ACT_ZERO_HIPS_FLOOR))
+
+        # 0x05 CLI TX encode/decode + zero padding + seq wrapping
+        raw_tx = proto.encode_cli_tx_chunk(seq=0xFE, payload=b"rl status\r\n")
+        self.assertEqual(len(raw_tx), 64)
+        self.assertEqual(raw_tx[2], proto.MSG_CLI_TX_UP)
+        self.assertEqual(raw_tx[4], len(b"rl status\r\n"))
+        self.assertEqual(raw_tx[5 + len(b"rl status\r\n") : 62], b"\x00" * (57 - len(b"rl status\r\n")))
+        dec_tx = proto.decode_cli_tx_chunk(raw_tx)
+        self.assertIsNotNone(dec_tx)
+        self.assertEqual(dec_tx.seq, 0xFE)
+        self.assertEqual(dec_tx.data, b"rl status\r\n")
+        with self.assertRaises(ValueError):
+            proto.encode_cli_tx_chunk(seq=1, payload=b"x" * 58)
+        chunks = proto.encode_cli_tx_text("a" * 70, seq_start=255, append_newline=True)
+        self.assertEqual(len(chunks), 2)
+        self.assertEqual(chunks[0][0], 255)
+        self.assertEqual(chunks[1][0], 0)
+        self.assertEqual(
+            proto.decode_cli_tx_chunk(chunks[0][1]).data + proto.decode_cli_tx_chunk(chunks[1][1]).data,
+            b"a" * 70 + b"\r\n",
+        )
+
+        # 0x18 SET_SAFE_PROFILE: strict zero bytes [6..25] + ACK parser (raw limits)
+        for pidx in range(6):
+            raw18 = proto.encode_set_safe_profile(seq=50 + pidx, profile_idx=pidx)
+            self.assertEqual(len(raw18), 28)
+            self.assertEqual(raw18[4], 0x18)
+            self.assertEqual(raw18[5], pidx)
+            self.assertEqual(raw18[6:26], b"\x00" * 20)
+        for bad_idx in (-1, 6, True):
+            with self.assertRaises(ValueError):
+                proto.encode_set_safe_profile(seq=1, profile_idx=bad_idx)
+        ack18 = proto.AckFrame(
+            seq=53,
+            cmd_id=proto.ACT_SET_SAFE_PROFILE,
+            status=proto.ACK_OK,
+            result_i16=(3, 0, 1550, 380),
+            detail_u32=0x20261218,
+            reserved_u32=1400 | (2000 << 16),
+        )
+        p18 = proto.parse_safe_profile_ack(ack18)
+        self.assertTrue(p18["ok"])
+        self.assertEqual(p18["profile_id"], "p3")
+        self.assertAlmostEqual(p18["hw_hip_limit_nm"], 15.5, places=2)
+        self.assertAlmostEqual(p18["hw_wheel_limit_nm"], 3.8, places=2)
+        self.assertEqual(p18["config_version"], 0x20261218)
+        self.assertAlmostEqual(p18["start_tilt_deg"], 14.0, places=2)
+        self.assertAlmostEqual(p18["run_tilt_deg"], 20.0, places=2)
+        self.assertIn("profile=p3", ack18.to_dict()["detail_message"])
+
+        # 0x19 SET_BUZZER_CFG: strict zero bytes + op 0..3 validation
+        for op in (0, 1, 2):
+            raw19 = proto.encode_set_buzzer_cfg(seq=60 + op, op=op)
+            self.assertEqual(raw19[4], 0x19)
+            self.assertEqual(raw19[5], op)
+            self.assertEqual(raw19[6:26], b"\x00" * 20)
+        with self.assertRaises(ValueError):
+            proto.encode_set_buzzer_cfg(seq=60, op=1, tone_id=2)
+        raw19t = proto.encode_set_buzzer_cfg(seq=63, op=3, tone_id=15)
+        self.assertEqual(raw19t[5], 3)
+        self.assertEqual(struct.unpack_from("<h", raw19t, 6)[0], 15)
+        self.assertEqual(raw19t[8:26], b"\x00" * 18)
+        for bad_op, bad_tone in ((4, 0), (-1, 0), (3, 16), (3, -1), (3, True)):
+            with self.assertRaises(ValueError):
+                proto.encode_set_buzzer_cfg(seq=63, op=bad_op, tone_id=bad_tone)
+        ack19 = proto.AckFrame(seq=63, cmd_id=proto.ACT_SET_BUZZER_CFG, status=proto.ACK_OK, result_i16=(0, 1, 15, 1))
+        p19 = proto.parse_buzzer_cfg_ack(ack19)
+        self.assertTrue(p19["ok"])
+        self.assertFalse(p19["muted"])
+        self.assertTrue(p19["playing"])
+        self.assertEqual(p19["last_tone_id"], 15)
+        self.assertEqual(p19["tier_label"], "NPWM")
+        self.assertIn("NPWM", ack19.to_dict()["detail_message"])
+
+        # 0x25 PICO_GET_VERSION: bytes [5..25] strictly zero + capability flags
+        raw25 = proto.encode_pico_get_version(seq=70)
+        self.assertEqual(raw25[4], 0x25)
+        self.assertEqual(raw25[5:26], b"\x00" * 21)
+        caps = (
+            proto.PICO_CAP_CLI_0X05
+            | proto.PICO_CAP_PROFILE_0X18
+            | proto.PICO_CAP_SWD_STAGE
+            | proto.PICO_CAP_SELF_OTA
+        )
+        ack25 = proto.AckFrame(
+            seq=70,
+            cmd_id=proto.ACT_PICO_GET_VERSION,
+            status=proto.ACK_OK,
+            result_i16=(3, 3, 1, 2),
+            detail_u32=0x0ABCDEF1,
+            reserved_u32=caps,
+        )
+        p25 = proto.parse_pico_version_ack(ack25)
+        self.assertTrue(p25["ok"])
+        self.assertEqual(p25["version"], "3.3.1")
+        self.assertEqual(p25["proto_ver"], 2)
+        self.assertEqual(p25["git_short_hash"], "0abcdef1")
+        self.assertEqual(p25["capabilities"], ["CLI_0x05", "PROFILE_0x18", "SWD_STAGE", "SELF_OTA"])
+        self.assertIn("v3.3.1", ack25.to_dict()["detail_message"])
+
 
 if __name__ == "__main__":
     unittest.main()

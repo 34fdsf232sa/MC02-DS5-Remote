@@ -10,9 +10,10 @@
    - 核心僅依賴 Python 3.8+ 標準庫；`pyserial` 為可選依賴（僅有線 USB-UART 模式需要，缺省時 UDP 與 Demo 物理模擬器仍完整可用）。
 2. **完整對齊 Pico 2 W + MC02 v6.3 共享協議 (`protocol.h` / `MC02-Infantry`)**：
    - Wi-Fi SoftAP UDP `192.168.4.1:14550` 主動 `0x03` AppHello 訂閱（2 Hz 保活，支援多客戶端同連）。
-   - 核心幀：`0x82` (84B, 50 Hz)、`0x83` (24B ACK + `detail_u32` 解碼 + RTT)、`0x84` (36B Bridge Status)、`0x85` (64B 無線串口終端流)、`0x87` (64B Pico 鍵位回傳)；`0x86` (96B TelemetryExt) 作為可選擴展幀自動兼容（在僅輸出 `0x81..0x85` 的 `MC02-Infantry v6.3` 下無縫運作，不依賴 `0x86`）。
-   - 純被動總線監控（不主動發輪詢幀、不在前端設置安全閘攔截），剔除 `0x02..0x08` 已棄用舊校準指令。
-   - 支援策略與橋接快捷控制：`0x01` 急停（全域 `Space` 快捷鍵 3 連發）、`0x09` 模型 (`kChassisOnly`/`kFullVehicle` 均為 145D 5×29D) / MIT / 路徑 bits `0..3`、`0x0A` 力矩縮放、`0x0B` 遙控限幅、`0x0C` 解鎖/上鎖（含 `0x100` IMU 離線 / `0x200` 停機未完成解碼）、`0x0D` 定時試運行（含 `3s`/`6s`/`8s` 檔位與 `detail_u32` 診斷）、`0x0E` M7 推論基準測試、`0x0F` 起身模式 `0..4` (`RlUnifiedHeadless`/`LqrHeadless`/`RlUnifiedFull`/`LqrToRlFull`/`LegacyDirect`) 與雲台保持、`0x10`/`0x11` (v6.3 MCU 保留)、`0x20..0x22` Pico 燈條震動/MAC 白名單、`0x23` (`arg_u8=0xB0`) Pico BOOTSEL 刷機模式、`0x24` Pico 本地鍵位讀取。
+   - 核心幀：`0x82` (84B, 50 Hz)、`0x83` (24B ACK + `detail_u32` 解碼 + RTT)、`0x84` (36B Bridge Status)、`0x85` (64B 無線串口下行流)、`0x05` (64B 無線串口上行流，與 `0x85` 對稱，Pico 2 W 亦將原始 TCP `:2323` 透傳至 `0x05`/`0x85`)、`0x87` (64B Pico 鍵位回傳)；`0x86` (96B TelemetryExt) 作為可選擴展幀自動兼容（在僅輸出 `0x81..0x85` 的 `MC02-Infantry v6.3` 下無縫運作，不依賴 `0x86`）。
+   - 預留擴展區塊（雲台/發射/裁判系統）：上行 `0x06..0x07`、下行 `0x88`/`0x89`、`cmd_id 0x30..0x3F`。
+   - 純被動總線監控（不主動發輪詢幀），剔除 `0x02..0x08` 已棄用舊校準指令；`0x12` 已標記退役並於本地攔截（`STM32H723xG_flash.ld` 無 `HZC1` Flash 分區，請改用 `0x14`）；`0x15` 清髖故障按鈕與後端均在目標髖在線且健康（或無新鮮遙測）時安全鎖定，防止 online MIT `0xFB` 中斷小米 1.5 Hz 心跳。
+   - 支援策略與橋接快捷控制：`0x01` 急停（全域 `Space` 快捷鍵 3 連發）、`0x09` 模型 (`kChassisOnly`/`kFullVehicle` 均為 145D 5×29D) / MIT / 路徑 bits `0..3`、`0x0A` 力矩縮放、`0x0B` 遙控限幅、`0x0C` 解鎖/上鎖（含 `0x100` IMU 離線 / `0x200` 停機未完成解碼）、`0x0D` 定時試運行（含 `3s`/`6s`/`8s` 檔位與 `detail_u32` 診斷）、`0x0E` M7 推論基準測試、`0x0F` 起身模式 `0..4` (`RlUnifiedHeadless`/`LqrHeadless`/`RlUnifiedFull`/`LqrToRlFull`/`LegacyDirect`) 與雲台保持、`0x10`/`0x11` (v6.3 MCU 保留)、`0x13..0x17` 診斷/垂直標定/P2 只讀預檢、`0x18` 安全配置檔 `p0..p5` 切換（失能態、保留欄位嚴格為 `0x00`、ACK 回報原始硬限位與 `config_version`/`tilt`）、`0x19` 蜂鳴器靜音/查詢/失能試音（Tier 1 `TIM12_CH2` `op=0..3`）、`0x20..0x22` Pico 燈條震動/MAC 白名單、`0x23` (`arg_u8=0xB0`) Pico BOOTSEL 刷機模式、`0x24` Pico 本地鍵位讀取、`0x25` Pico 韌體版本與能力旗標查詢 (`CLI_0x05` / `PROFILE_0x18` / `SWD_STAGE` / `SELF_OTA`)。
    - 選配 **WPM-PRO-V2 無線功率計主機側只讀遙測**：支援 STA IP (`192.168.4.100..107`) 與 AP (`192.168.4.1`) 平行自動掃描（`--wpm-auto` / `--wpm-url auto`），嚴格零代理（`ProxyHandler({})`）、`timeout <= 1.5s`、`HTTP GET /api/state`，讀取 `voltage_v` / `current_a` / `power_w` / `energy_mwh` / `charge_mah` / `board_temp_c` / `chip_temp_c` / `meter_time_ms` / `output_on` / `protect_bypassed` / `protect:{otp,ovp,uvp,ocp}` / `wifi_mode` / `uptime_ms` 及匯流排壓降 (`sag_pct`)。
    - **Round 1 地面自主起立安全檔位 (`p0..p5`)、8 項即時篩查與 `0x85 rl dump` 解析**：於 `05 POLICY` 內建 `p0 (dry6)` .. `p5 (lqr8_safe)` 安全配置預載、`490..510 Hz` / `<1500|<2000 us` / `<14°` / `|q|<0.78(0.80)` / `(-1.14,+1.04)` / `<0.08 sym` / `<50°C` / `<10% WPM sag` 篩查看板，並被動解析 `0x85` 串口流中的 `rl dump` JSON。
 3. **無線串口中心 (`0x85`) 與外部生態橋接**：
@@ -75,7 +76,7 @@
 | **minicom / screen** (Ubuntu) | `minicom -D /tmp/mc02-wireless-uart` 或 `screen /tmp/mc02-wireless-uart` | 需啟用 `--enable-pty`（`start_ubuntu.sh` 已預設開啟） |
 | **VOFA+** | 接口選 `TCP Client`，填 `127.0.0.1:14552`（或 NUC IP），協議選 `JustFloat` 或 `FireWater` | 可於頁面 `06 SERIAL` 切換通道預設與協議 |
 | **PlotJuggler** | 啟用 `--plotjuggler 127.0.0.1:9870`，於 PlotJuggler 選 `UDP Server` 埠 `9870`、資料格式 `JSON` | 即時繪製全車階層遙測樹 |
-| **TCP Raw CLI** | `nc 127.0.0.1 14551` 或任意串口助手連 TCP `14551` | 透傳原始 `0x85` 文字流 |
+| **TCP Raw CLI** | `nc 127.0.0.1 14551`（本機透傳 `0x85`）或 `nc 192.168.4.1 2323`（Pico 直連雙向 `0x05`/`0x85`） | 可在 `06 SERIAL` 直接以 `0x05` 發送 `rl status` / `rl dump` |
 
 ---
 

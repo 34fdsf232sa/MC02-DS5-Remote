@@ -136,7 +136,9 @@
         <div class="row">
           <button type="button" data-act="pico-led-test">發送燈條與震動測試</button>
           <button type="button" data-act="pico-bootsel" class="${st.pendingBootsel ? "danger" : "caution-btn"}">${st.pendingBootsel ? "再次點擊確認重啟進 BOOTSEL (0x23/0xB0)" : "進入 BOOTSEL 刷機 (0x23)"}</button>
+          <button type="button" data-act="pico-get-version">查詢 Pico 版本 (0x25)</button>
         </div>
+        <div class="well mono v63-echo" id="pico-ver-box">${st.picoVersion ? esc(`v${st.picoVersion.version} | proto=${st.picoVersion.proto_ver} | hash=0x${st.picoVersion.git_short_hash} | caps=${(st.picoVersion.capabilities || []).join(", ") || "NONE"} (0x${Number(st.picoVersion.capability_flags || 0).toString(16).toUpperCase()})`) : "尚未查詢 Pico 韌體版本 (0x25)"}</div>
       </div>
     `;
 
@@ -202,7 +204,7 @@
       + `<div class="panels">
         ${panel(1, "傳輸模式選擇", activeMode.toUpperCase(), transportBody)}
         ${panel(2, "鏈路健康與統計", "RX // 50HZ", healthBody)}
-        ${panel(3, "Pico 2 W 與 DualSense", "0x84 // 0x20..0x24", ds5Body)}
+        ${panel(3, "Pico 2 W 與 DualSense", "0x84 // 0x20..0x25", ds5Body)}
         ${panel(4, "工作站偏好設定", "HUD // THEME", prefBody)}
         ${panel(5, "WPM-PRO 無線功率計 (選配 / HTTP GET)", "HTTP /api/state", wpmBody, true)}
       </div>`;
@@ -349,6 +351,7 @@
     const pfBadgeCls = !pf ? "outline" : (pf.passed ? "" : "fail");
     const pfBadgeTxt = !pf ? "WAIT" : (pf.passed ? "PASS · V1 P2" : "REJECT");
     const mMask = g.pollMask ?? 0x0F;
+    const clrLock = evalClearHipLock(tlm, st.ext, Boolean(st.status?.is_stale), g.clearHipIdx ?? 255);
 
     const cadBody = `
       <div class="cad-viewport-wrap">
@@ -482,6 +485,7 @@
             <span class="badge ${disarmed ? "" : "fail"}">${disarmed ? "DISARMED OK" : "LOCKED · ARMED"}</span>
           </div>
           <small>模型垂直小腿參考角：前髖 ≈ +0.724 rad、後髖 ≈ +1.188 rad。寫入 RAM 前請確認機腹導輪與雙主輪貼地並使用直角尺對齊。</small>
+          <small class="warnText">註：舊版 <code>0x12</code> 已退役（<code>STM32H723xG_flash.ld</code> 無 <code>HZC1</code> Flash 分區），請統一使用 <code>0x14</code>。</small>
           <div class="grid-2">
             <button type="button" data-act="v63-zero:0" style="min-height:36px">平地實測預覽 (op=0)</button>
             <button type="button" data-act="v63-zero:1" class="${st.pendingZeroOp === 1 ? "danger" : "caution-btn"}" ${disarmed ? "" : "disabled"} style="min-height:36px">${st.pendingZeroOp === 1 ? "再點確認寫 RAM (op=1)" : "平地寫入 RAM (op=1)"}</button>
@@ -522,8 +526,9 @@
                 <option value="3" ${g.clearHipIdx === 3 ? "selected" : ""}>RR 右後 (3 / ID2)</option>
               </select>
             </label>
-            <button type="button" data-act="v63-clear-hip" class="caution-btn" ${disarmed ? "" : "disabled"} style="align-self:end;min-height:40px">清除髖故障 (0x15)</button>
+            <button type="button" id="v63-clear-hip-btn" data-act="v63-clear-hip" class="caution-btn" ${clrLock.locked ? "disabled" : ""} style="align-self:end;min-height:40px">清除髖故障 (0x15)</button>
           </div>
+          <small id="v63-clear-hip-hint" class="${clrLock.locked ? "warnText" : "passText"}">${esc(clrLock.reason)}</small>
           <div class="row" style="flex-wrap:wrap">
             <div class="hip-mask-row" style="flex:1.2">
               ${["LF", "LR", "RF", "RR"].map((lbl, i) => `<label class="hip-chk"><input type="checkbox" data-v63-poll-bit="${i}" ${(mMask & (1 << i)) ? "checked" : ""}><span>${lbl}</span></label>`).join("")}
@@ -756,14 +761,17 @@
     `;
 
     const profiles = st.groundProfiles || [];
-    const profileCards = profiles.map((p) => {
+    const activeProf = st.lastSafeProfile || null;
+    const profileCards = profiles.map((p, idx) => {
       const upz = p.start_up_z != null ? `up_z ${Number(p.start_up_z).toFixed(3)}->${Number(p.run_up_z).toFixed(3)}` : "up_z --";
+      const isCur = p.id === st.rlDump?.profile || activeProf?.profile_idx === idx;
       return `<div class="well stack" style="gap:6px">
         <div class="between"><strong>${esc(p.id)} // ${esc(p.name)}</strong><span class="badge outline">${esc(p.standup_label)} / ${p.duration_s}s</span></div>
         <small class="mono">scale=${p.torque_scale} | hip≤${p.hip_limit_nm}Nm | whl≤${p.wheel_limit_nm}Nm | ${esc(upz)}</small>
-        <div class="row">
-          <button type="button" data-act="pol-profile:${esc(p.id)}" class="${p.id === st.rlDump?.profile ? "primary" : ""}">預載至控制台</button>
-          <button type="button" data-act="cli-copy:rl profile ${esc(p.id)}">複製 rl profile ${esc(p.id)}</button>
+        <div class="row" style="flex-wrap:wrap">
+          <button type="button" data-act="pol-profile-apply:${idx}" class="${isCur ? "primary" : "caution-btn"}">下發 0x18 切換</button>
+          <button type="button" data-act="pol-profile:${esc(p.id)}">預載 UI</button>
+          <button type="button" data-act="cli-copy:rl profile ${esc(p.id)}">複製 CLI</button>
         </div>
       </div>`;
     }).join("") || "<small>載入中…</small>";
@@ -795,12 +803,15 @@
         <div class="between"><strong>被動 0x85 CLI <code>rl dump</code> 快照</strong><button type="button" data-act="cli-copy:rl dump" style="flex:0 0 130px;min-height:28px">複製 rl dump</button></div>
         <div id="pol-rl-dump" class="mono"><small>尚未收到 MCU 0x85 rl dump JSON（可於 USB CDC 輸入 <code>rl dump</code> 或在 Demo 注入測試）</small></div>
       </div>
-      <div class="between"><strong>6s / 8s 地面安全配置檔 (p0..p5)</strong><small>預載會填入起身模式、力矩比例與試跑秒數；實際電機上限與 up_z 由 MCU CLI <code>rl profile pX</code> 生效</small></div>
+      <div class="between"><strong>6s / 8s 地面安全配置檔 (p0..p5 · 0x18)</strong><small>點擊「下發 0x18 切換」由失能態 MCU 直接切換（ACK 回報原始電機硬限位）</small></div>
+      <div class="well mono v63-echo" id="pol-profile-echo">${activeProf ? esc(`ACTIVE ${activeProf.profile_id} (${activeProf.standup_code}) | raw_lim=${Number(activeProf.hw_hip_limit_nm).toFixed(2)}/${Number(activeProf.hw_wheel_limit_nm).toFixed(4)} Nm | cfg=0x${Number(activeProf.config_version || 0).toString(16).padStart(8, "0").toUpperCase()} | tilt=${Number(activeProf.start_tilt_deg).toFixed(2)}/${Number(activeProf.run_tilt_deg).toFixed(2)}°`) : "尚未收到 0x18 安全配置檔切換應答"}</div>
       <div class="grid-3">${profileCards}</div>
     `;
 
     const specs = st.v63Specs || {};
     const pf = st.lastPreflight || null;
+    const buz = st.lastBuzzer || null;
+    const disarmedNow = !tlm.is_armed && !tlm.is_hw_enabled && !tlm.is_ds5_deadman;
     const v63QuickBody = `
       <div class="v63-sync-strip">
         <span class="badge knock">${esc(specs.firmware_sync_tag || "v6.3 bus-isolation · aabaf7a · v3b best")}</span>
@@ -812,9 +823,20 @@
         <button type="button" data-act="tab:2">前往 03 POSE · 0x14 標定 / 診斷 / 動畫預覽</button>
       </div>
       <div class="well mono v63-echo">${pf ? esc(`${pf.passed ? "PASS" : "REJECT"} | cfg=0x${pf.config_version != null ? Number(pf.config_version).toString(16).padStart(8, "0").toUpperCase() : "--------"} | ${pf.detail}`) : "尚未執行 0x17 V1 P2 只讀預檢"}</div>
+      <div class="well stack" style="gap:6px">
+        <div class="between"><strong>0x19 蜂鳴器控制 (TIM12_CH2 Tier 1)</strong><span class="badge outline">${buz ? esc(`${buz.muted ? "MUTED" : "UNMUTED"} · ${buz.tier_label}`) : "STANDBY"}</span></div>
+        <div class="row" style="flex-wrap:wrap">
+          <button type="button" data-act="v63-buz:0">查詢 (op=0)</button>
+          <button type="button" data-act="v63-buz:1">取消靜音 (op=1)</button>
+          <button type="button" data-act="v63-buz:2" class="caution-btn">靜音停止 (op=2)</button>
+          <label class="row" style="flex:0 0 130px;gap:6px"><small>TONE</small><input type="number" id="v63-buz-tone" min="0" max="15" value="${esc(st.buzzerToneId ?? 0)}"></label>
+          <button type="button" data-act="v63-buz:3" ${disarmedNow ? "" : "disabled"}>失能試音 (op=3)</button>
+        </div>
+        <div class="well mono v63-echo" id="v63-buz-echo">${buz ? esc(`muted=${buz.muted ? 1 : 0} | playing=${buz.playing ? 1 : 0} | last_tone=${buz.last_tone_id} | tier=${buz.tier_label} (${buz.tier})`) : "尚未查詢 0x19 蜂鳴器狀態"}</div>
+      </div>
     `;
 
-    return bandHtml(5, "策略參數、模態與 Round 1 地面安全配置", "0x09..0x17 // P0..P5 // SCREENING // PASSIVE BUS")
+    return bandHtml(5, "策略參數、模態與 Round 1 地面安全配置", "0x09..0x19 // P0..P5 // SCREENING // PASSIVE BUS")
       + `<div class="panels">
         ${panel(1, "起身模式與 360° 自扶正", "0x0F // 0x10", standupBody, true)}
         ${panel(2, "被動總線節點、門控與 6D 輸出", "0x82 + 0x86", passiveBody)}
@@ -822,7 +844,7 @@
         ${panel(4, "力矩縮放與遙控限幅", "0x0A // 0x0B", limitsBody)}
         ${panel(5, "定時試運行與 DWT 算力負載", "0x0D // 0x0E", benchBody, true)}
         ${panel(6, "Round 1 安全檔位 p0..p5、即時篩查與 rl dump", "ROUND1 // SCREENING // DUMP", round1Body, true)}
-        ${panel(7, "v6.3 总线硬隔离与 0x17 只读预检快捷栏", "0x13..0x17 // BUS ISOLATION", v63QuickBody, true)}
+        ${panel(7, "v6.3 总线硬隔离、0x17 只读预检与 0x19 蜂鸣器", "0x13..0x19 // BUS ISOLATION", v63QuickBody, true)}
       </div>`;
   }
 
@@ -852,22 +874,26 @@
         ${status.link_mode === "demo" ? `<button type="button" data-act="cli-demo-inj:fdcan_warn">FDCAN 告警</button><button type="button" data-act="cli-demo-inj:utf8_split">UTF-8 分片</button><button type="button" data-act="cli-demo-inj:rl_profile">rl profile</button><button type="button" data-act="cli-demo-inj:rl_dump">rl dump</button>` : ""}
       </div>
       <div class="well stack" style="gap:6px">
-        <div class="between"><small>MC02 v6.3 CLI 速查 (0x85 監看輸出 / USB CDC 輸入用 — 點擊複製指令)</small></div>
+        <div class="between"><small>雙向無線串口上行 (0x05 TX -> MCU，或 Pico 原始 TCP :2323)</small></div>
         <div class="row" style="flex-wrap:wrap">
-          <button type="button" data-act="cli-copy:rl status">複製 rl status</button>
-          <button type="button" data-act="cli-copy:rl dump">複製 rl dump</button>
-          <button type="button" data-act="cli-copy:rl profile p0">p0 dry6</button>
-          <button type="button" data-act="cli-copy:rl profile p1">p1 probe6</button>
-          <button type="button" data-act="cli-copy:rl profile p2">p2 stand6</button>
-          <button type="button" data-act="cli-copy:rl profile p3">p3 stand8</button>
-          <button type="button" data-act="cli-copy:rl profile p4">p4 full8</button>
-          <button type="button" data-act="cli-copy:rl profile p5">p5 lqr8</button>
+          <input type="text" id="cli-tx-input" value="${esc(st.cliTxDraft || "")}" placeholder="輸入 CLI 指令後按 Enter 發送（如 rl status / rl dump）" style="flex:2">
+          <button type="button" data-act="cli-tx-send" class="primary" style="flex:0 0 118px">發送 (0x05)</button>
+        </div>
+        <div class="row" style="flex-wrap:wrap">
+          <button type="button" data-act="cli-tx:rl status">發送 rl status</button>
+          <button type="button" data-act="cli-tx:rl dump">發送 rl dump</button>
+          <button type="button" data-act="cli-copy:rl profile p0">複製 p0 dry6</button>
+          <button type="button" data-act="cli-copy:rl profile p1">複製 p1 probe6</button>
+          <button type="button" data-act="cli-copy:rl profile p2">複製 p2 stand6</button>
+          <button type="button" data-act="cli-copy:rl profile p3">複製 p3 stand8</button>
+          <button type="button" data-act="cli-copy:rl profile p4">複製 p4 full8</button>
+          <button type="button" data-act="cli-copy:rl profile p5">複製 p5 lqr8</button>
         </div>
       </div>
       <div id="cli-rl-dump" class="well"></div>
       <div id="cli-buses" class="grid-3"></div>
       <div id="cli-terminal"></div>
-      <div class="between"><small id="cli-stats-line">Chunks: 0 | Lines: 0 | Seq Gaps: 0</small><small>0x85 只讀串流 (57 B/幀)</small></div>
+      <div class="between"><small id="cli-stats-line">Chunks: 0 | Lines: 0 | Seq Gaps: 0</small><small>0x05 TX / 0x85 RX (57 B/幀)</small></div>
     `;
 
     const vofaOpts = (vofa.presets || ["att_imu", "hips", "wheels_vel", "rl_gimbal", "all_core"]).map((p) =>
@@ -877,12 +903,13 @@
     const bridgesPanel = `
       <div class="stack">
         <div class="well stack">
-          <div class="between"><strong>1. TCP 原始無線串口透傳 (0x85)</strong><span class="badge ${tcpCli.enabled ? "" : "outline"}">${tcpCli.enabled ? `LISTENING :${tcpCli.port}` : "STOPPED"}</span></div>
+          <div class="between"><strong>1. TCP 原始無線串口透傳 (0x85 / Pico :2323 雙向)</strong><span class="badge ${tcpCli.enabled ? "" : "outline"}">${tcpCli.enabled ? `LISTENING :${tcpCli.port}` : "STOPPED"}</span></div>
           <div class="row">
             <input type="number" id="br-tcp-port" value="${tcpCli.port || 14551}" style="flex:0 0 110px">
             <button type="button" data-act="br-tcp-toggle" aria-pressed="${Boolean(tcpCli.enabled)}">${tcpCli.enabled ? "停止 TCP 橋接" : "啟動 TCP 串口"}</button>
             <small>Clients: ${tcpCli.clients || 0} | TX: ${fmtBytes(tcpCli.bytes_sent)}</small>
           </div>
+          <small>Pico 2 W 直連雙向通道：<code>nc 192.168.4.1 2323</code>（直接透傳 0x05 TX / 0x85 RX）</small>
         </div>
 
         <div class="well stack">
@@ -970,9 +997,9 @@
       <div class="stack" id="rec-sessions">${sessionsHtml}</div>
     `;
 
-    return bandHtml(6, "無線串口中心、外部橋接與 148 欄融合錄製", "0x85 CLI // DUMP // PTY // VOFA+ // 148-CSV")
+    return bandHtml(6, "無線串口中心、外部橋接與 148 欄融合錄製", "0x05/0x85 CLI // TCP :2323 // PTY // VOFA+ // 148-CSV")
       + `<div class="panels">
-        ${panel(1, "0x85 無線串口終端與 FDCAN 總線監視", "READ ONLY // UTF-8", cliPanel)}
+        ${panel(1, "0x05 / 0x85 無線雙向串口終端與 FDCAN 總線監視", "0x05 TX / 0x85 RX // TCP :2323", cliPanel)}
         ${panel(2, "外部工具橋接中心 (VOFA+ / PTY / TCP / PlotJuggler)", "BRIDGE", bridgesPanel)}
         ${panel(3, "148 欄本機磁碟無上限融合錄製 (含 WPM-PRO)", "UNLIMITED CSV // O(1) RAM", recPanel, true)}
       </div>`;
@@ -1029,10 +1056,40 @@
       </div>`;
   }
 
+  const HIP_LABELS = ["LF 左前 (ID5)", "LR 左後 (ID3)", "RF 右前 (ID4)", "RR 右後 (ID2)"];
+  function evalClearHipLock(tlm, ext, isStale, hipIdx) {
+    if (!tlm || isStale) {
+      return { locked: true, reason: "無新鮮遙測（未連線或 >500 ms 逾時），無法確認目標髖離線，安全鎖定 0x15" };
+    }
+    if (tlm.is_armed || tlm.is_hw_enabled || tlm.is_ds5_deadman) {
+      return { locked: true, reason: "底盤處於解鎖 / 使能 / L1 按下狀態，請先急停鎖定後再執行" };
+    }
+    const idx = Number(hipIdx);
+    const targets = idx === 255 ? [0, 1, 2, 3] : (idx >= 0 && idx <= 3 ? [idx] : []);
+    if (!targets.length) {
+      return { locked: true, reason: "無效的髖關節目標索引（僅允許 0..3 或 0xFF）" };
+    }
+    const mask = Number(tlm.motor_online_mask || 0);
+    const healthy = [];
+    for (const i of targets) {
+      const online = (mask & (1 << i)) !== 0;
+      const hasFault = Boolean(ext && Array.isArray(ext.hip_fault_state) && ext.hip_fault_state[i] !== 0);
+      if (online && !hasFault) healthy.push(HIP_LABELS[i]);
+    }
+    if (healthy.length) {
+      return {
+        locked: true,
+        reason: `目標髖在線且健康（${healthy.join("、")}），已鎖定 0x15（防 online MIT 0xFB 中斷小米 1.5 Hz 心跳）`,
+      };
+    }
+    return { locked: false, reason: "目標髖已確認離線或回報故障，允許執行 0x15 清故障" };
+  }
+
   global.MC02Ui = {
     esc,
     fmtBytes,
     fmtClockMs,
+    evalClearHipLock,
     renderLinkTab,
     renderInputTab,
     renderPoseTab,

@@ -122,11 +122,15 @@ class Mc02ConsoleApp:
         self._rx_hz_window: int = 0
         self._last_tlm_rx_mono: Optional[float] = None
         self._cmd_seq: int = 1
+        self._cli_tx_seq: int = 1
         self._pending_requests: Dict[Tuple[int, int], int] = {}
         self._pending_preflight: Optional[Dict[str, Any]] = None
         self._last_preflight_sent_mono: float = 0.0
         self._used_preflight_nonces: set[int] = set()
         self.last_preflight: Optional[Dict[str, Any]] = None
+        self.last_safe_profile: Optional[Dict[str, object]] = None
+        self.last_buzzer: Optional[Dict[str, object]] = None
+        self.last_pico_version: Optional[Dict[str, object]] = None
 
         self.last_tlm: Optional[proto.TelemetryFrame] = None
         self.last_ext: Optional[proto.TelemetryExtFrame] = None
@@ -223,6 +227,9 @@ class Mc02ConsoleApp:
         self.rx_ext_count = 0
         self.has_ext_stream = False
         self.last_ext = None
+        self.last_safe_profile = None
+        self.last_buzzer = None
+        self.last_pico_version = None
         self._rx_hz_window = 0
         self._last_tlm_rx_mono = None
         self.is_stale = False
@@ -270,6 +277,9 @@ class Mc02ConsoleApp:
         self.rx_ext_count = 0
         self.has_ext_stream = False
         self.last_ext = None
+        self.last_safe_profile = None
+        self.last_buzzer = None
+        self.last_pico_version = None
         self._rx_hz_window = 0
         self._last_tlm_rx_mono = None
         self.link_message = reason
@@ -383,6 +393,19 @@ class Mc02ConsoleApp:
                     self.last_standup_mode = int(frame.result_i16[0])
                 elif frame.is_ok and frame.cmd_id == proto.ACT_SET_MODEL_AND_MIT:
                     self.last_standup_mode = int(frame.result_i16[2])
+                elif frame.is_ok and frame.cmd_id == proto.ACT_SET_SAFE_PROFILE:
+                    parsed_prof = proto.parse_safe_profile_ack(frame)
+                    ack_dict["safe_profile"] = parsed_prof
+                    self.last_safe_profile = parsed_prof
+                    self.last_standup_mode = int(parsed_prof["standup_mode"])
+                elif frame.is_ok and frame.cmd_id == proto.ACT_SET_BUZZER_CFG:
+                    parsed_buz = proto.parse_buzzer_cfg_ack(frame)
+                    ack_dict["buzzer"] = parsed_buz
+                    self.last_buzzer = parsed_buz
+                elif frame.is_ok and frame.cmd_id == proto.ACT_PICO_GET_VERSION:
+                    parsed_ver = proto.parse_pico_version_ack(frame)
+                    ack_dict["pico_version"] = parsed_ver
+                    self.last_pico_version = parsed_ver
                 rtt_txt = f" ({rtt_ms} ms)" if rtt_ms is not None else ""
                 detail_txt = str(ack_dict.get("detail_message") or "")
                 detail_suffix = f" [{detail_txt}]" if detail_txt else ""
@@ -489,6 +512,94 @@ class Mc02ConsoleApp:
             )
         return True
 
+    def _next_cli_tx_seq(self) -> int:
+        seq = self._cli_tx_seq
+        self._cli_tx_seq = 1 if seq >= 255 else seq + 1
+        return seq
+
+    def _check_clear_hip_safety(self, hip_index: int) -> Tuple[bool, str, int]:
+        """Guard 0x15 against online MIT 0xFB killing healthy Xiaomi 1.5 Hz heartbeats."""
+        if isinstance(hip_index, bool) or not isinstance(hip_index, int) or not (
+            0 <= hip_index <= 3 or hip_index == 0xFF
+        ):
+            return (False, f"無效的髖關節目標索引: {hip_index!r}（僅允許 0..3 或 0xFF）", proto.ACK_ERR_INVALID_ARG)
+        if self.last_tlm is None or self.is_stale:
+            return (False, "無新鮮遙測（未連線或 >500 ms 逾時），無法確認目標髖離線，已安全鎖定 0x15", -1)
+        targets = (0, 1, 2, 3) if hip_index == 0xFF else (hip_index,)
+        healthy_online: List[str] = []
+        for idx in targets:
+            online = self.last_tlm.is_hip_motor_online(idx)
+            has_fault = self.last_ext is not None and self.last_ext.hip_fault_state[idx] != 0
+            if online and not has_fault:
+                healthy_online.append(proto.HIP_NAMES[idx])
+        if healthy_online:
+            return (
+                False,
+                f"目標髖在線且健康（{', '.join(healthy_online)}），已鎖定 0x15（防 online MIT 0xFB 中斷小米 1.5 Hz 心跳）",
+                -1,
+            )
+        return (True, "", proto.ACK_OK)
+
+    def send_cli_text(self, text: str, append_newline: bool = True) -> bool:
+        if not isinstance(text, str) or not text.strip("\r\n"):
+            return self._reject_local_ack(
+                proto.MSG_CLI_TX_UP,
+                "CLI TX 0x05",
+                "不可發送空字串",
+                status=proto.ACK_ERR_INVALID_ARG,
+            )
+        if self.transport is None:
+            return self._reject_local_ack(
+                proto.MSG_CLI_TX_UP,
+                "CLI TX 0x05",
+                "尚未連線目標設備（請先啟動 UDP / 串口 / Demo 模擬器）",
+                status=-1,
+            )
+        chunks = proto.encode_cli_tx_text(text, seq_start=self._cli_tx_seq, append_newline=append_newline)
+        if not chunks:
+            return False
+        for seq, raw in chunks:
+            self._cli_tx_seq = 1 if seq >= 255 else seq + 1
+            self.tx_cmd_count += 1
+            self.link_diag.on_tx(1)
+            self.transport.send_raw(raw)
+        clean_preview = text.replace("\r", "").replace("\n", " ").strip()
+        ev = self.cli.add_event("TX", f"0x05 ({len(chunks)} chunk): {clean_preview}")
+        self._cli_batch.append(ev.to_dict())
+        return True
+
+    def send_safe_profile(self, profile_idx: int) -> bool:
+        label = proto.cmd_name(proto.ACT_SET_SAFE_PROFILE)
+        if not self._require_disarmed(proto.ACT_SET_SAFE_PROFILE, label):
+            return False
+        try:
+            seq = self._next_seq()
+            raw = proto.encode_set_safe_profile(seq, profile_idx)
+        except (TypeError, ValueError) as exc:
+            return self._reject_local_ack(
+                proto.ACT_SET_SAFE_PROFILE, label, str(exc), status=proto.ACK_ERR_INVALID_ARG
+            )
+        return self._dispatch_raw(raw, seq, proto.ACT_SET_SAFE_PROFILE, label)
+
+    def send_buzzer_cfg(self, op: int, tone_id: int = 0) -> bool:
+        label = proto.cmd_name(proto.ACT_SET_BUZZER_CFG)
+        if op == proto.BUZZER_OP_TEST_TONE and not self._require_disarmed(proto.ACT_SET_BUZZER_CFG, label):
+            return False
+        try:
+            seq = self._next_seq()
+            raw = proto.encode_set_buzzer_cfg(seq, op, tone_id)
+        except (TypeError, ValueError) as exc:
+            return self._reject_local_ack(
+                proto.ACT_SET_BUZZER_CFG, label, str(exc), status=proto.ACK_ERR_INVALID_ARG
+            )
+        return self._dispatch_raw(raw, seq, proto.ACT_SET_BUZZER_CFG, label)
+
+    def send_pico_get_version(self) -> bool:
+        label = proto.cmd_name(proto.ACT_PICO_GET_VERSION)
+        seq = self._next_seq()
+        raw = proto.encode_pico_get_version(seq)
+        return self._dispatch_raw(raw, seq, proto.ACT_PICO_GET_VERSION, label)
+
     def _resolve_p2_guide_path(self) -> Optional[Path]:
         candidates: List[Path] = []
         if self.assets_dir is not None:
@@ -593,7 +704,48 @@ class Mc02ConsoleApp:
             )
             self._cli_batch.append(ev.to_dict())
             return False
-        if cmd_id in (proto.ACT_CLEAR_HIP_ERROR, proto.ACT_SET_IDLE_HIP_POLL):
+        if cmd_id in proto.RETIRED_ACT_IDS:
+            return self._reject_local_ack(
+                cmd_id,
+                proto.cmd_name(cmd_id),
+                "0x12 已退役：STM32H723xG_flash.ld 無 HZC1 Flash 分區，請改用 0x14 實測/垂直歸零",
+                status=proto.ACK_ERR_UNSUPPORTED,
+            )
+        if cmd_id == proto.ACT_SET_SAFE_PROFILE:
+            if tuple(arg_i16) != (0, 0, 0, 0) or tuple(float(v) for v in arg_f32) != (0.0, 0.0, 0.0):
+                return self._reject_local_ack(
+                    cmd_id,
+                    proto.cmd_name(cmd_id),
+                    "0x18 保留欄位 [6..25] 必須全部為 0x00",
+                    status=proto.ACK_ERR_INVALID_ARG,
+                )
+            return self.send_safe_profile(arg_u8)
+        if cmd_id == proto.ACT_SET_BUZZER_CFG:
+            if tuple(arg_i16[1:]) != (0, 0, 0) or tuple(float(v) for v in arg_f32) != (0.0, 0.0, 0.0):
+                return self._reject_local_ack(
+                    cmd_id,
+                    proto.cmd_name(cmd_id),
+                    "0x19 保留欄位必須全部為 0x00",
+                    status=proto.ACK_ERR_INVALID_ARG,
+                )
+            return self.send_buzzer_cfg(arg_u8, arg_i16[0])
+        if cmd_id == proto.ACT_PICO_GET_VERSION:
+            if arg_u8 != 0 or tuple(arg_i16) != (0, 0, 0, 0) or tuple(float(v) for v in arg_f32) != (0.0, 0.0, 0.0):
+                return self._reject_local_ack(
+                    cmd_id,
+                    proto.cmd_name(cmd_id),
+                    "0x25 所有參數欄位 [5..25] 必須全部為 0x00",
+                    status=proto.ACK_ERR_INVALID_ARG,
+                )
+            return self.send_pico_get_version()
+        if cmd_id == proto.ACT_CLEAR_HIP_ERROR:
+            label = proto.cmd_name(cmd_id)
+            if not self._require_disarmed(cmd_id, label):
+                return False
+            safe_ok, safe_msg, safe_status = self._check_clear_hip_safety(arg_u8)
+            if not safe_ok:
+                return self._reject_local_ack(cmd_id, label, safe_msg, status=safe_status)
+        elif cmd_id == proto.ACT_SET_IDLE_HIP_POLL:
             if not self._require_disarmed(cmd_id, proto.cmd_name(cmd_id)):
                 return False
         elif cmd_id == proto.ACT_ZERO_HIPS_MEASURED and (arg_u8 in (1, 3)):
@@ -644,6 +796,9 @@ class Mc02ConsoleApp:
             "rx_ext_count": self.rx_ext_count,
             "has_ext": self.has_ext_stream,
             "last_standup_mode": self.last_standup_mode,
+            "last_safe_profile": self.last_safe_profile,
+            "last_buzzer": self.last_buzzer,
+            "pico_version": self.last_pico_version,
             "tx_cmd_count": self.tx_cmd_count,
             "crc_errors": self.parser.crc_errors,
             "valid_frames": self.parser.valid_frames,
@@ -767,6 +922,9 @@ class Mc02ConsoleApp:
                 "p2_guide_available": self._resolve_p2_guide_path() is not None,
             },
             "last_preflight": self.last_preflight,
+            "last_safe_profile": self.last_safe_profile,
+            "last_buzzer": self.last_buzzer,
+            "pico_version": self.last_pico_version,
             "wpm_pro": self.wpm_poller.status_dict(),
             "cli_events": self.cli.recent_events(250),
             "cli_buses": self.cli.snapshot_buses(),
@@ -861,12 +1019,45 @@ class Mc02ConsoleApp:
                 return
             try:
                 hip_index = int(msg.get("hip_index", 0xFF))
+            except (TypeError, ValueError) as exc:
+                self._reject_local_ack(proto.ACT_CLEAR_HIP_ERROR, label, str(exc), status=proto.ACK_ERR_INVALID_ARG)
+                return
+            safe_ok, safe_msg, safe_status = self._check_clear_hip_safety(hip_index)
+            if not safe_ok:
+                self._reject_local_ack(proto.ACT_CLEAR_HIP_ERROR, label, safe_msg, status=safe_status)
+                return
+            try:
                 seq = self._next_seq()
                 raw = proto.encode_clear_hip_error(seq, hip_index)
             except (TypeError, ValueError) as exc:
                 self._reject_local_ack(proto.ACT_CLEAR_HIP_ERROR, label, str(exc), status=proto.ACK_ERR_INVALID_ARG)
                 return
             self._dispatch_raw(raw, seq, proto.ACT_CLEAR_HIP_ERROR, label)
+            return
+        if mtype == "cli_tx":
+            self.send_cli_text(str(msg.get("text", "")), append_newline=bool(msg.get("newline", True)))
+            return
+        if mtype == "set_safe_profile":
+            label = proto.cmd_name(proto.ACT_SET_SAFE_PROFILE)
+            try:
+                profile_idx = int(msg.get("profile_idx", -1))
+            except (TypeError, ValueError) as exc:
+                self._reject_local_ack(proto.ACT_SET_SAFE_PROFILE, label, str(exc), status=proto.ACK_ERR_INVALID_ARG)
+                return
+            self.send_safe_profile(profile_idx)
+            return
+        if mtype == "buzzer_cfg":
+            label = proto.cmd_name(proto.ACT_SET_BUZZER_CFG)
+            try:
+                op = int(msg.get("op", 0))
+                tone_id = int(msg.get("tone_id", 0))
+            except (TypeError, ValueError) as exc:
+                self._reject_local_ack(proto.ACT_SET_BUZZER_CFG, label, str(exc), status=proto.ACK_ERR_INVALID_ARG)
+                return
+            self.send_buzzer_cfg(op, tone_id)
+            return
+        if mtype == "pico_get_version":
+            self.send_pico_get_version()
             return
         if mtype == "idle_hip_poll":
             label = proto.cmd_name(proto.ACT_SET_IDLE_HIP_POLL)

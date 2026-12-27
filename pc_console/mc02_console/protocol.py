@@ -12,6 +12,7 @@ SOF1 = 0x5A
 DEFAULT_WIFI_HOST = "192.168.4.1"
 DEFAULT_BROADCAST_HOST = "192.168.4.255"
 DEFAULT_UDP_PORT = 14550
+DEFAULT_PICO_CLI_TCP_PORT = 2323
 DEFAULT_BAUDRATE = 921600
 TIMEOUT_MS = 80
 MAX_FRAME_SIZE = 128
@@ -21,6 +22,8 @@ MSG_CMD_UP = 0x01
 MSG_APP_CMD_UP = 0x02
 MSG_APP_HELLO = 0x03
 MSG_KEYMAP_CFG_UP = 0x04
+MSG_CLI_TX_UP = 0x05
+RESERVED_UPLINK_MSG_RANGE = (0x06, 0x07)
 MSG_FEEDBACK_DOWN = 0x81
 MSG_TELEMETRY_DOWN = 0x82
 MSG_ACK_DOWN = 0x83
@@ -28,12 +31,15 @@ MSG_BRIDGE_STATUS_DOWN = 0x84
 MSG_CLI_RX_DOWN = 0x85
 MSG_TELEMETRY_EXT_DOWN = 0x86
 MSG_KEYMAP_CFG_DOWN = 0x87
+MSG_TELEMETRY_GIMBAL_RESERVED = 0x88
+MSG_PICO_DIAG_RESERVED = 0x89
 
 # Fixed frame sizes in bytes
 SIZE_CMD_UP = 22
 SIZE_APP_CMD_UP = 28
 SIZE_APP_HELLO = 8
 SIZE_KEYMAP_CFG = 64
+SIZE_CLI_TX_UP = 64
 SIZE_FEEDBACK_DOWN = 12
 SIZE_TELEMETRY_DOWN = 84
 SIZE_ACK_DOWN = 24
@@ -47,6 +53,7 @@ EXPECTED_FRAME_SIZES: Dict[int, int] = {
     MSG_APP_CMD_UP: SIZE_APP_CMD_UP,
     MSG_APP_HELLO: SIZE_APP_HELLO,
     MSG_KEYMAP_CFG_UP: SIZE_KEYMAP_CFG,
+    MSG_CLI_TX_UP: SIZE_CLI_TX_UP,
     MSG_FEEDBACK_DOWN: SIZE_FEEDBACK_DOWN,
     MSG_TELEMETRY_DOWN: SIZE_TELEMETRY_DOWN,
     MSG_ACK_DOWN: SIZE_ACK_DOWN,
@@ -89,6 +96,20 @@ ACT_ZERO_HIPS_MEASURED = 0x14
 ACT_CLEAR_HIP_ERROR = 0x15
 ACT_SET_IDLE_HIP_POLL = 0x16
 ACT_STAND_PREFLIGHT = 0x17
+ACT_SET_SAFE_PROFILE = 0x18
+ACT_SET_BUZZER_CFG = 0x19
+
+# 0x18 safe profile bounds (p0..p5)
+SAFE_PROFILE_MAX = 5
+
+# 0x19 buzzer control ops & tiers (Tier 1 TIM12_CH2 NPWM / Tier 2 ADPCM)
+BUZZER_OP_QUERY = 0
+BUZZER_OP_UNMUTE = 1
+BUZZER_OP_MUTE_STOP = 2
+BUZZER_OP_TEST_TONE = 3
+BUZZER_TONE_MAX = 15
+BUZZER_TIER_NPWM = 1
+BUZZER_TIER_ADPCM = 2
 
 # 0x17 read-only P2 preflight schema tag
 STAND_PREFLIGHT_V1_P2 = 0x5102
@@ -129,8 +150,19 @@ ACT_PICO_FORGET_BT_KEYS = 0x22
 ACT_PICO_ENTER_BOOTSEL = 0x23
 PICO_BOOTSEL_MAGIC = 0xB0
 ACT_PICO_GET_KEYMAP = 0x24
+ACT_PICO_GET_VERSION = 0x25
+
+# 0x25 Pico capability flags (reserved_u32)
+PICO_CAP_CLI_0X05 = 1 << 0
+PICO_CAP_PROFILE_0X18 = 1 << 1
+PICO_CAP_SWD_STAGE = 1 << 2
+PICO_CAP_SELF_OTA = 1 << 3
+
+# Reserved future gimbal/shoot/referee command ID block
+RESERVED_GIMBAL_CMD_RANGE = (0x30, 0x3F)
 
 DEPRECATED_ACT_IDS = frozenset(range(0x02, 0x09))
+RETIRED_ACT_IDS = frozenset({ACT_ZERO_HIPS_FLOOR})
 
 # 0x83 ACK status codes
 ACK_OK = 0x00
@@ -260,6 +292,7 @@ _TELEMETRY_STRUCT = struct.Struct("<BBBBI4B29h2B3H4BH")
 _ACK_STRUCT = struct.Struct("<6B4h2IH")
 _BRIDGE_STATUS_STRUCT = struct.Struct("<4BI2B6s4h6H")
 _CLI_RX_STRUCT = struct.Struct("<5B57sH")
+_CLI_TX_STRUCT = _CLI_RX_STRUCT
 _TELEMETRY_EXT_STRUCT = struct.Struct("<4BI8h4B2B4B19hHhH6BH8sH")
 
 assert _CMD_UP_STRUCT.size == SIZE_CMD_UP
@@ -270,6 +303,7 @@ assert _TELEMETRY_STRUCT.size == SIZE_TELEMETRY_DOWN
 assert _ACK_STRUCT.size == SIZE_ACK_DOWN
 assert _BRIDGE_STATUS_STRUCT.size == SIZE_BRIDGE_STATUS_DOWN
 assert _CLI_RX_STRUCT.size == SIZE_CLI_RX_DOWN
+assert _CLI_TX_STRUCT.size == SIZE_CLI_TX_UP
 assert _TELEMETRY_EXT_STRUCT.size == SIZE_TELEMETRY_EXT_DOWN
 
 
@@ -426,6 +460,30 @@ def ack_detail_message(
         )
     if status == ACK_OK and cmd_id == ACT_RUN_BENCHMARK and len(result_i16) >= 3:
         return f"min/avg/max={result_i16[0]}/{result_i16[1]}/{result_i16[2]} us"
+    if status == ACK_OK and cmd_id == ACT_SET_SAFE_PROFILE and len(result_i16) >= 4:
+        pidx = int(result_i16[0])
+        sm = int(result_i16[1])
+        hip_nm = int(result_i16[2]) / 100.0
+        whl_nm = int(result_i16[3]) / 100.0
+        start_deg = (reserved_u32 & 0xFFFF) / 100.0
+        run_deg = ((reserved_u32 >> 16) & 0xFFFF) / 100.0
+        return (
+            f"profile=p{pidx} ({standup_mode_code(sm)}), raw_lim={hip_nm:.2f}/{whl_nm:.4f} Nm, "
+            f"cfg=0x{detail_u32:08X}, tilt={start_deg:.2f}/{run_deg:.2f}°"
+        )
+    if status == ACK_OK and cmd_id == ACT_SET_BUZZER_CFG and len(result_i16) >= 4:
+        tier_lbl = "ADPCM" if result_i16[3] == BUZZER_TIER_ADPCM else (
+            "NPWM" if result_i16[3] == BUZZER_TIER_NPWM else f"TIER({result_i16[3]})"
+        )
+        return (
+            f"muted={int(bool(result_i16[0]))}, playing={int(bool(result_i16[1]))}, "
+            f"tone={int(result_i16[2])}, tier={tier_lbl}"
+        )
+    if status == ACK_OK and cmd_id == ACT_PICO_GET_VERSION and len(result_i16) >= 4:
+        return (
+            f"v{int(result_i16[0])}.{int(result_i16[1])}.{int(result_i16[2])} "
+            f"proto={int(result_i16[3])} hash=0x{detail_u32:08X} caps=0x{reserved_u32:X}"
+        )
     if status != ACK_OK and detail_u32 != 0:
         return f"detail=0x{detail_u32:X}"
     return ""
@@ -450,17 +508,20 @@ def cmd_name(cmd_id: int) -> str:
         ACT_SET_STANDUP_MODE: "切換起身模式 / 雲台保持",
         ACT_TRIGGER_RECOVERY: "觸發 360° 倒地自扶正 [v6.3 保留]",
         ACT_SET_CHASSIS_MODE: "切換底盤運動模態 [v6.3 保留]",
-        ACT_ZERO_HIPS_FLOOR: "平地髖關節歸零 [舊版 0x12]",
+        ACT_ZERO_HIPS_FLOOR: "平地髖關節歸零 [已退役 0x12 · 無 HZC1 Flash 區]",
         ACT_READ_HIP_DIAG: "讀取四髖失能診斷 [0x13]",
         ACT_ZERO_HIPS_MEASURED: "小腿垂直/實測髖歸零 [0x14]",
         ACT_CLEAR_HIP_ERROR: "清除髖關節電機故障 [0x15]",
         ACT_SET_IDLE_HIP_POLL: "設定失能髖關節限時輪詢 [0x16]",
         ACT_STAND_PREFLIGHT: "P2 只讀起身預檢 V1 [0x17]",
+        ACT_SET_SAFE_PROFILE: "切換安全配置檔 p0..p5 [0x18]",
+        ACT_SET_BUZZER_CFG: "蜂鳴器靜音 / 測試控制 [0x19]",
         ACT_PICO_RUMBLE_LED_TEST: "手柄燈條與震動測試",
         ACT_PICO_LOCK_DS5_MAC: "手柄藍牙 MAC 白名單綁定",
         ACT_PICO_FORGET_BT_KEYS: "清除 Pico 藍牙配對金鑰",
         ACT_PICO_ENTER_BOOTSEL: "Pico 進入 BOOTSEL 刷機模式",
         ACT_PICO_GET_KEYMAP: "讀取 Pico 當前鍵位配置",
+        ACT_PICO_GET_VERSION: "查詢 Pico 韌體版本 [0x25]",
     }.get(cmd_id, f"指令 0x{cmd_id:02X}")
 
 
@@ -1147,6 +1208,129 @@ def encode_set_idle_hip_poll(seq: int, mask: int, duration_ms: int, interval_ms:
     )
 
 
+def encode_set_safe_profile(seq: int, profile_idx: int) -> bytes:
+    """Encode 0x18 safe profile switch (p0..p5); bytes [6..25] are strictly zero."""
+    if isinstance(profile_idx, bool) or not isinstance(profile_idx, int) or not (
+        0 <= profile_idx <= SAFE_PROFILE_MAX
+    ):
+        raise ValueError(f"safe profile_idx must be int in 0..{SAFE_PROFILE_MAX}, got {profile_idx!r}")
+    return encode_app_command(
+        seq=seq,
+        cmd_id=ACT_SET_SAFE_PROFILE,
+        arg_u8=profile_idx,
+        arg_i16=(0, 0, 0, 0),
+        arg_f32=(0.0, 0.0, 0.0),
+    )
+
+
+def parse_safe_profile_ack(ack: AckFrame) -> Dict[str, object]:
+    """Decode 0x18 ACK: result_i16=[profile_idx, standup, raw_hip*100, raw_wheel*100]."""
+    pidx = int(ack.result_i16[0]) if len(ack.result_i16) >= 1 else -1
+    sm = int(ack.result_i16[1]) if len(ack.result_i16) >= 2 else 0
+    hip_lim_nm = (int(ack.result_i16[2]) / 100.0) if len(ack.result_i16) >= 3 else 0.0
+    wheel_lim_nm = (int(ack.result_i16[3]) / 100.0) if len(ack.result_i16) >= 4 else 0.0
+    start_tilt_cdeg = ack.reserved_u32 & 0xFFFF
+    run_tilt_cdeg = (ack.reserved_u32 >> 16) & 0xFFFF
+    return {
+        "ok": ack.cmd_id == ACT_SET_SAFE_PROFILE and ack.is_ok and len(ack.result_i16) == 4,
+        "profile_idx": pidx,
+        "profile_id": f"p{pidx}" if 0 <= pidx <= SAFE_PROFILE_MAX else f"p?({pidx})",
+        "standup_mode": sm,
+        "standup_code": standup_mode_code(sm),
+        "hw_hip_limit_nm": hip_lim_nm,
+        "hw_wheel_limit_nm": wheel_lim_nm,
+        "config_version": ack.detail_u32 & 0xFFFFFFFF,
+        "start_tilt_cdeg": start_tilt_cdeg,
+        "run_tilt_cdeg": run_tilt_cdeg,
+        "start_tilt_deg": start_tilt_cdeg / 100.0,
+        "run_tilt_deg": run_tilt_cdeg / 100.0,
+    }
+
+
+def encode_set_buzzer_cfg(seq: int, op: int, tone_id: int = 0) -> bytes:
+    """Encode 0x19 buzzer config (op=0 query, 1 unmute, 2 mute+stop, 3 test tone 0..15)."""
+    if isinstance(op, bool) or not isinstance(op, int) or not (0 <= op <= BUZZER_OP_TEST_TONE):
+        raise ValueError(f"buzzer op must be int in 0..{BUZZER_OP_TEST_TONE}, got {op!r}")
+    if isinstance(tone_id, bool) or not isinstance(tone_id, int):
+        raise ValueError(f"buzzer tone_id must be int, got {tone_id!r}")
+    if op == BUZZER_OP_TEST_TONE:
+        if not (0 <= tone_id <= BUZZER_TONE_MAX):
+            raise ValueError(f"buzzer tone_id must be in 0..{BUZZER_TONE_MAX}, got {tone_id!r}")
+        arg_i16 = (tone_id, 0, 0, 0)
+    else:
+        if tone_id != 0:
+            raise ValueError(f"buzzer tone_id must be 0 for op={op}, got {tone_id!r}")
+        arg_i16 = (0, 0, 0, 0)
+    return encode_app_command(
+        seq=seq,
+        cmd_id=ACT_SET_BUZZER_CFG,
+        arg_u8=op,
+        arg_i16=arg_i16,
+        arg_f32=(0.0, 0.0, 0.0),
+    )
+
+
+def parse_buzzer_cfg_ack(ack: AckFrame) -> Dict[str, object]:
+    """Decode 0x19 ACK: result_i16=[muted(0/1), playing(0/1), last_tone_id, tier(1=NPWM,2=ADPCM)]."""
+    muted = bool(ack.result_i16[0]) if len(ack.result_i16) >= 1 else False
+    playing = bool(ack.result_i16[1]) if len(ack.result_i16) >= 2 else False
+    last_tone_id = int(ack.result_i16[2]) if len(ack.result_i16) >= 3 else 0
+    tier = int(ack.result_i16[3]) if len(ack.result_i16) >= 4 else 0
+    tier_label = "ADPCM" if tier == BUZZER_TIER_ADPCM else (
+        "NPWM" if tier == BUZZER_TIER_NPWM else f"TIER({tier})"
+    )
+    return {
+        "ok": ack.cmd_id == ACT_SET_BUZZER_CFG and ack.is_ok and len(ack.result_i16) == 4,
+        "muted": muted,
+        "playing": playing,
+        "last_tone_id": last_tone_id,
+        "tier": tier,
+        "tier_label": tier_label,
+    }
+
+
+def encode_pico_get_version(seq: int) -> bytes:
+    """Encode 0x25 Pico firmware version query; all arg bytes [5..25] are strictly zero."""
+    return encode_app_command(
+        seq=seq,
+        cmd_id=ACT_PICO_GET_VERSION,
+        arg_u8=0,
+        arg_i16=(0, 0, 0, 0),
+        arg_f32=(0.0, 0.0, 0.0),
+    )
+
+
+def parse_pico_version_ack(ack: AckFrame) -> Dict[str, object]:
+    """Decode 0x25 ACK: result_i16=[major, minor, patch, proto_ver], detail=git_hash, rsv=caps."""
+    major = int(ack.result_i16[0]) if len(ack.result_i16) >= 1 else 0
+    minor = int(ack.result_i16[1]) if len(ack.result_i16) >= 2 else 0
+    patch = int(ack.result_i16[2]) if len(ack.result_i16) >= 3 else 0
+    proto_ver = int(ack.result_i16[3]) if len(ack.result_i16) >= 4 else 0
+    git_hash_u32 = ack.detail_u32 & 0xFFFFFFFF
+    caps = ack.reserved_u32 & 0xFFFFFFFF
+    cap_names: List[str] = []
+    if caps & PICO_CAP_CLI_0X05:
+        cap_names.append("CLI_0x05")
+    if caps & PICO_CAP_PROFILE_0X18:
+        cap_names.append("PROFILE_0x18")
+    if caps & PICO_CAP_SWD_STAGE:
+        cap_names.append("SWD_STAGE")
+    if caps & PICO_CAP_SELF_OTA:
+        cap_names.append("SELF_OTA")
+    return {
+        "ok": ack.cmd_id == ACT_PICO_GET_VERSION and ack.is_ok and len(ack.result_i16) == 4,
+        "major": major,
+        "minor": minor,
+        "patch": patch,
+        "version": f"{major}.{minor}.{patch}",
+        "proto_ver": proto_ver,
+        "git_short_hash_u32": git_hash_u32,
+        "git_short_hash": f"{git_hash_u32:08x}",
+        "capability_flags": caps,
+        "capabilities": cap_names,
+    }
+
+
 def decode_app_command(raw: Union[bytes, bytearray, memoryview]) -> Optional[Dict[str, object]]:
     if len(raw) < SIZE_APP_CMD_UP:
         return None
@@ -1327,6 +1511,52 @@ def encode_cli_chunk(seq: int, payload: bytes) -> bytes:
     padded = trimmed + b"\x00" * (57 - len(trimmed))
     body = struct.pack("<5B57s", SOF0, SOF1, MSG_CLI_RX_DOWN, seq & 0xFF, len(trimmed), padded)
     return body + struct.pack("<H", crc16_ccitt(body))
+
+
+def encode_cli_tx_chunk(seq: int, payload: bytes) -> bytes:
+    """Encode 0x05 DS5_MSG_CLI_TX_UP (64 B mirror of 0x85; payload strictly 0..57 bytes)."""
+    raw = bytes(payload)
+    if len(raw) > 57:
+        raise ValueError(f"CLI TX chunk length must be 0..57 bytes, got {len(raw)}")
+    padded = raw + b"\x00" * (57 - len(raw))
+    body = struct.pack("<5B57s", SOF0, SOF1, MSG_CLI_TX_UP, seq & 0xFF, len(raw), padded)
+    return body + struct.pack("<H", crc16_ccitt(body))
+
+
+def encode_cli_tx_text(
+    text: str, seq_start: int = 1, append_newline: bool = True
+) -> List[Tuple[int, bytes]]:
+    """Split UTF-8 CLI text into <=57 B 0x05 frames with sequential wrapping seq."""
+    if not text:
+        return []
+    payload_text = text
+    if append_newline and not payload_text.endswith(("\n", "\r")):
+        payload_text += "\r\n"
+    raw = payload_text.encode("utf-8", errors="replace")
+    frames: List[Tuple[int, bytes]] = []
+    seq = seq_start & 0xFF
+    for off in range(0, len(raw), 57):
+        chunk = raw[off : off + 57]
+        frames.append((seq, encode_cli_tx_chunk(seq, chunk)))
+        seq = (seq + 1) & 0xFF
+    return frames
+
+
+def decode_cli_tx_chunk(
+    raw: Union[bytes, bytearray, memoryview], offset: int = 0
+) -> Optional[TerminalChunk]:
+    """Decode 0x05 DS5_MSG_CLI_TX_UP frame matching 0x85 layout."""
+    if len(raw) - offset < SIZE_CLI_TX_UP:
+        return None
+    if raw[offset] != SOF0 or raw[offset + 1] != SOF1 or raw[offset + 2] != MSG_CLI_TX_UP:
+        return None
+    vals = _CLI_TX_STRUCT.unpack_from(raw, offset)
+    n = vals[4]
+    if n > 57:
+        return None
+    if vals[-1] != crc16_ccitt(memoryview(raw)[offset : offset + SIZE_CLI_TX_UP - 2]):
+        return None
+    return TerminalChunk(seq=vals[3], data=vals[5][:n])
 
 
 def decode_telemetry(raw: Union[bytes, bytearray, memoryview], offset: int = 0) -> Optional[TelemetryFrame]:

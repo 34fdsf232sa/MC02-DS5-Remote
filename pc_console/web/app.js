@@ -39,6 +39,11 @@
     v63Specs: {},
     lastPreflight: null,
     lastPreflightMonoMs: 0,
+    lastSafeProfile: null,
+    lastBuzzer: null,
+    picoVersion: null,
+    buzzerToneId: 0,
+    cliTxDraft: "",
     lastZeroEcho: "",
     lastDiagEcho: "",
     pendingZeroOp: -1,
@@ -613,6 +618,15 @@
           }
         }
       }
+      const clrBtn = $("v63-clear-hip-btn");
+      const clrHint = $("v63-clear-hip-hint");
+      if (clrBtn && clrHint && window.MC02Ui.evalClearHipLock) {
+        const clrIdx = Number($("v63-clr-hip")?.value ?? state.guide.clearHipIdx ?? 255);
+        const lock = window.MC02Ui.evalClearHipLock(tlm, ext, Boolean(st.is_stale), clrIdx);
+        clrBtn.disabled = Boolean(lock.locked);
+        clrHint.textContent = lock.reason;
+        clrHint.className = lock.locked ? "warnText" : "passText";
+      }
       window.MC02Cad.drawSagittalLeg($("leg-canvas-0"), state.leftLeg, 0, state.palette);
       window.MC02Cad.drawSagittalLeg($("leg-canvas-1"), state.rightLeg, 1, state.palette);
       window.MC02Cad.drawAdi($("adi-canvas"), tlm?.roll_deg || 0, tlm?.pitch_deg || 0, state.palette);
@@ -866,6 +880,9 @@
       state.screeningThresholds = msg.screening_thresholds || {};
       state.v63Specs = msg.v63_specs || {};
       if (msg.last_preflight) state.lastPreflight = msg.last_preflight;
+      if (msg.last_safe_profile) state.lastSafeProfile = msg.last_safe_profile;
+      if (msg.last_buzzer) state.lastBuzzer = msg.last_buzzer;
+      if (msg.pico_version) state.picoVersion = msg.pico_version;
       state.rlDump = msg.rl_dump || msg.status?.rl_dump || null;
       state.serialPorts = msg.serial_ports || [];
       state.wpm = msg.wpm_pro || state.status.wpm_pro || null;
@@ -970,6 +987,17 @@
       } else if (a.cmd_id === 0x13 || a.cmd_id === 0x15 || a.cmd_id === 0x16) {
         state.lastDiagEcho = `${a.ts || ""} [0x${Number(a.cmd_id).toString(16).toUpperCase()}] status=${a.status} ${a.status_message}${detail}${rtt}`;
         if (state.tab === 2) put("v63-diag-echo", state.lastDiagEcho);
+      } else if (a.ok && a.cmd_id === 0x18 && a.safe_profile) {
+        state.lastSafeProfile = a.safe_profile;
+        state.uiStandupMode = Number(a.safe_profile.standup_mode || 0);
+        state.uiRouteMode = state.uiStandupMode === 4 ? "legacy" : (state.uiStandupMode === 1 || state.uiStandupMode === 3 ? "lqr" : "unified");
+        if (state.tab === 4) renderActiveTab(true);
+      } else if (a.ok && a.cmd_id === 0x19 && a.buzzer) {
+        state.lastBuzzer = a.buzzer;
+        if (state.tab === 4) renderActiveTab(true);
+      } else if (a.ok && a.cmd_id === 0x25 && a.pico_version) {
+        state.picoVersion = a.pico_version;
+        if (state.tab === 0) renderActiveTab(true);
       }
     } else if (type === "keymap") {
       if (msg.data) {
@@ -1120,6 +1148,9 @@
           sendWs({ type: "cmd", cmd_id: 0x23, arg_u8: 0xB0 });
           renderActiveTab(true);
         }
+        return;
+      case "pico-get-version":
+        sendWs({ type: "pico_get_version" });
         return;
       case "wpm-toggle": {
         const cur = Boolean(state.wpm?.enabled || state.status?.wpm_pro?.enabled);
@@ -1434,6 +1465,18 @@
         showAckBanner(`已填入定時試運行時長 ${Number(arg) || 3000} ms`, true);
         return;
       }
+      case "pol-profile-apply": {
+        const pidx = Number(arg);
+        sendWs({ type: "set_safe_profile", profile_idx: pidx });
+        return;
+      }
+      case "v63-buz": {
+        const op = Number(arg);
+        const tone = op === 3 ? Number($("v63-buz-tone")?.value ?? state.buzzerToneId ?? 0) : 0;
+        if (op === 3) state.buzzerToneId = tone;
+        sendWs({ type: "buzzer_cfg", op, tone_id: tone });
+        return;
+      }
       case "pol-profile": {
         const prof = state.groundProfiles.find((p) => p.id === arg);
         if (prof) {
@@ -1483,6 +1526,19 @@
         return;
       case "cli-demo-inj":
         sendWs({ type: "cli_inject_demo", kind: arg });
+        return;
+      case "cli-tx-send": {
+        const inp = $("cli-tx-input");
+        const txt = (inp?.value || state.cliTxDraft || "").trim();
+        if (txt) {
+          sendWs({ type: "cli_tx", text: txt, newline: true });
+          state.cliTxDraft = "";
+          if (inp) inp.value = "";
+        }
+        return;
+      }
+      case "cli-tx":
+        if (arg) sendWs({ type: "cli_tx", text: arg, newline: true });
         return;
       case "cli-copy":
         if (navigator.clipboard && navigator.clipboard.writeText) {
@@ -1619,6 +1675,10 @@
     } else if (el.id === "cli-search") {
       state.cliSearch = el.value;
       renderCliTerminal();
+    } else if (el.id === "cli-tx-input") {
+      state.cliTxDraft = el.value;
+    } else if (el.id === "v63-buz-tone") {
+      state.buzzerToneId = Number(el.value);
     } else if (el.id === "guide-scrubber") {
       const g = state.guide;
       g.playing = false;
@@ -1678,6 +1738,14 @@
     const el = e.target;
     if (el.id === "v63-clr-hip") {
       state.guide.clearHipIdx = Number(el.value);
+      const clrBtn = $("v63-clear-hip-btn");
+      const clrHint = $("v63-clear-hip-hint");
+      if (clrBtn && clrHint && window.MC02Ui.evalClearHipLock) {
+        const lock = window.MC02Ui.evalClearHipLock(state.tlm, state.ext, Boolean(state.status?.is_stale), state.guide.clearHipIdx);
+        clrBtn.disabled = Boolean(lock.locked);
+        clrHint.textContent = lock.reason;
+        clrHint.className = lock.locked ? "warnText" : "passText";
+      }
     } else if (el.dataset.v63PollBit !== undefined) {
       const bit = 1 << Number(el.dataset.v63PollBit);
       if (el.checked) state.guide.pollMask |= bit;
@@ -1702,6 +1770,16 @@
   }, true);
 
   document.addEventListener("keydown", (e) => {
+    if (e.key === "Enter" && e.target?.id === "cli-tx-input") {
+      e.preventDefault();
+      const txt = (e.target.value || "").trim();
+      if (txt) {
+        sendWs({ type: "cli_tx", text: txt, newline: true });
+        state.cliTxDraft = "";
+        e.target.value = "";
+      }
+      return;
+    }
     if (e.code === "Space" && !e.repeat) {
       const tag = document.activeElement?.tagName;
       if (!["INPUT", "TEXTAREA", "SELECT", "BUTTON"].includes(tag)) {

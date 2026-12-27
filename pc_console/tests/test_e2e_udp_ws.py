@@ -449,6 +449,176 @@ class E2eUdpWsTest(unittest.TestCase):
 
         asyncio.run(_run())
 
+    def test_vnext_0x05_0x18_0x19_0x25_and_0x15_safety_lock_e2e(self):
+        async def _run():
+            pico_sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+            pico_sock.bind(("127.0.0.1", 0))
+            pico_sock.setblocking(False)
+            pico_port = pico_sock.getsockname()[1]
+
+            wire_cmds = []
+            wire_cli_tx = bytearray()
+            cli_seq = 0
+            loop = asyncio.get_running_loop()
+
+            async def mock_vnext_loop():
+                nonlocal cli_seq
+                while True:
+                    data, addr = await loop.sock_recvfrom(pico_sock, 1024)
+                    if len(data) < 3 or data[0] != proto.SOF0 or data[1] != proto.SOF1:
+                        continue
+                    mtype = data[2]
+                    if mtype == proto.MSG_APP_HELLO:
+                        # Hip 0 (LF) offline, hips 1/2/3 + wheels online -> mask 0x3E
+                        tlm = proto.encode_telemetry(
+                            proto.TelemetryFrame(
+                                seq=1,
+                                status_flags=proto.TLM_STATUS_IMU_ONLINE,
+                                motor_online_mask=0x3E,
+                                loop_hz=500,
+                            )
+                        )
+                        pico_sock.sendto(tlm, addr)
+                    elif mtype == proto.MSG_CLI_TX_UP:
+                        chunk = proto.decode_cli_tx_chunk(data)
+                        self.assertIsNotNone(chunk)
+                        wire_cli_tx.extend(chunk.data)
+                        if b"rl dump" in wire_cli_tx:
+                            dump_raw = b'{"profile":"p3","profile_default_s":8,"standup_mode":0,"last_fault":0,"rl_fault":0,"stop_incomplete":false,"disable_tx_fails":0}\r\n'
+                            out = bytearray()
+                            for off in range(0, len(dump_raw), 57):
+                                out.extend(proto.encode_cli_chunk(cli_seq & 0xFF, dump_raw[off : off + 57]))
+                                cli_seq += 1
+                            pico_sock.sendto(bytes(out), addr)
+                            wire_cli_tx.clear()
+                    elif mtype == proto.MSG_APP_CMD_UP:
+                        cmd = proto.decode_app_command(data)
+                        self.assertIsNotNone(cmd)
+                        cid, u8, seq = cmd["cmd_id"], cmd["arg_u8"], cmd["seq"]
+                        wire_cmds.append((cid, u8))
+                        if cid == proto.ACT_SET_SAFE_PROFILE:
+                            self.assertEqual(data[6:26], b"\x00" * 20)
+                            ack = proto.AckFrame(
+                                seq,
+                                cid,
+                                proto.ACK_OK,
+                                (u8, 0, 1550, 380),
+                                detail_u32=0x20261218,
+                                reserved_u32=1400 | (2000 << 16),
+                            )
+                        elif cid == proto.ACT_SET_BUZZER_CFG:
+                            if u8 == proto.BUZZER_OP_TEST_TONE:
+                                self.assertEqual(data[8:26], b"\x00" * 18)
+                                ack = proto.AckFrame(seq, cid, proto.ACK_OK, (0, 1, cmd["arg_i16"][0], 1))
+                            else:
+                                self.assertEqual(data[6:26], b"\x00" * 20)
+                                ack = proto.AckFrame(seq, cid, proto.ACK_OK, (1 if u8 == 2 else 0, 0, 0, 1))
+                        elif cid == proto.ACT_PICO_GET_VERSION:
+                            self.assertEqual(data[5:26], b"\x00" * 21)
+                            caps = proto.PICO_CAP_CLI_0X05 | proto.PICO_CAP_PROFILE_0X18
+                            ack = proto.AckFrame(seq, cid, proto.ACK_OK, (3, 3, 0, 2), 0x62B88361, caps)
+                        else:
+                            ack = proto.AckFrame(seq, cid, proto.ACK_OK)
+                        pico_sock.sendto(proto.encode_ack(ack), addr)
+
+            pico_task = asyncio.create_task(mock_vnext_loop())
+
+            with tempfile.TemporaryDirectory() as tmp:
+                app = Mc02ConsoleApp(
+                    web_dir=PC_CONSOLE_DIR / "web",
+                    assets_dir=None,
+                    data_dir=Path(tmp),
+                    bind_host="127.0.0.1",
+                    http_port=0,
+                    initial_mode="udp",
+                    pico_host="127.0.0.1",
+                    pico_port=pico_port,
+                )
+                try:
+                    _, port = await app.start()
+                    ws = await _MiniWsClient.connect("127.0.0.1", port)
+                    init_msg = await ws.recv_json()
+                    self.assertEqual(init_msg["type"], "init")
+
+                    # Wait for fresh telemetry (mask=0x3E: hip 0 offline, hips 1..3 healthy online)
+                    deadline = asyncio.get_running_loop().time() + 2.5
+                    while asyncio.get_running_loop().time() < deadline:
+                        msg = await ws.recv_json(timeout=2.5)
+                        if msg["type"] == "tlm":
+                            break
+
+                    # 1. Retired 0x12 blocked locally (never hits wire)
+                    await ws.send_json({"type": "cmd", "cmd_id": proto.ACT_ZERO_HIPS_FLOOR, "arg_u8": 1})
+                    # 2. 0x15 for ALL (0xFF) and healthy hip 1 blocked locally (never hits wire)
+                    await ws.send_json({"type": "clear_hip_error", "hip_index": 0xFF})
+                    await ws.send_json({"type": "cmd", "cmd_id": proto.ACT_CLEAR_HIP_ERROR, "arg_u8": 1})
+                    # 3. 0x15 for offline hip 0 ALLOWED on wire
+                    await ws.send_json({"type": "clear_hip_error", "hip_index": 0})
+                    # 4. 0x18, 0x19, 0x25, 0x05 CLI TX
+                    await ws.send_json({"type": "set_safe_profile", "profile_idx": 3})
+                    await ws.send_json({"type": "buzzer_cfg", "op": 2})
+                    await ws.send_json({"type": "buzzer_cfg", "op": 3, "tone_id": 5})
+                    await ws.send_json({"type": "pico_get_version"})
+                    await ws.send_json({"type": "cli_tx", "text": "rl dump", "newline": True})
+
+                    acks = []
+                    got_dump = None
+                    deadline = asyncio.get_running_loop().time() + 3.0
+                    while asyncio.get_running_loop().time() < deadline and (len(acks) < 8 or got_dump is None):
+                        msg = await ws.recv_json(timeout=2.5)
+                        if msg["type"] == "ack":
+                            acks.append(msg["data"])
+                        elif msg["type"] == "cli" and msg.get("rl_dump"):
+                            got_dump = msg["rl_dump"]
+
+                    # Verify wire safety: neither 0x12 nor blocked 0x15 targets reached UDP
+                    self.assertNotIn((0x12, 1), wire_cmds)
+                    self.assertNotIn((0x15, 0xFF), wire_cmds)
+                    self.assertNotIn((0x15, 1), wire_cmds)
+                    self.assertIn((0x15, 0), wire_cmds)
+                    self.assertIn((0x18, 3), wire_cmds)
+                    self.assertIn((0x19, 2), wire_cmds)
+                    self.assertIn((0x19, 3), wire_cmds)
+                    self.assertIn((0x25, 0), wire_cmds)
+
+                    by_cmd = {}
+                    for a in acks:
+                        by_cmd.setdefault(a["cmd_id"], []).append(a)
+
+                    self.assertEqual(by_cmd[0x12][0]["status"], proto.ACK_ERR_UNSUPPORTED)
+                    self.assertFalse(by_cmd[0x12][0]["ok"])
+
+                    self.assertFalse(by_cmd[0x15][0]["ok"])  # 0xFF blocked
+                    self.assertFalse(by_cmd[0x15][1]["ok"])  # hip 1 blocked
+                    self.assertTrue(by_cmd[0x15][2]["ok"])   # hip 0 allowed
+
+                    self.assertTrue(by_cmd[0x18][0]["ok"])
+                    self.assertAlmostEqual(by_cmd[0x18][0]["safe_profile"]["hw_hip_limit_nm"], 15.5, places=2)
+                    self.assertEqual(app.status_dict()["last_safe_profile"]["profile_id"], "p3")
+
+                    self.assertTrue(by_cmd[0x19][0]["ok"])
+                    self.assertTrue(by_cmd[0x19][1]["ok"])
+                    self.assertEqual(app.status_dict()["last_buzzer"]["last_tone_id"], 5)
+
+                    self.assertTrue(by_cmd[0x25][0]["ok"])
+                    self.assertEqual(app.status_dict()["pico_version"]["version"], "3.3.0")
+                    self.assertIn("CLI_0x05", app.status_dict()["pico_version"]["capabilities"])
+
+                    self.assertIsNotNone(got_dump)
+                    self.assertEqual(got_dump["profile"], "p3")
+
+                    await ws.close()
+                finally:
+                    pico_task.cancel()
+                    try:
+                        await pico_task
+                    except asyncio.CancelledError:
+                        pass
+                    pico_sock.close()
+                    await app.stop()
+
+        asyncio.run(_run())
+
 
 if __name__ == "__main__":
     unittest.main()

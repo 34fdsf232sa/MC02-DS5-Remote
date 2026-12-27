@@ -50,6 +50,12 @@ class DemoSimulator:
         self.recovery_start_s = 0.0
         self.active_start_s = 0.0
         self.active_keymap = km.MC02_DEFAULT
+        self.active_profile_idx: int = 2
+        self.config_version: int = 0x20261218
+        self.buzzer_muted: bool = False
+        self.buzzer_playing: bool = False
+        self.buzzer_last_tone: int = 0
+        self._cli_tx_buf: str = ""
         self._t0 = time.monotonic()
         self._seq = 0
         self._bridge_seq = 0
@@ -462,6 +468,51 @@ class DemoSimulator:
             self.emit_cli_line(f"[PICO] 鍵位已更新 preset={parsed.preset_id} hash=0x{h:04X}\r\n")
             return
 
+        if msg_type == proto.MSG_CLI_TX_UP:
+            chunk = proto.decode_cli_tx_chunk(raw)
+            if chunk is None:
+                return
+            text = chunk.data.decode("utf-8", errors="replace")
+            self._cli_tx_buf += text
+            while "\n" in self._cli_tx_buf or "\r" in self._cli_tx_buf:
+                idx_n = self._cli_tx_buf.find("\n")
+                idx_r = self._cli_tx_buf.find("\r")
+                cuts = [i for i in (idx_n, idx_r) if i >= 0]
+                cut = min(cuts)
+                line = self._cli_tx_buf[:cut].strip()
+                self._cli_tx_buf = self._cli_tx_buf[cut + 1 :].lstrip("\r\n")
+                if not line:
+                    continue
+                self.emit_cli_line(f"> {line}\r\n")
+                if line == "rl status":
+                    self.emit_cli_line(
+                        f"[MC02] rl status -> profile=p{self.active_profile_idx} standup={proto.standup_mode_code(self.standup_mode)} armed={int(self.armed)} fault=0\r\n"
+                    )
+                elif line == "rl dump":
+                    prof_obj = proto.GROUND_PROFILES[self.active_profile_idx]
+                    dump_obj = {
+                        "profile": f"p{self.active_profile_idx}",
+                        "profile_default_s": prof_obj["duration_s"],
+                        "standup_mode": self.standup_mode,
+                        "last_fault": 0,
+                        "rl_fault": 0,
+                        "stop_incomplete": False,
+                        "disable_tx_fails": 0,
+                    }
+                    self.emit_cli_line(json.dumps(dump_obj) + "\r\n")
+                elif line.startswith("rl profile p"):
+                    suffix = line[len("rl profile p") :].strip()
+                    if suffix.isdigit() and 0 <= int(suffix) <= proto.SAFE_PROFILE_MAX:
+                        pidx = int(suffix)
+                        prof_obj = proto.GROUND_PROFILES[pidx]
+                        self.active_profile_idx = pidx
+                        self.standup_mode = int(prof_obj["standup_mode"])
+                        self.torque_scale = float(prof_obj["torque_scale"])
+                        self.emit_cli_line(
+                            f"[MC02] rl profile p{pidx} ({prof_obj['name']}) -> standup={proto.standup_mode_code(self.standup_mode)}\r\n"
+                        )
+            return
+
         if msg_type != proto.MSG_APP_CMD_UP:
             return
         cmd = proto.decode_app_command(raw)
@@ -490,7 +541,7 @@ class DemoSimulator:
             self.timed_run_end_s = 0.0
             self._on_wire(proto.encode_ack(proto.AckFrame(seq, cmd_id, proto.ACK_OK)))
             self.emit_cli_line("[MC02] E-STOP triggered -> outputs disarmed\r\n")
-        elif cmd_id in proto.DEPRECATED_ACT_IDS:
+        elif cmd_id in proto.DEPRECATED_ACT_IDS or cmd_id in proto.RETIRED_ACT_IDS:
             self._on_wire(proto.encode_ack(proto.AckFrame(seq, cmd_id, proto.ACK_ERR_UNSUPPORTED)))
         elif cmd_id == proto.ACT_SET_MODEL_AND_MIT:
             if self.armed:
@@ -581,6 +632,83 @@ class DemoSimulator:
                 return
             self.chassis_mode = arg_u8
             self._on_wire(proto.encode_ack(proto.AckFrame(seq, cmd_id, proto.ACK_OK, (self.chassis_mode, 0, 0, 0))))
+        elif cmd_id == proto.ACT_SET_SAFE_PROFILE:
+            if raw[6:26] != b"\x00" * 20 or not (0 <= arg_u8 <= proto.SAFE_PROFILE_MAX):
+                self._on_wire(proto.encode_ack(proto.AckFrame(seq, cmd_id, proto.ACK_ERR_INVALID_ARG)))
+                return
+            if self.armed:
+                self._on_wire(proto.encode_ack(proto.AckFrame(seq, cmd_id, proto.ACK_ERR_ARMED)))
+                return
+            prof_obj = proto.GROUND_PROFILES[arg_u8]
+            self.active_profile_idx = arg_u8
+            self.standup_mode = int(prof_obj["standup_mode"])
+            self.torque_scale = float(prof_obj["torque_scale"])
+            hip_c = round(float(prof_obj["hip_limit_nm"]) * 100.0)
+            whl_c = round(float(prof_obj["wheel_limit_nm"]) * 100.0)
+            start_tilt_cdeg = 1400
+            run_tilt_cdeg = 2000
+            rsv = (start_tilt_cdeg & 0xFFFF) | ((run_tilt_cdeg & 0xFFFF) << 16)
+            self._on_wire(
+                proto.encode_ack(
+                    proto.AckFrame(
+                        seq,
+                        cmd_id,
+                        proto.ACK_OK,
+                        (self.active_profile_idx, self.standup_mode, hip_c, whl_c),
+                        detail_u32=self.config_version,
+                        reserved_u32=rsv,
+                    )
+                )
+            )
+        elif cmd_id == proto.ACT_SET_BUZZER_CFG:
+            if arg_u8 in (proto.BUZZER_OP_QUERY, proto.BUZZER_OP_UNMUTE, proto.BUZZER_OP_MUTE_STOP):
+                if raw[6:26] != b"\x00" * 20:
+                    self._on_wire(proto.encode_ack(proto.AckFrame(seq, cmd_id, proto.ACK_ERR_INVALID_ARG)))
+                    return
+                if arg_u8 == proto.BUZZER_OP_UNMUTE:
+                    self.buzzer_muted = False
+                elif arg_u8 == proto.BUZZER_OP_MUTE_STOP:
+                    self.buzzer_muted = True
+                    self.buzzer_playing = False
+            elif arg_u8 == proto.BUZZER_OP_TEST_TONE:
+                if raw[8:26] != b"\x00" * 18 or not (0 <= arg_i16[0] <= proto.BUZZER_TONE_MAX):
+                    self._on_wire(proto.encode_ack(proto.AckFrame(seq, cmd_id, proto.ACK_ERR_INVALID_ARG)))
+                    return
+                if self.armed:
+                    self._on_wire(proto.encode_ack(proto.AckFrame(seq, cmd_id, proto.ACK_ERR_ARMED)))
+                    return
+                self.buzzer_last_tone = int(arg_i16[0])
+                self.buzzer_playing = not self.buzzer_muted
+            else:
+                self._on_wire(proto.encode_ack(proto.AckFrame(seq, cmd_id, proto.ACK_ERR_INVALID_ARG)))
+                return
+            self._on_wire(
+                proto.encode_ack(
+                    proto.AckFrame(
+                        seq,
+                        cmd_id,
+                        proto.ACK_OK,
+                        (int(self.buzzer_muted), int(self.buzzer_playing), self.buzzer_last_tone, proto.BUZZER_TIER_NPWM),
+                    )
+                )
+            )
+        elif cmd_id == proto.ACT_PICO_GET_VERSION:
+            if raw[5:26] != b"\x00" * 21:
+                self._on_wire(proto.encode_ack(proto.AckFrame(seq, cmd_id, proto.ACK_ERR_INVALID_ARG)))
+                return
+            caps = proto.PICO_CAP_CLI_0X05 | proto.PICO_CAP_PROFILE_0X18
+            self._on_wire(
+                proto.encode_ack(
+                    proto.AckFrame(
+                        seq,
+                        cmd_id,
+                        proto.ACK_OK,
+                        (3, 3, 0, 2),
+                        detail_u32=0x62B88361,
+                        reserved_u32=caps,
+                    )
+                )
+            )
         elif cmd_id == proto.ACT_PICO_ENTER_BOOTSEL:
             if arg_u8 == proto.PICO_BOOTSEL_MAGIC:
                 self._on_wire(proto.encode_ack(proto.AckFrame(seq, cmd_id, proto.ACK_OK)))
