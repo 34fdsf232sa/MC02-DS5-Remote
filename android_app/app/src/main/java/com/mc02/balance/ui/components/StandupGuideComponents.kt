@@ -13,8 +13,7 @@ import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
-import androidx.compose.foundation.layout.ExperimentalLayoutApi
-import androidx.compose.foundation.layout.FlowRow
+import androidx.compose.foundation.layout.IntrinsicSize
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.aspectRatio
@@ -26,8 +25,11 @@ import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.selection.toggleable
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
@@ -42,7 +44,6 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clipToBounds
-import androidx.compose.ui.draw.drawBehind
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
@@ -50,6 +51,7 @@ import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.PathEffect
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.StrokeJoin
+import androidx.compose.ui.graphics.drawscope.DrawScope
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalContext
@@ -57,18 +59,24 @@ import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
+import androidx.compose.ui.window.Dialog
+import androidx.compose.ui.window.DialogProperties
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import com.mc02.balance.kinematics.ClosedChainLegPose
 import com.mc02.balance.kinematics.GuideAnimation
 import com.mc02.balance.kinematics.GuideClipMeta
+import com.mc02.balance.kinematics.GuidePhaseMark
+import com.mc02.balance.kinematics.Vec2M
 import com.mc02.balance.kinematics.WheelLegKinematics
 import com.mc02.balance.ui.canvas.CadViewport
 import com.mc02.balance.ui.theme.Mc02Dimens
@@ -81,6 +89,7 @@ import com.mc02.balance.viewmodel.StandupGuideState
 import kotlinx.coroutines.delay
 import java.util.Locale
 import kotlin.math.abs
+import kotlin.math.hypot
 import kotlin.math.roundToInt
 
 internal enum class GuideStageMode {
@@ -99,25 +108,43 @@ private val FALLBACK_CLIP_METAS = listOf(
     GuideClipMeta(id = "stand_p5", label = "P5 交接", badge = "P5", durationMs = 0f)
 )
 
+private fun clipDisplayLabel(clip: String): String = when (clip) {
+    "calibrate" -> "垂直标定"
+    "manual" -> "手动摆放"
+    "stand_p5" -> "P5 交接"
+    else -> "仿真起身"
+}
+
 /**
- * Fixed top instrument header for the standup guide dialog:
- * P2 cobalt pixel badge + exact dialog title + live link status + 0x17 V1 badge + 3-step progress bar.
+ * Minimal Swiss header bar: title + quiet link status + optional "选项" action,
+ * paired with a clean 3-tab hairline step bar (01 摆腿 · 02 预检 · 03 启动).
  */
 @Composable
 internal fun GuideHeaderBar(
     stage: GuideStage,
+    viewStep: Int,
+    onSelectStep: (Int) -> Unit,
     linkKind: LinkKind,
     linkHz: Int,
     linkStale: Boolean,
     allVerified: Boolean,
+    showOptionsAction: Boolean,
+    onOpenOptions: () -> Unit,
     modifier: Modifier = Modifier
 ) {
     val p = Mc02Theme.palette
     val hairline = Mc02Dimens.hairlineDp()
-    val currentStep = when (stage) {
-        GuideStage.MENU -> 2
-        GuideStage.VERIFY -> 1
-        else -> 0
+    val dotColor = when {
+        linkKind == LinkKind.OFFLINE -> p.ink3
+        linkStale -> p.amber
+        linkKind == LinkKind.UDP -> p.mint
+        linkKind == LinkKind.BLE -> p.magenta
+        else -> p.amber
+    }
+    val linkText = when {
+        linkKind == LinkKind.OFFLINE -> "离线"
+        linkStale -> "中断"
+        else -> "${linkHz}Hz"
     }
 
     Column(
@@ -129,175 +156,160 @@ internal fun GuideHeaderBar(
             modifier = Modifier
                 .fillMaxWidth()
                 .heightIn(min = 52.dp)
-                .padding(horizontal = Mc02Dimens.ContentInset, vertical = 8.dp),
+                .padding(horizontal = 20.dp, vertical = 6.dp),
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(10.dp)
         ) {
-            // 0px cobalt P2 badge
-            Box(
-                modifier = Modifier
-                    .size(width = 34.dp, height = 28.dp)
-                    .background(p.cobalt),
-                contentAlignment = Alignment.Center
+            Text(
+                text = "起身准备 · P2 Headless 0 N",
+                color = p.ink,
+                style = Mc02TextStyles.titleModule.copy(fontSize = 15.5.sp),
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier.weight(1f)
+            )
+
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(5.dp)
             ) {
+                Box(
+                    modifier = Modifier
+                        .size(6.dp)
+                        .background(dotColor)
+                )
                 Text(
-                    text = "P2",
-                    color = Color.White,
-                    style = Mc02TextStyles.metricValue.copy(fontSize = 14.sp, letterSpacing = 0.5.sp),
+                    text = linkText,
+                    color = p.ink2,
+                    style = Mc02TextStyles.microLabel,
                     maxLines = 1,
                     softWrap = false
                 )
             }
 
-            Column(
-                modifier = Modifier.weight(1f),
-                verticalArrangement = Arrangement.spacedBy(2.dp)
-            ) {
+            if (showOptionsAction) {
                 Text(
-                    text = "起身准备 · P2 Headless 0 N",
+                    text = "选项",
                     color = p.ink,
-                    style = Mc02TextStyles.titlePanel,
-                    maxLines = 2,
-                    overflow = TextOverflow.Ellipsis
-                )
-                Text(
-                    text = "HEADLESS 0N // INTERLOCK // 0x17 V1",
-                    color = p.ink3,
-                    style = Mc02TextStyles.microLabel,
+                    style = Mc02TextStyles.labelUi,
                     maxLines = 1,
-                    overflow = TextOverflow.Ellipsis
-                )
-            }
-
-            Column(
-                horizontalAlignment = Alignment.End,
-                verticalArrangement = Arrangement.spacedBy(3.dp)
-            ) {
-                LinkStatusBlock(kind = linkKind, hz = linkHz, stale = linkStale)
-                StatusBlock(
-                    text = "0x17 V1",
-                    fillColor = if (allVerified) p.mint else p.surfaceRaised,
-                    textColor = if (allVerified) Color.Black else p.ink2,
-                    borderColor = if (allVerified) p.mint else p.matrixStrong
+                    softWrap = false,
+                    modifier = Modifier
+                        .clickable(role = Role.Button, onClick = onOpenOptions)
+                        .padding(horizontal = 6.dp, vertical = 8.dp)
                 )
             }
         }
 
-        HorizontalDivider(thickness = hairline, color = p.matrixLine)
-
-        // 3-step rectangular progress strip
         val steps = listOf(
-            "01" to "摆腿示意",
-            "02" to "实车预检",
-            "03" to "独立启动"
+            "01" to "摆腿",
+            "02" to "预检",
+            "03" to "启动"
         )
-        val hairlinePx = with(LocalDensity.current) { hairline.toPx() }
         Row(
             modifier = Modifier
                 .fillMaxWidth()
-                .height(34.dp)
-                .exposedMatrix(cols = 3, rows = 1, lineColor = p.matrixLine, strokePx = hairlinePx)
+                .height(36.dp)
+                .padding(horizontal = 12.dp)
         ) {
             steps.forEachIndexed { idx, (code, label) ->
-                val isCurrent = idx == currentStep
-                val isDone = idx < currentStep || (idx == 1 && allVerified)
-                val barColor = if (isCurrent) p.lime else Color.Transparent
-                val bg = if (isCurrent) p.surfaceRaised else p.surface
-                Row(
+                val isCurrent = idx == viewStep
+                val isDone = (idx == 0 && viewStep > 0) || (idx == 1 && allVerified)
+                val enabled = idx < 2 || stage == GuideStage.MENU
+
+                Column(
                     modifier = Modifier
                         .weight(1f)
                         .fillMaxHeight()
-                        .background(bg)
-                        .drawBehind {
-                            if (barColor != Color.Transparent) {
-                                drawRect(
-                                    color = barColor,
-                                    topLeft = Offset.Zero,
-                                    size = Size(size.width, Mc02Dimens.ActiveBar.toPx())
-                                )
-                            }
-                        }
-                        .padding(horizontal = 8.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                        .clickable(enabled = enabled, role = Role.Tab) { onSelectStep(idx) },
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                    verticalArrangement = Arrangement.SpaceBetween
                 ) {
+                    Spacer(modifier = Modifier.height(2.dp))
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(5.dp)
+                    ) {
+                        if (isDone && !isCurrent) {
+                            Box(
+                                modifier = Modifier
+                                    .size(5.dp)
+                                    .background(p.mint)
+                            )
+                        }
+                        Text(
+                            text = code,
+                            color = when {
+                                !enabled -> p.ink3.copy(alpha = 0.55f)
+                                isCurrent -> p.ink
+                                else -> p.ink3
+                            },
+                            style = Mc02TextStyles.microLabel.copy(
+                                fontWeight = if (isCurrent) FontWeight.Bold else FontWeight.Normal
+                            ),
+                            maxLines = 1,
+                            softWrap = false
+                        )
+                        Text(
+                            text = label,
+                            color = when {
+                                !enabled -> p.ink3.copy(alpha = 0.55f)
+                                isCurrent -> p.ink
+                                else -> p.ink2
+                            },
+                            style = Mc02TextStyles.labelUi.copy(
+                                fontSize = 12.sp,
+                                fontWeight = if (isCurrent) FontWeight.Bold else FontWeight.Normal
+                            ),
+                            maxLines = 1,
+                            softWrap = false
+                        )
+                    }
                     Box(
                         modifier = Modifier
-                            .size(6.dp)
-                            .background(
-                                when {
-                                    isDone -> p.mint
-                                    isCurrent -> p.cobalt
-                                    else -> p.matrixStrong
-                                }
-                            )
-                    )
-                    Text(
-                        text = code,
-                        color = if (isCurrent) p.ink else p.ink3,
-                        style = Mc02TextStyles.metricCompact.copy(fontSize = 10.sp),
-                        maxLines = 1,
-                        softWrap = false
-                    )
-                    Text(
-                        text = label,
-                        color = if (isCurrent) p.ink else p.ink2,
-                        style = Mc02TextStyles.labelUi.copy(
-                            fontSize = 11.5.sp,
-                            fontWeight = if (isCurrent) FontWeight.Bold else FontWeight.SemiBold
-                        ),
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis
+                            .fillMaxWidth(0.72f)
+                            .height(2.dp)
+                            .background(if (isCurrent) p.ink else Color.Transparent)
                     )
                 }
             }
         }
 
-        HorizontalDivider(thickness = hairline, color = p.matrixStrong)
+        HorizontalDivider(thickness = hairline, color = p.matrixLine)
     }
 }
 
 /**
- * Panel 01 unified 3D stage hosting the single CadViewport GLSurfaceView for both offline
- * animation playback and live target-ghost alignment.
+ * Step 01 Hero 3D Stage: seamless CadViewport floating in quiet space,
+ * whisper-quiet corner overlays, 1 concise instruction line, 1 slim play/scrub bar, and 1 primary CTA.
  */
 @Composable
-internal fun GuideAnimationStage(
+internal fun GuidePlacementHero(
     state: BalanceUiState,
     liveValid: Boolean,
     animation: GuideAnimation?,
     stageMode: GuideStageMode,
     onStageModeChange: (GuideStageMode) -> Unit,
     clip: String,
-    onClipChange: (String) -> Unit,
-    timeMs: Float,
-    onTimeChange: (Float) -> Unit,
+    activePhase: GuidePhaseMark?,
+    safeTimeMs: Float,
+    durationMs: Float,
     playing: Boolean,
     onPlayingChange: (Boolean) -> Unit,
-    looping: Boolean,
-    onLoopingChange: (Boolean) -> Unit,
-    playbackSpeed: Float,
-    onPlaybackSpeedChange: (Float) -> Unit,
+    onTimeChange: (Float) -> Unit,
     camAz: Float,
     camEl: Float,
     camZoom: Float,
     onCamChange: (Float, Float, Float) -> Unit,
-    onResetCamera: () -> Unit,
+    onOpenOptions: () -> Unit,
+    onOpenDetail: () -> Unit,
+    onProceedToVerify: () -> Unit,
     modifier: Modifier = Modifier
 ) {
     val p = Mc02Theme.palette
+    val hairline = Mc02Dimens.hairlineDp()
     val daylight = !p.isDark
-    val clips = remember(animation) { animation?.availableClips ?: FALLBACK_CLIP_METAS }
-    val durationMs = remember(animation, clip) {
-        animation?.let { runCatching { it.duration(clip) }.getOrDefault(0f) } ?: 0f
-    }
-    val safeTimeMs = timeMs.coerceIn(0f, durationMs.coerceAtLeast(0f))
-    val activePhase = remember(animation, clip, safeTimeMs) {
-        animation?.let { runCatching { it.phaseAt(clip, safeTimeMs) }.getOrNull() }
-    }
-    val phases = remember(animation, clip) {
-        animation?.let { runCatching { it.phases(clip) }.getOrDefault(emptyList()) } ?: emptyList()
-    }
+    val canvasBg = if (daylight) p.bg else p.surface
     val targetRow = remember(animation) {
         animation?.let { runCatching { it.targetReferenceRow() }.getOrNull() }
     }
@@ -330,59 +342,13 @@ internal fun GuideAnimationStage(
         }
     }
 
-    Panel(
-        index = 1,
-        title = "3D 摆放与起立动画",
-        tag = if (stageMode == GuideStageMode.ANIMATION) "VISUAL ONLY // 3D" else "LIVE + GHOST // 3D",
-        subtitle = "可靠支撑车身并保持失能。将两侧轮心相对机身向车头移动约 15 cm，机身可适当抬高。车头上仰时，以机身模型参考摆腿。",
-        modifier = modifier
-    ) {
-        // Primary stage mode switcher (single GLSurfaceView shared between modes)
-        Row(
-            modifier = Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.spacedBy(4.dp)
-        ) {
-            SegmentedKeyChip(
-                label = "动画示意",
-                selected = stageMode == GuideStageMode.ANIMATION,
-                onClick = { onStageModeChange(GuideStageMode.ANIMATION) },
-                modifier = Modifier.weight(1f)
-            )
-            SegmentedKeyChip(
-                label = "实车对齐",
-                selected = stageMode == GuideStageMode.LIVE_ALIGN,
-                onClick = {
-                    onPlayingChange(false)
-                    onStageModeChange(GuideStageMode.LIVE_ALIGN)
-                },
-                modifier = Modifier.weight(1f)
-            )
-        }
-
-        // 4-clip selector strip (always visible so preflight tests & operators see exact clip buttons)
-        Row(
-            modifier = Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.spacedBy(4.dp)
-        ) {
-            clips.forEach { meta ->
-                GuideClipChip(
-                    meta = meta,
-                    selected = stageMode == GuideStageMode.ANIMATION && clip == meta.id,
-                    onClick = {
-                        onPlayingChange(false)
-                        onStageModeChange(GuideStageMode.ANIMATION)
-                        onClipChange(meta.id)
-                    },
-                    modifier = Modifier.weight(1f)
-                )
-            }
-        }
-
-        // Bounded 240.dp InstrumentViewport wrapping the SINGLE CadViewport GLSurfaceView
-        InstrumentViewport(
+    Column(modifier = modifier.fillMaxWidth()) {
+        // Seamless full-bleed hero 3D viewport (no outer box, no corner fiducials, no grid)
+        Box(
             modifier = Modifier
                 .fillMaxWidth()
-                .height(240.dp)
+                .weight(1f)
+                .background(canvasBg)
                 .clipToBounds()
                 .pointerInput(Unit) {
                     awaitEachGesture {
@@ -416,18 +382,10 @@ internal fun GuideAnimationStage(
                             }
                         } while (event.changes.any { it.pressed })
                     }
-                },
-            borderColor = when {
-                stageMode == GuideStageMode.LIVE_ALIGN && liveValid && withinTolerance -> p.mint
-                stageMode == GuideStageMode.LIVE_ALIGN && liveValid -> p.amber
-                else -> p.matrixLine
-            },
-            showGrid = true
+                }
         ) {
             AndroidView(
-                factory = { ctx ->
-                    CadViewport(ctx).also { viewportRef = it }
-                },
+                factory = { ctx -> CadViewport(ctx).also { viewportRef = it } },
                 modifier = Modifier.fillMaxSize(),
                 update = { vp ->
                     when (stageMode) {
@@ -469,53 +427,44 @@ internal fun GuideAnimationStage(
                 }
             )
 
-            // Fallback overlay if animation JSON failed to load in ANIMATION mode
+            // Calm fallback overlays
             if (stageMode == GuideStageMode.ANIMATION && animation == null) {
                 Box(
                     modifier = Modifier
                         .fillMaxSize()
-                        .background(p.surface.copy(alpha = 0.94f))
-                        .padding(16.dp),
+                        .background(canvasBg.copy(alpha = 0.94f))
+                        .padding(24.dp),
                     contentAlignment = Alignment.Center
                 ) {
-                    Column(
-                        horizontalAlignment = Alignment.CenterHorizontally,
-                        verticalArrangement = Arrangement.spacedBy(8.dp)
-                    ) {
-                        StatusBlock(text = "ASSET MISS", fillColor = p.amber, textColor = Color.Black)
-                        Text(
-                            text = "动画资源不可用，按文字与实车反馈检查",
-                            color = p.ink,
-                            style = Mc02TextStyles.bodyUi,
-                            textAlign = TextAlign.Center
-                        )
-                    }
+                    Text(
+                        text = "动画资源不可用，请参考实车反馈检查",
+                        color = p.ink2,
+                        style = Mc02TextStyles.bodyUi,
+                        textAlign = TextAlign.Center
+                    )
                 }
             }
-
-            // Waiting overlay when operator switches to LIVE_ALIGN while offline/stale
             if (stageMode == GuideStageMode.LIVE_ALIGN && !liveValid) {
                 Box(
                     modifier = Modifier
                         .fillMaxSize()
-                        .background(p.surface.copy(alpha = 0.92f))
-                        .padding(16.dp),
+                        .background(canvasBg.copy(alpha = 0.96f))
+                        .padding(24.dp),
                     contentAlignment = Alignment.Center
                 ) {
                     Column(
                         horizontalAlignment = Alignment.CenterHorizontally,
-                        verticalArrangement = Arrangement.spacedBy(8.dp)
+                        verticalArrangement = Arrangement.spacedBy(10.dp)
                     ) {
                         PixelSpinner(
                             active = true,
-                            size = 18.dp,
-                            color = p.amber,
+                            size = 16.dp,
+                            color = p.ink2,
                             trackColor = p.matrixLine
                         )
-                        StatusBlock(text = "WAIT FEED", fillColor = p.amber, textColor = Color.Black)
                         Text(
-                            text = "等待实车新鲜四髋反馈，姿态未验证",
-                            color = p.ink,
+                            text = "等待实车新鲜四髋反馈",
+                            color = p.ink2,
                             style = Mc02TextStyles.bodyUi,
                             textAlign = TextAlign.Center
                         )
@@ -523,335 +472,588 @@ internal fun GuideAnimationStage(
                 }
             }
 
-            // Top-left knockout HUD badge
+            // Overlay 1 (Top-right): minimal 2-way toggle 示意 | 实车
             Row(
                 modifier = Modifier
-                    .align(Alignment.TopStart)
-                    .padding(8.dp),
-                horizontalArrangement = Arrangement.spacedBy(4.dp),
-                verticalAlignment = Alignment.CenterVertically
+                    .align(Alignment.TopEnd)
+                    .padding(16.dp)
+                    .background(p.surface.copy(alpha = 0.92f))
+                    .border(hairline, p.matrixLine)
             ) {
-                if (stageMode == GuideStageMode.ANIMATION) {
-                    StatusBlock(
-                        text = activePhase?.label ?: when (clip) {
-                            "calibrate" -> "垂直标定"
-                            "manual" -> "手动摆放"
-                            "stand_p5" -> "P5 交接"
-                            else -> "仿真起身"
+                listOf(
+                    GuideStageMode.ANIMATION to "示意",
+                    GuideStageMode.LIVE_ALIGN to "实车"
+                ).forEach { (mode, label) ->
+                    val active = stageMode == mode
+                    Box(
+                        modifier = Modifier
+                            .height(32.dp)
+                            .background(if (active) p.knockout else Color.Transparent)
+                            .clickable(role = Role.Tab) { onStageModeChange(mode) }
+                            .padding(horizontal = 12.dp),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Text(
+                            text = label,
+                            color = if (active) p.onKnockout else p.ink2,
+                            style = Mc02TextStyles.labelUi.copy(
+                                fontSize = 11.5.sp,
+                                fontWeight = if (active) FontWeight.Bold else FontWeight.Normal
+                            ),
+                            maxLines = 1,
+                            softWrap = false
+                        )
+                    }
+                }
+            }
+
+            // Overlay 2 (Bottom-left): quiet clickable clip name or live alignment cue
+            Row(
+                modifier = Modifier
+                    .align(Alignment.BottomStart)
+                    .padding(horizontal = 18.dp, vertical = 12.dp)
+                    .clickable(role = Role.Button) {
+                        if (stageMode == GuideStageMode.ANIMATION) onOpenOptions() else onOpenDetail()
+                    }
+                    .padding(vertical = 4.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(6.dp)
+            ) {
+                if (stageMode == GuideStageMode.LIVE_ALIGN) {
+                    Box(
+                        modifier = Modifier
+                            .size(6.dp)
+                            .background(
+                                when {
+                                    !liveValid -> p.ink3
+                                    withinTolerance -> p.mint
+                                    else -> p.amber
+                                }
+                            )
+                    )
+                    Text(
+                        text = when {
+                            !liveValid -> "未就绪"
+                            withinTolerance -> "已达标"
+                            else -> "待调整"
                         },
-                        fillColor = p.cobalt,
-                        textColor = Color.White,
-                        showDot = playing
+                        color = p.ink,
+                        style = Mc02TextStyles.labelUi.copy(fontSize = 12.sp),
+                        maxLines = 1,
+                        softWrap = false
                     )
                 } else {
-                    StatusBlock(
-                        text = "LIVE + GHOST",
-                        fillColor = if (liveValid) p.cobalt else p.surfaceRaised,
-                        textColor = if (liveValid) Color.White else p.ink3,
-                        borderColor = if (liveValid) null else p.matrixStrong,
-                        showDot = liveValid
+                    Text(
+                        text = "${clipDisplayLabel(clip)} ▾",
+                        color = p.ink,
+                        style = Mc02TextStyles.labelUi.copy(fontSize = 12.sp),
+                        maxLines = 1,
+                        softWrap = false
                     )
                 }
             }
 
-            // Top-right concise geometric aid / tolerance cue
-            val rightCue = when {
-                stageMode == GuideStageMode.LIVE_ALIGN && liveValid && withinTolerance ->
-                    Triple("TOL OK", p.mint, Color.Black)
-                stageMode == GuideStageMode.LIVE_ALIGN && liveValid ->
-                    Triple("OFFSET", p.amber, Color.Black)
-                stageMode == GuideStageMode.ANIMATION && clip == "calibrate" ->
-                    Triple("PLUMB", p.amber, Color.Black)
-                stageMode == GuideStageMode.ANIMATION && clip == "manual" ->
-                    Triple("TARGET", p.mint, Color.Black)
-                else -> null
-            }
-            if (rightCue != null) {
-                StatusBlock(
-                    text = rightCue.first,
-                    fillColor = rightCue.second,
-                    textColor = rightCue.third,
-                    modifier = Modifier
-                        .align(Alignment.TopEnd)
-                        .padding(8.dp)
-                )
-            }
-
-            // Bottom-left knockout source tag
+            // Overlay 3 (Bottom-right): quiet tabular timecode or camera angle
             Text(
                 text = if (stageMode == GuideStageMode.ANIMATION) {
-                    "VISUAL ONLY · 离线示意"
+                    String.format(Locale.ROOT, "%04.1f / %04.1fs", safeTimeMs / 1000f, durationMs / 1000f)
                 } else {
-                    "LIVE + TARGET GHOST"
+                    String.format(Locale.ROOT, "%+03.0f°", camAz)
                 },
                 color = p.ink2,
-                style = Mc02TextStyles.microLabel,
-                maxLines = 1,
-                softWrap = false,
-                modifier = Modifier
-                    .align(Alignment.BottomStart)
-                    .padding(8.dp)
-                    .background(p.surface)
-                    .border(1.dp, p.matrixLine)
-                    .padding(horizontal = 6.dp, vertical = 3.dp)
-            )
-
-            // Bottom-right knockout tabular timecode / camera angle
-            Text(
-                text = if (stageMode == GuideStageMode.ANIMATION) {
-                    String.format(Locale.ROOT, "%05.2f / %05.2fs", safeTimeMs / 1000f, durationMs / 1000f)
-                } else {
-                    String.format(Locale.ROOT, "AZ %+04.0f° EL %+03.0f°", camAz, camEl)
-                },
-                color = p.ink,
-                style = Mc02TextStyles.metricCompact.copy(fontSize = 11.sp),
+                style = Mc02TextStyles.codeTag,
                 maxLines = 1,
                 softWrap = false,
                 modifier = Modifier
                     .align(Alignment.BottomEnd)
-                    .padding(8.dp)
-                    .background(p.surface)
-                    .border(1.dp, p.matrixLine)
-                    .padding(horizontal = 6.dp, vertical = 3.dp)
+                    .padding(horizontal = 18.dp, vertical = 16.dp)
             )
         }
 
-        // Camera preset bar outside the viewport
-        val isSide = abs(camAz - 90f) < 2f && abs(camEl) < 2f
-        val isIso = abs(camAz - (-58f)) < 2f && abs(camEl - 15f) < 2f
-        val isFront = abs(camAz) < 2f && abs(camEl) < 2f
-        Row(
-            modifier = Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.spacedBy(4.dp)
+        HorizontalDivider(thickness = hairline, color = p.matrixLine)
+
+        // Serene bottom control area (no scrolling, generous whitespace, 1 primary CTA)
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .background(p.surface)
+                .padding(horizontal = 20.dp, vertical = 16.dp),
+            verticalArrangement = Arrangement.spacedBy(14.dp)
         ) {
-            SegmentedKeyChip(
-                label = "侧视",
-                selected = isSide,
-                onClick = { onCamChange(90f, 0f, camZoom) },
-                modifier = Modifier.weight(1f)
+            // 1 concise instruction line (plain prose, no enclosing box)
+            val instruction = if (stageMode == GuideStageMode.ANIMATION) {
+                activePhase?.detail?.takeIf { it.isNotBlank() }
+                    ?: "保持失能并可靠支撑，将双轮向车头前推约 15 cm"
+            } else {
+                when {
+                    !liveValid -> "连接实时 Wi-Fi / BLE 并保持四髋在线后显示偏差"
+                    withinTolerance -> "双轮姿态在容差内，可前往预检"
+                    else -> "手动微调轮心位置，点击查看 2D 偏差 ›"
+                }
+            }
+            Text(
+                text = instruction,
+                color = p.ink,
+                style = Mc02TextStyles.bodyUi,
+                maxLines = 2,
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .then(
+                        if (stageMode == GuideStageMode.LIVE_ALIGN) {
+                            Modifier.clickable(role = Role.Button, onClick = onOpenDetail)
+                        } else {
+                            Modifier
+                        }
+                    )
             )
-            SegmentedKeyChip(
-                label = "ISO",
-                selected = isIso,
-                onClick = { onCamChange(-58f, 15f, camZoom) },
-                modifier = Modifier.weight(1f)
-            )
-            SegmentedKeyChip(
-                label = "正视",
-                selected = isFront,
-                onClick = { onCamChange(0f, 0f, camZoom) },
-                modifier = Modifier.weight(1f)
-            )
-            SegmentedKeyChip(
-                label = "复位",
-                selected = false,
-                onClick = onResetCamera,
-                modifier = Modifier.weight(1f)
-            )
-        }
 
-        if (stageMode == GuideStageMode.ANIMATION && animation != null && durationMs > 0f) {
-            // Active phase detail strip (never overlaid over the 3D robot)
-            if (activePhase != null && activePhase.detail.isNotBlank()) {
+            // Single slim transport row (ANIMATION mode only)
+            if (stageMode == GuideStageMode.ANIMATION && animation != null && durationMs > 0f) {
                 Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .background(p.surfaceRaised)
-                        .border(1.dp, p.matrixLine)
-                        .padding(horizontal = 10.dp, vertical = 6.dp),
+                    modifier = Modifier.fillMaxWidth(),
                     verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    horizontalArrangement = Arrangement.spacedBy(12.dp)
                 ) {
                     Box(
                         modifier = Modifier
-                            .size(width = 3.dp, height = 16.dp)
-                            .background(p.lime)
-                    )
-                    Text(
-                        text = activePhase.detail,
-                        color = p.ink2,
-                        style = Mc02TextStyles.bodyUi,
-                        modifier = Modifier.weight(1f)
-                    )
-                }
-            }
-
-            // Hairline timeline scrubber + phase notches + scale tick labels
-            Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                if (phases.isNotEmpty()) {
-                    Canvas(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .height(6.dp)
-                            .padding(horizontal = FaderCapHalfWidth)
+                            .size(42.dp)
+                            .background(if (playing) p.knockout else p.surfaceRaised)
+                            .border(hairline, if (playing) p.knockout else p.matrixLine)
+                            .semantics { contentDescription = if (playing) "暂停" else "播放" }
+                            .clickable(role = Role.Button) {
+                                if (!playing && safeTimeMs >= durationMs) onTimeChange(0f)
+                                onPlayingChange(!playing)
+                            },
+                        contentAlignment = Alignment.Center
                     ) {
-                        val safeDur = durationMs.coerceAtLeast(1f)
-                        phases.forEach { mark ->
-                            val frac = (mark.timeMs / safeDur).coerceIn(0f, 1f)
-                            val x = size.width * frac
-                            val isActiveMark = activePhase == mark
-                            drawRect(
-                                color = if (isActiveMark) p.cobaltInk else p.matrixStrong,
-                                topLeft = Offset((x - 1.dp.toPx()).coerceAtLeast(0f), 0f),
-                                size = Size(2.dp.toPx(), size.height)
-                            )
+                        val iconColor = if (playing) p.onKnockout else p.ink
+                        Canvas(modifier = Modifier.size(14.dp)) {
+                            if (playing) {
+                                val barW = size.width * 0.28f
+                                drawRect(iconColor, Offset(size.width * 0.14f, 1f), Size(barW, size.height - 2f))
+                                drawRect(iconColor, Offset(size.width * 0.58f, 1f), Size(barW, size.height - 2f))
+                            } else {
+                                val tri = Path().apply {
+                                    moveTo(size.width * 0.18f, size.height * 0.10f)
+                                    lineTo(size.width * 0.88f, size.height * 0.50f)
+                                    lineTo(size.width * 0.18f, size.height * 0.90f)
+                                    close()
+                                }
+                                drawPath(tri, iconColor)
+                            }
                         }
                     }
-                }
-                HairlineFader(
-                    value = safeTimeMs,
-                    onValueChange = {
-                        onPlayingChange(false)
-                        onTimeChange(it.coerceIn(0f, durationMs))
-                    },
-                    valueRange = 0f..durationMs,
-                    majorDivisions = 4,
-                    contentDescription = "动画时间轴"
-                )
-                val tickLabels = remember(durationMs) {
-                    val durSec = durationMs / 1000f
-                    List(5) { idx ->
-                        String.format(Locale.ROOT, "%.2fs", durSec * (idx / 4f))
-                    }
-                }
-                ScaleTickLabels(labels = tickLabels, edgeInset = FaderCapHalfWidth)
-            }
 
-            // Transport key row (all >= 48.dp height)
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(6.dp)
-            ) {
-                SecondaryKey(
-                    text = if (playing) "暂停" else "播放",
-                    onClick = {
-                        if (!playing && safeTimeMs >= durationMs) onTimeChange(0f)
-                        onPlayingChange(!playing)
-                    },
-                    accent = if (playing) p.cobaltInk else null,
-                    modifier = Modifier.weight(1.15f)
-                )
-                SecondaryKey(
-                    text = "重播",
-                    onClick = {
-                        onPlayingChange(false)
-                        onTimeChange(0f)
-                    },
-                    modifier = Modifier.weight(0.95f)
-                )
-                SecondaryKey(
-                    text = if (playbackSpeed < 0.75f) "0.5×" else "1.0×",
-                    onClick = { onPlaybackSpeedChange(if (playbackSpeed < 0.75f) 1.0f else 0.5f) },
-                    accent = if (playbackSpeed < 0.75f) p.amberInk else null,
-                    modifier = Modifier.weight(0.85f)
-                )
-                ToggleKey(
-                    text = "循环",
-                    checked = looping,
-                    onCheckedChange = onLoopingChange,
-                    modifier = Modifier.weight(0.95f)
-                )
-            }
-        }
-
-        // 4-column exposed matrix for target reference hip angles
-        val hairlinePx = with(LocalDensity.current) { Mc02Dimens.hairlineDp().toPx() }
-        val ref = StandupGuideChecks.referenceHips
-        Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .background(p.surfaceRaised)
-                    .exposedMatrix(cols = 4, rows = 1, lineColor = p.matrixLine, drawOuterBorder = true, strokePx = hairlinePx)
-            ) {
-                val labels = arrayOf("LF 目标", "LR 目标", "RF 目标", "RR 目标")
-                for (i in 0..3) {
-                    MatrixCell(
-                        label = labels[i],
-                        value = String.format(Locale.ROOT, "%+.3f", ref[i]),
-                        unit = "rad",
-                        valueColor = p.ink,
-                        valueStyle = Mc02TextStyles.metricCompact.copy(fontSize = 12.5.sp),
+                    HairlineFader(
+                        value = safeTimeMs,
+                        onValueChange = {
+                            onPlayingChange(false)
+                            onTimeChange(it.coerceIn(0f, durationMs))
+                        },
+                        valueRange = 0f..durationMs,
+                        accent = p.ink,
+                        majorDivisions = 4,
+                        contentDescription = "动画时间轴",
                         modifier = Modifier.weight(1f)
                     )
+
+                    Box(
+                        modifier = Modifier
+                            .height(42.dp)
+                            .background(p.surface)
+                            .border(hairline, p.matrixLine)
+                            .clickable(role = Role.Button, onClick = onOpenOptions)
+                            .padding(horizontal = 10.dp),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Text(
+                            text = "···",
+                            color = p.ink,
+                            style = Mc02TextStyles.labelUi,
+                            maxLines = 1,
+                            softWrap = false
+                        )
+                    }
                 }
             }
-            Text(
-                text = "摆角=(前髋+后髋)/2−0.100（≤±0.12） · 折叠量=0.325−(前髋−后髋)/2（收腿 [0.45,0.86] / 近站立 [−0.08,0.10]） · 容差 ±0.08 rad",
-                color = p.ink2,
-                style = Mc02TextStyles.codeTag
-            )
-            Text(
-                text = "示例独立回放。各段之间停止，现场流程由操作员确认。仿真展示不提供实车站稳结论。",
-                color = p.ink3,
-                style = Mc02TextStyles.bodyUi
+
+            PrimaryKey(
+                text = "已摆好，前往预检",
+                onClick = onProceedToVerify,
+                modifier = Modifier.fillMaxWidth()
             )
         }
-    }
-}
-
-@Composable
-private fun GuideClipChip(
-    meta: GuideClipMeta,
-    selected: Boolean,
-    onClick: () -> Unit,
-    modifier: Modifier = Modifier
-) {
-    val p = Mc02Theme.palette
-    val context = LocalContext.current
-    val view = LocalView.current
-    val haptics = LocalHapticFeedback.current
-    val bg = if (selected) p.cobalt else p.surfaceRaised
-    val border = if (selected) p.cobalt else p.matrixLine
-    val fg = if (selected) Color.White else p.ink2
-    val badgeFg = if (selected) Color.White.copy(alpha = 0.85f) else p.ink3
-
-    Column(
-        modifier = modifier
-            .heightIn(min = Mc02Dimens.MinTouch)
-            .background(bg)
-            .border(1.dp, border)
-            .drawBehind {
-                if (selected) {
-                    drawRect(
-                        color = p.lime,
-                        topLeft = Offset.Zero,
-                        size = Size(size.width, Mc02Dimens.ActiveBar.toPx())
-                    )
-                }
-            }
-            .clickable(role = Role.Button) {
-                Mc02Haptics.toggle(context, view, haptics)
-                onClick()
-            }
-            .padding(top = Mc02Dimens.ActiveBar + 2.dp, bottom = 5.dp, start = 4.dp, end = 4.dp),
-        horizontalAlignment = Alignment.CenterHorizontally,
-        verticalArrangement = Arrangement.Center
-    ) {
-        Text(
-            text = meta.badge,
-            color = badgeFg,
-            style = Mc02TextStyles.microLabel.copy(fontSize = 9.5.sp, fontWeight = FontWeight.Bold),
-            maxLines = 1,
-            softWrap = false
-        )
-        Text(
-            text = meta.label,
-            color = fg,
-            style = Mc02TextStyles.labelUi.copy(fontSize = 11.sp),
-            maxLines = 1,
-            overflow = TextOverflow.Ellipsis,
-            textAlign = TextAlign.Center
-        )
     }
 }
 
 /**
- * Pure Compose 2D dual sagittal alignment overlay comparing live closed-chain wheel-leg pose
- * (solid) against the P2 target reference pose (dashed amber), with wheel-center shift arrows.
- * Zero GLSurfaceView usage => 60fps scrolling with zero Z-order conflict.
+ * Level-2 bottom sheet for clip variants, camera presets, playback options, and 2D reference view.
+ * Rendered as a child Dialog so it composites cleanly above GLSurfaceView.
  */
-@OptIn(ExperimentalLayoutApi::class)
+@Composable
+internal fun GuideOptionsSheet(
+    animation: GuideAnimation?,
+    stageMode: GuideStageMode,
+    clip: String,
+    camAz: Float,
+    camEl: Float,
+    camZoom: Float,
+    playing: Boolean,
+    looping: Boolean,
+    playbackSpeed: Float,
+    onSelectClip: (String) -> Unit,
+    onCamChange: (Float, Float, Float) -> Unit,
+    onResetCamera: () -> Unit,
+    onReplay: () -> Unit,
+    onToggleSpeed: () -> Unit,
+    onLoopingChange: (Boolean) -> Unit,
+    onOpenDetail: () -> Unit,
+    onDismiss: () -> Unit
+) {
+    val p = Mc02Theme.palette
+    val hairline = Mc02Dimens.hairlineDp()
+    val clips = remember(animation) { animation?.availableClips ?: FALLBACK_CLIP_METAS }
+    val isSide = abs(camAz - 90f) < 2f && abs(camEl) < 2f
+    val isIso = abs(camAz - (-58f)) < 2f && abs(camEl - 15f) < 2f
+    val isFront = abs(camAz) < 2f && abs(camEl) < 2f
+
+    Dialog(
+        onDismissRequest = onDismiss,
+        properties = DialogProperties(
+            usePlatformDefaultWidth = false,
+            decorFitsSystemWindows = false
+        )
+    ) {
+        Box(
+            modifier = Modifier
+                .fillMaxSize()
+                .background(Color.Black.copy(alpha = 0.42f))
+                .clickable(
+                    interactionSource = remember { MutableInteractionSource() },
+                    indication = null,
+                    onClick = onDismiss
+                ),
+            contentAlignment = Alignment.BottomCenter
+        ) {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .background(p.surface)
+                    .clickable(
+                        interactionSource = remember { MutableInteractionSource() },
+                        indication = null,
+                        onClick = {}
+                    )
+                    .navigationBarsPadding()
+            ) {
+                HorizontalDivider(thickness = hairline, color = p.matrixStrong)
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 20.dp, vertical = 14.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween
+                ) {
+                    Text("舞台选项", color = p.ink, style = Mc02TextStyles.titlePanel)
+                    Text(
+                        text = "关闭",
+                        color = p.ink2,
+                        style = Mc02TextStyles.labelUi,
+                        modifier = Modifier
+                            .clickable(role = Role.Button, onClick = onDismiss)
+                            .padding(horizontal = 4.dp, vertical = 4.dp)
+                    )
+                }
+                HorizontalDivider(thickness = hairline, color = p.matrixLine)
+
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .verticalScroll(rememberScrollState())
+                        .padding(horizontal = 20.dp, vertical = 18.dp),
+                    verticalArrangement = Arrangement.spacedBy(18.dp)
+                ) {
+                    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Text("演示片段", color = p.ink3, style = Mc02TextStyles.microLabel)
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(6.dp)
+                        ) {
+                            clips.forEach { meta ->
+                                SegmentedKeyChip(
+                                    label = meta.label,
+                                    selected = stageMode == GuideStageMode.ANIMATION && clip == meta.id,
+                                    onClick = { onSelectClip(meta.id) },
+                                    modifier = Modifier.weight(1f)
+                                )
+                            }
+                        }
+                    }
+
+                    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Text("视角预设", color = p.ink3, style = Mc02TextStyles.microLabel)
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(6.dp)
+                        ) {
+                            SegmentedKeyChip(
+                                label = "侧视",
+                                selected = isSide,
+                                onClick = { onCamChange(90f, 0f, camZoom) },
+                                modifier = Modifier.weight(1f)
+                            )
+                            SegmentedKeyChip(
+                                label = "ISO",
+                                selected = isIso,
+                                onClick = { onCamChange(-58f, 15f, camZoom) },
+                                modifier = Modifier.weight(1f)
+                            )
+                            SegmentedKeyChip(
+                                label = "正视",
+                                selected = isFront,
+                                onClick = { onCamChange(0f, 0f, camZoom) },
+                                modifier = Modifier.weight(1f)
+                            )
+                            SegmentedKeyChip(
+                                label = "复位",
+                                selected = false,
+                                onClick = onResetCamera,
+                                modifier = Modifier.weight(1f)
+                            )
+                        }
+                    }
+
+                    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Text("播放设置", color = p.ink3, style = Mc02TextStyles.microLabel)
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            SecondaryKey(
+                                text = "重播",
+                                onClick = onReplay,
+                                modifier = Modifier.weight(1f)
+                            )
+                            SecondaryKey(
+                                text = if (playbackSpeed < 0.75f) "速度 0.5×" else "速度 1.0×",
+                                onClick = onToggleSpeed,
+                                modifier = Modifier.weight(1f)
+                            )
+                            ToggleKey(
+                                text = "循环",
+                                checked = looping,
+                                onCheckedChange = onLoopingChange,
+                                modifier = Modifier.weight(1f)
+                            )
+                        }
+                    }
+
+                    HorizontalDivider(thickness = hairline, color = p.matrixLine)
+
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .heightIn(min = 48.dp)
+                            .clickable(role = Role.Button, onClick = onOpenDetail),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween
+                    ) {
+                        Text(
+                            text = "查看实车 2D 对齐与参考角",
+                            color = p.ink,
+                            style = Mc02TextStyles.bodyUi
+                        )
+                        Text("›", color = p.ink2, style = Mc02TextStyles.titlePanel)
+                    }
+
+                    Spacer(modifier = Modifier.height(24.dp))
+                }
+            }
+        }
+    }
+}
+
+/**
+ * Level-2 full-height sheet presenting all 13 preflight checks, 2D dual sagittal alignment,
+ * live hip adjustment vectors, and reference formulas.
+ */
+@Composable
+internal fun GuideDetailSheet(
+    state: BalanceUiState,
+    guide: StandupGuideState,
+    liveValid: Boolean,
+    onShow3dGhost: () -> Unit,
+    onDismiss: () -> Unit
+) {
+    val p = Mc02Theme.palette
+    val hairline = Mc02Dimens.hairlineDp()
+    val ref = StandupGuideChecks.referenceHips
+    val passCount = guide.checks.count { it.passed == true }
+    val totalCount = guide.checks.size
+
+    Dialog(
+        onDismissRequest = onDismiss,
+        properties = DialogProperties(
+            usePlatformDefaultWidth = false,
+            decorFitsSystemWindows = false
+        )
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxSize()
+                .background(p.surface)
+                .statusBarsPadding()
+                .navigationBarsPadding()
+        ) {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .heightIn(min = 52.dp)
+                    .padding(horizontal = 20.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween
+            ) {
+                Text(
+                    text = "实车偏差与预检明细",
+                    color = p.ink,
+                    style = Mc02TextStyles.titleModule
+                )
+                Text(
+                    text = "关闭",
+                    color = p.ink,
+                    style = Mc02TextStyles.labelUi,
+                    modifier = Modifier
+                        .clickable(role = Role.Button, onClick = onDismiss)
+                        .padding(horizontal = 6.dp, vertical = 8.dp)
+                )
+            }
+            HorizontalDivider(thickness = hairline, color = p.matrixLine)
+
+            Column(
+                modifier = Modifier
+                    .weight(1f)
+                    .fillMaxWidth()
+                    .verticalScroll(rememberScrollState())
+                    .padding(horizontal = 20.dp, vertical = 20.dp),
+                verticalArrangement = Arrangement.spacedBy(22.dp)
+            ) {
+                // 1) 0x17 checklist details
+                if (guide.checks.isNotEmpty()) {
+                    Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Text(
+                                text = "0x17 预检明细 ($passCount / $totalCount)",
+                                color = p.ink3,
+                                style = Mc02TextStyles.microLabel
+                            )
+                            Text(
+                                text = guide.preflightConfigVersion?.let { "CFG V$it" } ?: "CFG --",
+                                color = p.ink3,
+                                style = Mc02TextStyles.microLabel
+                            )
+                        }
+                        HorizontalDivider(thickness = hairline, color = p.matrixLine)
+                        guide.checks.forEach { check ->
+                            val (statusText, statusColor) = when (check.passed) {
+                                true -> "通过" to p.mintInk
+                                false -> "未过" to p.danger
+                                null -> "待验" to p.ink3
+                            }
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(vertical = 10.dp),
+                                verticalAlignment = Alignment.Top,
+                                horizontalArrangement = Arrangement.spacedBy(12.dp)
+                            ) {
+                                Column(
+                                    modifier = Modifier.weight(1f),
+                                    verticalArrangement = Arrangement.spacedBy(2.dp)
+                                ) {
+                                    Text(check.label, color = p.ink, style = Mc02TextStyles.labelUi)
+                                    Text(check.detail, color = p.ink2, style = Mc02TextStyles.codeTag)
+                                }
+                                Text(
+                                    text = statusText,
+                                    color = statusColor,
+                                    style = Mc02TextStyles.labelUi,
+                                    maxLines = 1,
+                                    softWrap = false
+                                )
+                            }
+                            HorizontalDivider(thickness = hairline, color = p.matrixLine)
+                        }
+                        Text(
+                            text = "App 核对遥测，0x17 核对 P2 配置、低速与三轮 MIT。预检从请求发出起有效 500 ms，启动时固件会再次检查。",
+                            color = p.ink3,
+                            style = Mc02TextStyles.bodyUi,
+                            modifier = Modifier.padding(top = 6.dp)
+                        )
+                    }
+                }
+
+                // 2) Dual sagittal 2D comparison
+                Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    Text("2D 矢状对齐", color = p.ink3, style = Mc02TextStyles.microLabel)
+                    DualSagittalOverlayCard(
+                        state = state,
+                        liveValid = liveValid,
+                        onShow3dGhost = onShow3dGhost
+                    )
+                }
+
+                // 3) Live 4-hip adjustment panel
+                Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    Text("四髋偏差向量", color = p.ink3, style = Mc02TextStyles.microLabel)
+                    LiveHipAdjustmentPanel(
+                        state = state,
+                        liveValid = liveValid
+                    )
+                }
+
+                // 4) Reference target hip angles & formulas
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text("目标参考角与窗口", color = p.ink3, style = Mc02TextStyles.microLabel)
+                    val hairlinePx = with(LocalDensity.current) { hairline.toPx() }
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .background(p.surfaceRaised)
+                            .exposedMatrix(cols = 4, rows = 1, lineColor = p.matrixLine, drawOuterBorder = true, strokePx = hairlinePx)
+                    ) {
+                        val labels = arrayOf("LF", "LR", "RF", "RR")
+                        for (i in 0..3) {
+                            MatrixCell(
+                                label = labels[i],
+                                value = String.format(Locale.ROOT, "%+.3f", ref[i]),
+                                unit = "rad",
+                                valueColor = p.ink,
+                                valueStyle = Mc02TextStyles.metricCompact,
+                                modifier = Modifier.weight(1f)
+                            )
+                        }
+                    }
+                    Text(
+                        text = "摆角=(前髋+后髋)/2−0.100（≤±0.12） · 折叠量=0.325−(前髋−后髋)/2（收腿 [0.45,0.86] / 近站立 [−0.08,0.10]） · 容差 ±0.08 rad",
+                        color = p.ink2,
+                        style = Mc02TextStyles.codeTag
+                    )
+                }
+
+                Spacer(modifier = Modifier.height(16.dp))
+            }
+        }
+    }
+}
+
+/**
+ * Clean 2D dual sagittal alignment overlay comparing live closed-chain leg pose against target reference.
+ */
 @Composable
 internal fun DualSagittalOverlayCard(
     state: BalanceUiState,
@@ -864,23 +1066,20 @@ internal fun DualSagittalOverlayCard(
     val leftRef = remember { WheelLegKinematics.solveLeft(ref[0], ref[1]) }
     val rightRef = remember { WheelLegKinematics.solveRight(ref[2], ref[3]) }
 
-    Column(modifier = modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-        // Side-by-side L / R 2D sagittal viewports
+    Column(modifier = modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(10.dp)) {
         Row(
             modifier = Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.spacedBy(8.dp)
+            horizontalArrangement = Arrangement.spacedBy(10.dp)
         ) {
             SagittalCompareViewport(
-                sideCode = "L",
-                title = "左腿矢状对齐",
+                sideLabel = "左腿",
                 refPose = leftRef,
                 livePose = if (liveValid) state.leftLegPose else null,
                 liveAccent = p.cad5,
                 modifier = Modifier.weight(1f)
             )
             SagittalCompareViewport(
-                sideCode = "R",
-                title = "右腿矢状对齐",
+                sideLabel = "右腿",
                 refPose = rightRef,
                 livePose = if (liveValid) state.rightLegPose else null,
                 liveAccent = p.cad2,
@@ -888,25 +1087,18 @@ internal fun DualSagittalOverlayCard(
             )
         }
 
-        // Concise monochrome-safe legend + shortcut to top 3D stage
-        FlowRow(
-            modifier = Modifier
-                .fillMaxWidth()
-                .background(p.surfaceRaised)
-                .border(1.dp, p.matrixLine)
-                .padding(horizontal = 8.dp, vertical = 6.dp),
-            horizontalArrangement = Arrangement.spacedBy(10.dp),
-            verticalArrangement = Arrangement.spacedBy(4.dp)
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(14.dp),
+            verticalAlignment = Alignment.CenterVertically
         ) {
             LegendSwatch(label = "虚线 参考目标", color = p.amberInk, dashed = true)
             LegendSwatch(label = "实线 实车反馈", color = p.cad2, dashed = false)
-            LegendSwatch(label = "箭头 轮心前移", color = p.ink, dashed = false)
         }
 
         SecondaryKey(
-            text = "在顶部 3D 舞台查看虚影对齐",
+            text = "在 3D 舞台查看虚影对齐",
             onClick = onShow3dGhost,
-            accent = p.cobaltInk,
             modifier = Modifier.fillMaxWidth()
         )
     }
@@ -917,7 +1109,7 @@ private fun LegendSwatch(label: String, color: Color, dashed: Boolean) {
     val p = Mc02Theme.palette
     Row(
         verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.spacedBy(4.dp)
+        horizontalArrangement = Arrangement.spacedBy(5.dp)
     ) {
         Canvas(modifier = Modifier.size(width = 16.dp, height = 6.dp)) {
             drawLine(
@@ -931,7 +1123,7 @@ private fun LegendSwatch(label: String, color: Color, dashed: Boolean) {
         Text(
             text = label,
             color = p.ink2,
-            style = Mc02TextStyles.microLabel.copy(letterSpacing = 0.2.sp),
+            style = Mc02TextStyles.microLabel,
             maxLines = 1,
             softWrap = false
         )
@@ -940,14 +1132,14 @@ private fun LegendSwatch(label: String, color: Color, dashed: Boolean) {
 
 @Composable
 private fun SagittalCompareViewport(
-    sideCode: String,
-    title: String,
+    sideLabel: String,
     refPose: ClosedChainLegPose,
     livePose: ClosedChainLegPose?,
     liveAccent: Color,
     modifier: Modifier = Modifier
 ) {
     val p = Mc02Theme.palette
+    val hairline = Mc02Dimens.hairlineDp()
     val dash = remember { PathEffect.dashPathEffect(floatArrayOf(10f, 6f)) }
     val fineDash = remember { PathEffect.dashPathEffect(floatArrayOf(5f, 5f)) }
 
@@ -955,36 +1147,30 @@ private fun SagittalCompareViewport(
         Row(
             modifier = Modifier.fillMaxWidth(),
             verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(6.dp)
+            horizontalArrangement = Arrangement.SpaceBetween
         ) {
-            StatusBlock(text = sideCode, fillColor = p.cobalt, textColor = Color.White)
-            Text(
-                text = title,
-                color = p.ink,
-                style = Mc02TextStyles.labelUi,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis,
-                modifier = Modifier.weight(1f)
-            )
+            Text(text = sideLabel, color = p.ink, style = Mc02TextStyles.labelUi)
             if (livePose != null) {
                 val dxMm = ((refPose.wheelAxleW.fwdM - livePose.wheelAxleW.fwdM) * 1000f).roundToInt()
                 Text(
                     text = String.format(Locale.ROOT, "Δx %+dmm", dxMm),
                     color = if (abs(dxMm) <= 25) p.mintInk else p.amberInk,
-                    style = Mc02TextStyles.microLabel.copy(fontWeight = FontWeight.Bold),
+                    style = Mc02TextStyles.microLabel,
                     maxLines = 1,
                     softWrap = false
                 )
+            } else {
+                Text("仅参考", color = p.ink3, style = Mc02TextStyles.microLabel)
             }
         }
 
-        InstrumentViewport(
+        Box(
             modifier = Modifier
                 .fillMaxWidth()
                 .aspectRatio(1.06f)
-                .clipToBounds(),
-            borderColor = if (livePose != null) p.matrixLine else p.amber,
-            showGrid = true
+                .background(p.surfaceRaised)
+                .border(hairline, p.matrixLine)
+                .clipToBounds()
         ) {
             Canvas(modifier = Modifier.fillMaxSize()) {
                 val u = 1.dp.toPx()
@@ -996,34 +1182,26 @@ private fun SagittalCompareViewport(
 
                 val hipO = pt(0f, 0f)
                 val wheelR = WheelLegKinematics.WHEEL_RADIUS_M * scale
-
-                // Ground datum below lower of live/ref wheels
                 val refW = pt(refPose.wheelAxleW.fwdM, refPose.wheelAxleW.upM)
                 val liveW = livePose?.let { pt(it.wheelAxleW.fwdM, it.wheelAxleW.upM) }
                 val groundY = (maxOf(refW.y, liveW?.y ?: refW.y) + wheelR).coerceAtMost(size.height - 6f * u)
 
                 drawLine(p.matrixStrong, Offset(6f * u, groundY), Offset(size.width - 6f * u, groundY), 1.2f * u)
-                // Plumb line through hip O
-                drawLine(p.ink3.copy(alpha = 0.65f), hipO, Offset(hipO.x, groundY), u, pathEffect = fineDash)
+                drawLine(p.ink3.copy(alpha = 0.55f), hipO, Offset(hipO.x, groundY), u, pathEffect = fineDash)
 
-                // Chassis reference bar with +X forward square
                 val barHalf = 0.13f * scale
-                drawLine(p.ink.copy(alpha = 0.8f), Offset(hipO.x - barHalf, hipO.y), Offset(hipO.x + barHalf, hipO.y), 3f * u, StrokeCap.Square)
+                drawLine(p.ink.copy(alpha = 0.8f), Offset(hipO.x - barHalf, hipO.y), Offset(hipO.x + barHalf, hipO.y), 2.5f * u, StrokeCap.Square)
                 drawRect(p.danger, Offset(hipO.x + barHalf - 2.5f * u, hipO.y - 2.5f * u), Size(5f * u, 5f * u))
 
-                // 1) Reference target ghost (dashed amber, hollow tire)
-                drawLegSkeleton(refPose, ox, oy, scale, wheelR, p.amberInk, 1.8f * u, dash, filled = false)
+                drawLegSkeleton(refPose, ox, oy, scale, wheelR, p.amberInk, 1.6f * u, dash, filled = false)
 
-                // 2) Live closed-chain pose (solid accent, thick lines)
                 if (livePose != null) {
-                    drawLegSkeleton(livePose, ox, oy, scale, wheelR, liveAccent, 2.8f * u, null, filled = true)
-
-                    // 3) Wheel-center adjustment arrow liveW -> refW
+                    drawLegSkeleton(livePose, ox, oy, scale, wheelR, liveAccent, 2.5f * u, null, filled = true)
                     if (liveW != null) {
                         val deltaVec = refW - liveW
-                        val len = kotlin.math.hypot(deltaVec.x.toDouble(), deltaVec.y.toDouble()).toFloat()
+                        val len = hypot(deltaVec.x.toDouble(), deltaVec.y.toDouble()).toFloat()
                         if (len > 4f * u) {
-                            drawLine(p.ink, liveW, refW, 2f * u, StrokeCap.Square)
+                            drawLine(p.ink, liveW, refW, 1.8f * u, StrokeCap.Square)
                             val ux = deltaVec.x / len
                             val uy = deltaVec.y / len
                             val head = 6f * u
@@ -1039,27 +1217,15 @@ private fun SagittalCompareViewport(
                     }
                 }
 
-                // Coaxial hip pin square
-                val hSq = 6f * u
+                val hSq = 5.5f * u
                 drawRect(p.surface, Offset(hipO.x - hSq * 0.5f, hipO.y - hSq * 0.5f), Size(hSq, hSq))
-                drawRect(p.ink, Offset(hipO.x - hSq * 0.5f, hipO.y - hSq * 0.5f), Size(hSq, hSq), style = Stroke(1.5f * u))
-            }
-
-            if (livePose == null) {
-                StatusBlock(
-                    text = "REF ONLY",
-                    fillColor = p.amber,
-                    textColor = Color.Black,
-                    modifier = Modifier
-                        .align(Alignment.TopStart)
-                        .padding(6.dp)
-                )
+                drawRect(p.ink, Offset(hipO.x - hSq * 0.5f, hipO.y - hSq * 0.5f), Size(hSq, hSq), style = Stroke(1.4f * u))
             }
         }
     }
 }
 
-private fun androidx.compose.ui.graphics.drawscope.DrawScope.drawLegSkeleton(
+private fun DrawScope.drawLegSkeleton(
     pose: ClosedChainLegPose,
     ox: Float,
     oy: Float,
@@ -1070,7 +1236,7 @@ private fun androidx.compose.ui.graphics.drawscope.DrawScope.drawLegSkeleton(
     effect: PathEffect?,
     filled: Boolean
 ) {
-    fun pt(v: com.mc02.balance.kinematics.Vec2M) = Offset(ox + v.fwdM * scale, oy - v.upM * scale)
+    fun pt(v: Vec2M) = Offset(ox + v.fwdM * scale, oy - v.upM * scale)
     val pO = pt(pose.hipO)
     val pA = pt(pose.frontPinA)
     val pC = pt(pose.rockerPinC)
@@ -1092,18 +1258,17 @@ private fun androidx.compose.ui.graphics.drawscope.DrawScope.drawLegSkeleton(
     if (filled) {
         drawCircle(color.copy(alpha = 0.14f), radius = wheelR, center = pW)
         drawCircle(color, radius = wheelR, center = pW, style = Stroke(width = strokeW * 0.8f))
-        val hub = 5f
+        val hub = 4.5f
         drawRect(color, Offset(pW.x - hub, pW.y - hub), Size(hub * 2f, hub * 2f))
     } else {
         drawCircle(color, radius = wheelR, center = pW, style = Stroke(width = strokeW * 0.8f, pathEffect = effect))
-        drawLine(color, Offset(pW.x - 5f, pW.y), Offset(pW.x + 5f, pW.y), thinW)
-        drawLine(color, Offset(pW.x, pW.y - 5f), Offset(pW.x, pW.y + 5f), thinW)
+        drawLine(color, Offset(pW.x - 4.5f, pW.y), Offset(pW.x + 4.5f, pW.y), thinW)
+        drawLine(color, Offset(pW.x, pW.y - 4.5f), Offset(pW.x, pW.y + 4.5f), thinW)
     }
 }
 
 /**
- * Live 4-hip adjustment vector matrices, BidirectionalGauges with ±0.08 rad mint band,
- * and derived swing / fold / up_z readout — or structured wait well when offline.
+ * Clean live 4-hip adjustment vectors & gauges (shown inside Level-2 detail sheet).
  */
 @Composable
 internal fun LiveHipAdjustmentPanel(
@@ -1112,56 +1277,23 @@ internal fun LiveHipAdjustmentPanel(
     modifier: Modifier = Modifier
 ) {
     val p = Mc02Theme.palette
-    val hairlinePx = with(LocalDensity.current) { Mc02Dimens.hairlineDp().toPx() }
+    val hairline = Mc02Dimens.hairlineDp()
+    val hairlinePx = with(LocalDensity.current) { hairline.toPx() }
 
     if (!liveValid) {
-        InstrumentViewport(
+        Row(
             modifier = modifier
                 .fillMaxWidth()
-                .heightIn(min = 96.dp),
-            borderColor = p.amber,
-            fiducialColor = p.amber,
-            showGrid = true
+                .background(p.surfaceRaised)
+                .border(hairline, p.matrixLine)
+                .padding(horizontal = 14.dp, vertical = 14.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(12.dp)
         ) {
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .padding(horizontal = 14.dp, vertical = 14.dp),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(12.dp)
-            ) {
-                PixelSpinner(
-                    active = true,
-                    size = 20.dp,
-                    color = p.amber,
-                    trackColor = p.matrixLine
-                )
-                Column(
-                    modifier = Modifier.weight(1f),
-                    verticalArrangement = Arrangement.spacedBy(4.dp)
-                ) {
-                    Row(
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(8.dp)
-                    ) {
-                        StatusBlock(text = "WAIT", fillColor = p.amber, textColor = Color.Black)
-                        Text(
-                            text = "实车反馈未就绪",
-                            color = p.ink,
-                            style = Mc02TextStyles.titlePanel
-                        )
-                    }
-                    Text(
-                        text = "等待实车新鲜四髋反馈，姿态未验证",
-                        color = p.amberInk,
-                        style = Mc02TextStyles.bodyUi
-                    )
-                    Text(
-                        text = "需要实时 Wi-Fi / BLE 链路、attitudeValid、IMU 与四髋同时在线。",
-                        color = p.ink3,
-                        style = Mc02TextStyles.codeTag
-                    )
-                }
+            PixelSpinner(active = true, size = 16.dp, color = p.ink2, trackColor = p.matrixLine)
+            Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                Text("等待实车新鲜四髋反馈，姿态未验证", color = p.ink, style = Mc02TextStyles.bodyUi)
+                Text("需要实时 Wi-Fi / BLE 链路、IMU 与四髋同时在线。", color = p.ink3, style = Mc02TextStyles.codeTag)
             }
         }
         return
@@ -1175,59 +1307,13 @@ internal fun LiveHipAdjustmentPanel(
     val foldL = 0.325f - (q[0] - q[1]) / 2f
     val foldR = 0.325f - (q[2] - q[3]) / 2f
     val upZ = state.telemetry.upInBody.getOrElse(2) { Float.NaN }
-    val swingOk = abs(swingL) <= 0.12f && abs(swingR) <= 0.12f
     val foldOk = (foldL in 0.45f..0.86f && foldR in 0.45f..0.86f) ||
         (foldL in -0.08f..0.10f && foldR in -0.08f..0.10f)
     val upZOk = upZ.isFinite() && upZ >= 0.94f
 
-    Column(modifier = modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(10.dp)) {
-        // Left & Right leg adjustment matrices
-        Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-            LegVectorMatrix(
-                title = "左腿",
-                frontLabel = "LF 当前",
-                rearLabel = "LR 当前",
-                qFront = q[0],
-                qRear = q[1],
-                dFront = deltas[0],
-                dRear = deltas[1],
-                hairlinePx = hairlinePx,
-                modifier = Modifier.weight(1f)
-            )
-            LegVectorMatrix(
-                title = "右腿",
-                frontLabel = "RF 当前",
-                rearLabel = "RR 当前",
-                qFront = q[2],
-                qRear = q[3],
-                dFront = deltas[2],
-                dRear = deltas[3],
-                hairlinePx = hairlinePx,
-                modifier = Modifier.weight(1f)
-            )
-        }
-
-        // 4 BidirectionalGauges with ±0.08 rad mint tolerance band
-        Column(
-            modifier = Modifier
-                .fillMaxWidth()
-                .background(p.surfaceRaised)
-                .border(1.dp, p.matrixLine)
-                .padding(10.dp),
-            verticalArrangement = Arrangement.spacedBy(8.dp)
-        ) {
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.SpaceBetween,
-                verticalAlignment = Alignment.CenterVertically
-            ) {
-                Text(
-                    text = "调整向量（左 ← 减小 · 容差 ±0.08 · 增加 → 右）",
-                    color = p.ink2,
-                    style = Mc02TextStyles.microLabel
-                )
-            }
-            val jointNames = arrayOf("LF 前髋", "LR 后髋", "RF 前髋", "RR 后髋")
+    Column(modifier = modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(12.dp)) {
+        val jointNames = arrayOf("LF 前髋", "LR 后髋", "RF 前髋", "RR 后髋")
+        Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
             for (i in 0..3) {
                 val d = deltas[i]
                 val ok = abs(d) <= GUIDE_HIP_TOL_RAD
@@ -1236,28 +1322,17 @@ internal fun LiveHipAdjustmentPanel(
                     d >= 0f -> String.format(Locale.ROOT, "增加 %.3f", abs(d))
                     else -> String.format(Locale.ROOT, "减小 %.3f", abs(d))
                 }
-                Column(verticalArrangement = Arrangement.spacedBy(3.dp)) {
+                Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
                     Row(
                         modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        horizontalArrangement = Arrangement.SpaceBetween,
                         verticalAlignment = Alignment.CenterVertically
                     ) {
+                        Text(jointNames[i], color = p.ink, style = Mc02TextStyles.labelUi)
                         Text(
-                            text = jointNames[i],
-                            color = p.ink,
-                            style = Mc02TextStyles.labelUi,
-                            modifier = Modifier.width(60.dp)
-                        )
-                        Text(
-                            text = String.format(Locale.ROOT, "当前 %+.3f rad", q[i]),
-                            color = p.ink2,
-                            style = Mc02TextStyles.codeTag,
-                            modifier = Modifier.weight(1f)
-                        )
-                        Text(
-                            text = dirText,
+                            text = String.format(Locale.ROOT, "%+.3f rad · %s", q[i], dirText),
                             color = if (ok) p.mintInk else p.amberInk,
-                            style = Mc02TextStyles.metricCompact,
+                            style = Mc02TextStyles.codeTag,
                             maxLines = 1,
                             softWrap = false
                         )
@@ -1271,127 +1346,23 @@ internal fun LiveHipAdjustmentPanel(
             }
         }
 
-        // Derived geometry summary matrix: swing L/R, fold L/R, up_z
-        Row(
-            modifier = Modifier
-                .fillMaxWidth()
-                .background(p.surface)
-                .exposedMatrix(cols = 4, rows = 1, lineColor = p.matrixLine, drawOuterBorder = true, strokePx = hairlinePx)
-        ) {
-            MatrixCell(
-                label = "左摆角",
-                value = String.format(Locale.ROOT, "%+.3f", swingL),
-                valueColor = if (abs(swingL) <= 0.12f) p.mintInk else p.amberInk,
-                valueStyle = Mc02TextStyles.metricCompact,
-                modifier = Modifier.weight(1f)
-            )
-            MatrixCell(
-                label = "右摆角",
-                value = String.format(Locale.ROOT, "%+.3f", swingR),
-                valueColor = if (abs(swingR) <= 0.12f) p.mintInk else p.amberInk,
-                valueStyle = Mc02TextStyles.metricCompact,
-                modifier = Modifier.weight(1f)
-            )
-            MatrixCell(
-                label = "折叠 L/R",
-                value = String.format(Locale.ROOT, "%.2f/%.2f", foldL, foldR),
-                valueColor = if (foldOk) p.mintInk else p.amberInk,
-                valueStyle = Mc02TextStyles.metricCompact.copy(fontSize = 11.sp),
-                modifier = Modifier.weight(1f)
-            )
-            MatrixCell(
-                label = "UP_Z",
-                value = if (upZ.isFinite()) String.format(Locale.ROOT, "%.3f", upZ) else "--",
-                valueColor = if (upZOk) p.mintInk else p.danger,
-                valueStyle = Mc02TextStyles.metricCompact,
-                modifier = Modifier.weight(1f)
-            )
-        }
-
-        Text(
-            text = if (swingOk && foldOk && upZOk) {
-                "几何窗口满足，仍需现场确认并完成 0x17 固件预检。调整方向使用模型关节角。"
-            } else {
-                "调整方向使用模型关节角，手动缓慢移动轮心并观察反馈。"
-            },
-            color = p.ink2,
-            style = Mc02TextStyles.bodyUi
-        )
-    }
-}
-
-@Composable
-private fun LegVectorMatrix(
-    title: String,
-    frontLabel: String,
-    rearLabel: String,
-    qFront: Float,
-    qRear: Float,
-    dFront: Float,
-    dRear: Float,
-    hairlinePx: Float,
-    modifier: Modifier = Modifier
-) {
-    val p = Mc02Theme.palette
-    Column(modifier = modifier.fillMaxWidth()) {
         Row(
             modifier = Modifier
                 .fillMaxWidth()
                 .background(p.surfaceRaised)
-                .border(1.dp, p.matrixLine)
-                .padding(horizontal = 8.dp, vertical = 3.dp),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.SpaceBetween
+                .exposedMatrix(cols = 4, rows = 1, lineColor = p.matrixLine, drawOuterBorder = true, strokePx = hairlinePx)
         ) {
-            Text(text = title, color = p.ink, style = Mc02TextStyles.labelUi, maxLines = 1)
-            Text(text = "rad", color = p.ink3, style = Mc02TextStyles.microLabel, maxLines = 1)
-        }
-        Column(
-            modifier = Modifier
-                .fillMaxWidth()
-                .background(p.surface)
-                .exposedMatrix(cols = 2, rows = 2, lineColor = p.matrixLine, drawOuterBorder = true, strokePx = hairlinePx)
-        ) {
-            Row(modifier = Modifier.fillMaxWidth()) {
-                MatrixCell(
-                    label = frontLabel,
-                    value = String.format(Locale.ROOT, "%+.3f", qFront),
-                    valueColor = p.ink,
-                    valueStyle = Mc02TextStyles.metricCompact,
-                    modifier = Modifier.weight(1f)
-                )
-                MatrixCell(
-                    label = rearLabel,
-                    value = String.format(Locale.ROOT, "%+.3f", qRear),
-                    valueColor = p.ink,
-                    valueStyle = Mc02TextStyles.metricCompact,
-                    modifier = Modifier.weight(1f)
-                )
-            }
-            Row(modifier = Modifier.fillMaxWidth()) {
-                MatrixCell(
-                    label = if (dFront >= 0f) "前增" else "前减",
-                    value = String.format(Locale.ROOT, "%.3f", abs(dFront)),
-                    valueColor = if (abs(dFront) <= GUIDE_HIP_TOL_RAD) p.mintInk else p.amberInk,
-                    valueStyle = Mc02TextStyles.metricCompact,
-                    modifier = Modifier.weight(1f)
-                )
-                MatrixCell(
-                    label = if (dRear >= 0f) "后增" else "后减",
-                    value = String.format(Locale.ROOT, "%.3f", abs(dRear)),
-                    valueColor = if (abs(dRear) <= GUIDE_HIP_TOL_RAD) p.mintInk else p.amberInk,
-                    valueStyle = Mc02TextStyles.metricCompact,
-                    modifier = Modifier.weight(1f)
-                )
-            }
+            MatrixCell("左摆角", String.format(Locale.ROOT, "%+.3f", swingL), valueColor = if (abs(swingL) <= 0.12f) p.mintInk else p.amberInk, valueStyle = Mc02TextStyles.metricCompact, modifier = Modifier.weight(1f))
+            MatrixCell("右摆角", String.format(Locale.ROOT, "%+.3f", swingR), valueColor = if (abs(swingR) <= 0.12f) p.mintInk else p.amberInk, valueStyle = Mc02TextStyles.metricCompact, modifier = Modifier.weight(1f))
+            MatrixCell("折叠 L/R", String.format(Locale.ROOT, "%.2f/%.2f", foldL, foldR), valueColor = if (foldOk) p.mintInk else p.amberInk, valueStyle = Mc02TextStyles.metricCompact.copy(fontSize = 11.sp), modifier = Modifier.weight(1f))
+            MatrixCell("UP_Z", if (upZ.isFinite()) String.format(Locale.ROOT, "%.3f", upZ) else "--", valueColor = if (upZOk) p.mintInk else p.danger, valueStyle = Mc02TextStyles.metricCompact, modifier = Modifier.weight(1f))
         }
     }
 }
 
 /**
- * Custom 0px safety confirmation row replacing Material 3 Checkbox.
- * Places the 24x24.dp square indicator on the left safe tap zone (x≈95px on 1080p full-bleed panels)
- * and makes the entire >=52.dp row tappable.
+ * Calm borderless hairline safety confirmation row with crisp 22x22.dp square checkbox
+ * positioned cleanly in the left safe zone (~20..42.dp => x≈95px on 1080p screens).
  */
 @Composable
 internal fun GuideSafetyCheckRow(
@@ -1405,14 +1376,11 @@ internal fun GuideSafetyCheckRow(
     val view = LocalView.current
     val haptics = LocalHapticFeedback.current
     val interactionSource = remember { MutableInteractionSource() }
-    val borderColor = if (checked) p.mintInk else p.matrixStrong
 
     Row(
         modifier = modifier
             .fillMaxWidth()
-            .heightIn(min = 52.dp)
-            .background(p.surfaceRaised)
-            .border(1.dp, if (checked) p.mintInk else p.matrixLine)
+            .heightIn(min = 56.dp)
             .toggleable(
                 value = checked,
                 interactionSource = interactionSource,
@@ -1423,20 +1391,19 @@ internal fun GuideSafetyCheckRow(
                     onCheckedChange(it)
                 }
             )
-            .padding(horizontal = 10.dp, vertical = 8.dp),
+            .padding(vertical = 12.dp),
         verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.spacedBy(10.dp)
+        horizontalArrangement = Arrangement.spacedBy(14.dp)
     ) {
-        // 24x24.dp sharp 0px square indicator (left safe zone at 14 + 10 = 24.dp .. 48.dp)
         Box(
             modifier = Modifier
-                .size(24.dp)
-                .background(if (checked) p.mint else p.surface)
-                .border(1.5.dp, borderColor),
+                .size(22.dp)
+                .background(if (checked) p.knockout else Color.Transparent)
+                .border(1.5.dp, if (checked) p.knockout else p.matrixStrong),
             contentAlignment = Alignment.Center
         ) {
             if (checked) {
-                Canvas(modifier = Modifier.size(14.dp)) {
+                Canvas(modifier = Modifier.size(12.dp)) {
                     val mark = Path().apply {
                         moveTo(size.width * 0.12f, size.height * 0.52f)
                         lineTo(size.width * 0.40f, size.height * 0.80f)
@@ -1444,8 +1411,8 @@ internal fun GuideSafetyCheckRow(
                     }
                     drawPath(
                         path = mark,
-                        color = Color.Black,
-                        style = Stroke(width = 2.4.dp.toPx(), cap = StrokeCap.Square, join = StrokeJoin.Miter)
+                        color = p.onKnockout,
+                        style = Stroke(width = 2.dp.toPx(), cap = StrokeCap.Square, join = StrokeJoin.Miter)
                     )
                 }
             }
@@ -1457,22 +1424,15 @@ internal fun GuideSafetyCheckRow(
             style = Mc02TextStyles.bodyUi,
             modifier = Modifier.weight(1f)
         )
-
-        StatusBlock(
-            text = if (checked) "OK" else "WAIT",
-            fillColor = if (checked) p.mint else p.surface,
-            textColor = if (checked) Color.Black else p.ink3,
-            borderColor = if (checked) null else p.matrixStrong
-        )
     }
 }
 
 /**
- * Preflight checklist summary header with PASS X/N count, CFG VER badge, and live
- * 0x17 500 ms TTL monotonic countdown bar.
+ * Calm Step 02 hero summary: shows clear instruction before confirmation, or large tabular
+ * "X / N 通过" count + ultra-thin 3.dp 500 ms TTL hairline once confirmed.
  */
 @Composable
-internal fun PreflightSummaryStrip(
+internal fun PreflightSummaryHeader(
     guide: StandupGuideState,
     modifier: Modifier = Modifier
 ) {
@@ -1495,6 +1455,22 @@ internal fun PreflightSummaryStrip(
         }
     }
 
+    if (guide.confirmedAtMs == null) {
+        Column(modifier = modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+            Text(
+                text = "现场安全确认",
+                color = p.ink,
+                style = Mc02TextStyles.titleModule.copy(fontSize = 20.sp, lineHeight = 26.sp)
+            )
+            Text(
+                text = "勾选以下三项后，向车端请求最新遥测与 0x17 预检",
+                color = p.ink2,
+                style = Mc02TextStyles.bodyUi
+            )
+        }
+        return
+    }
+
     val remainingMs = if (preflight?.passed == true) {
         (GUIDE_PREFLIGHT_TTL_MS - (nowElapsedMs - preflight.sentMs)).coerceIn(0L, GUIDE_PREFLIGHT_TTL_MS)
     } else {
@@ -1504,81 +1480,151 @@ internal fun PreflightSummaryStrip(
         (preflight == null && guide.notice.contains("过期"))
     val ttlFraction = remainingMs.toFloat() / GUIDE_PREFLIGHT_TTL_MS.toFloat()
 
-    val statusTriple = when {
-        preflight?.passed == true && !ttlExpired -> Triple(
-            String.format(Locale.ROOT, "TTL %3dms", remainingMs),
-            if (remainingMs >= 200L) p.mint else p.amber,
-            false
-        )
-        ttlExpired -> Triple("EXPIRED", p.danger, true)
-        preflight?.passed == false -> Triple("FAIL", p.danger, false)
-        else -> Triple("WAIT", p.amber, false)
+    val (statusLabel, statusColor) = when {
+        preflight?.passed == true && !ttlExpired ->
+            String.format(Locale.ROOT, "TTL %3dms", remainingMs) to if (remainingMs >= 200L) p.mintInk else p.amberInk
+        ttlExpired -> "已过期" to p.danger
+        preflight?.passed == false -> "未通过" to p.danger
+        else -> "等待车端" to p.amberInk
     }
 
-    Column(
-        modifier = modifier
-            .fillMaxWidth()
-            .background(p.surfaceRaised)
-            .border(1.dp, if (ttlExpired) p.danger else p.matrixLine)
-            .padding(10.dp),
-        verticalArrangement = Arrangement.spacedBy(8.dp)
-    ) {
+    Column(modifier = modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(10.dp)) {
         Row(
             modifier = Modifier.fillMaxWidth(),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(6.dp)
+            verticalAlignment = Alignment.Bottom,
+            horizontalArrangement = Arrangement.SpaceBetween
         ) {
-            StatusBlock(
-                text = if (totalCount > 0) "PASS $passCount / $totalCount" else "PASS --",
-                fillColor = if (totalCount > 0 && passCount == totalCount) p.mint else p.knockout,
-                textColor = if (totalCount > 0 && passCount == totalCount) Color.Black else p.onKnockout
+            Text(
+                text = if (totalCount > 0) "$passCount / $totalCount 通过" else "等待新数据",
+                color = p.ink,
+                style = Mc02TextStyles.titleModule.copy(fontSize = 22.sp, lineHeight = 28.sp)
             )
-            StatusBlock(
-                text = guide.preflightConfigVersion?.let { "CFG V$it" } ?: "CFG --",
-                fillColor = p.surface,
-                textColor = p.ink2,
-                borderColor = p.matrixStrong
-            )
-            Spacer(modifier = Modifier.weight(1f))
-            StatusBlock(
-                text = statusTriple.first,
-                fillColor = statusTriple.second,
-                textColor = Color.Black,
-                striped = statusTriple.third
+            Text(
+                text = statusLabel,
+                color = statusColor,
+                style = Mc02TextStyles.metricCompact,
+                maxLines = 1,
+                softWrap = false
             )
         }
-
-        Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
-            Box(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .height(6.dp)
-                    .background(p.surface)
-                    .border(1.dp, p.matrixLine)
-            ) {
-                if (preflight?.passed == true && !ttlExpired && ttlFraction > 0f) {
-                    Box(
-                        modifier = Modifier
-                            .fillMaxHeight()
-                            .fillMaxWidth(ttlFraction)
-                            .background(if (remainingMs >= 200L) p.mint else p.amber)
-                    )
-                }
-            }
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.SpaceBetween
-            ) {
-                Text("0x17 TTL", color = p.ink3, style = Mc02TextStyles.microLabel)
-                Text("250ms", color = p.ink3, style = Mc02TextStyles.microLabel)
-                Text("500ms", color = p.ink3, style = Mc02TextStyles.microLabel)
+        Box(
+            modifier = Modifier
+                .fillMaxWidth()
+                .height(3.dp)
+                .background(p.matrixLine)
+        ) {
+            if (preflight?.passed == true && !ttlExpired && ttlFraction > 0f) {
+                Box(
+                    modifier = Modifier
+                        .fillMaxHeight()
+                        .fillMaxWidth(ttlFraction)
+                        .background(if (remainingMs >= 200L) p.mint else p.amber)
+                )
             }
         }
     }
 }
 
 /**
- * Fixed bottom safety action bar pinned outside the scroll container.
+ * Quiet eyebrow + 2.dp TTL hairline for Step 03 launch stage.
+ */
+@Composable
+internal fun GuideLaunchTtlHeader(
+    guide: StandupGuideState,
+    modifier: Modifier = Modifier
+) {
+    val p = Mc02Theme.palette
+    val preflight = guide.preflight
+    var nowElapsedMs by remember { mutableLongStateOf(SystemClock.elapsedRealtime()) }
+
+    LaunchedEffect(preflight?.sentMs, preflight?.passed) {
+        if (preflight?.passed == true) {
+            while (true) {
+                val now = SystemClock.elapsedRealtime()
+                nowElapsedMs = now
+                if (now - preflight.sentMs >= GUIDE_PREFLIGHT_TTL_MS + 100L) break
+                delay(33L)
+            }
+        } else {
+            nowElapsedMs = SystemClock.elapsedRealtime()
+        }
+    }
+
+    val remainingMs = if (preflight?.passed == true) {
+        (GUIDE_PREFLIGHT_TTL_MS - (nowElapsedMs - preflight.sentMs)).coerceIn(0L, GUIDE_PREFLIGHT_TTL_MS)
+    } else {
+        0L
+    }
+    val ttlFraction = remainingMs.toFloat() / GUIDE_PREFLIGHT_TTL_MS.toFloat()
+    val cfgText = guide.preflightConfigVersion?.let { "CFG V$it" } ?: "CFG --"
+
+    Column(modifier = modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+        Text(
+            text = "0x17 V1 · $cfgText · TTL ${remainingMs}ms",
+            color = p.ink3,
+            style = Mc02TextStyles.microLabel
+        )
+        Box(
+            modifier = Modifier
+                .fillMaxWidth()
+                .height(2.dp)
+                .background(p.matrixLine)
+        ) {
+            if (preflight?.passed == true && ttlFraction > 0f) {
+                Box(
+                    modifier = Modifier
+                        .fillMaxHeight()
+                        .fillMaxWidth(ttlFraction)
+                        .background(if (remainingMs >= 200L) p.mint else p.amber)
+                )
+            }
+        }
+    }
+}
+
+/**
+ * Quiet left-accented alert line (no heavy borders or loud filled badges).
+ */
+@Composable
+internal fun GuideAlertLine(
+    message: String,
+    isError: Boolean,
+    modifier: Modifier = Modifier
+) {
+    val p = Mc02Theme.palette
+    val accent = if (isError) p.danger else p.amber
+    val bg = if (isError) p.faultSurface else p.cautionSurface
+
+    Row(
+        modifier = modifier
+            .fillMaxWidth()
+            .height(IntrinsicSize.Min)
+            .background(bg)
+            .padding(end = 12.dp),
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        Box(
+            modifier = Modifier
+                .width(3.dp)
+                .fillMaxHeight()
+                .background(accent)
+        )
+        Text(
+            text = message,
+            color = p.ink,
+            style = Mc02TextStyles.bodyUi,
+            modifier = Modifier
+                .weight(1f)
+                .padding(horizontal = 12.dp, vertical = 10.dp)
+        )
+    }
+}
+
+/**
+ * Unified 2-zone Swiss/Braun bottom safety dock lifted cleanly above the gesture bar:
+ * - Left paired cluster (`取消 / 返回` | amber dot `失能`) inside a single subtle raised container.
+ * - `10.dp` Gestalt safety gap preventing mistaps.
+ * - Right standalone solid vermilion `急停` block with immediate 1-tap dispatch.
  */
 @Composable
 internal fun GuideBottomSafetyBar(
@@ -1589,77 +1635,138 @@ internal fun GuideBottomSafetyBar(
 ) {
     val p = Mc02Theme.palette
     val hairline = Mc02Dimens.hairlineDp()
+    val context = LocalContext.current
+    val view = LocalView.current
+    val haptics = LocalHapticFeedback.current
+    val cancelInteraction = remember { MutableInteractionSource() }
+    val disarmInteraction = remember { MutableInteractionSource() }
+    val stopInteraction = remember { MutableInteractionSource() }
+
     Column(
         modifier = modifier
             .fillMaxWidth()
             .background(p.surface)
+            .padding(top = 10.dp, start = 20.dp, end = 20.dp)
     ) {
-        HorizontalDivider(thickness = hairline, color = p.matrixStrong)
         Row(
             modifier = Modifier
                 .fillMaxWidth()
-                .padding(horizontal = Mc02Dimens.ContentInset, vertical = 10.dp),
-            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                .height(48.dp),
+            horizontalArrangement = Arrangement.spacedBy(10.dp),
             verticalAlignment = Alignment.CenterVertically
         ) {
-            SecondaryKey(
-                text = "取消 / 返回",
-                onClick = onCancel,
-                minHeight = Mc02Dimens.PrimaryKey,
-                modifier = Modifier.weight(1f)
-            )
-            SecondaryKey(
-                text = "失能",
-                onClick = onDisarm,
-                accent = p.amberInk,
-                minHeight = Mc02Dimens.PrimaryKey,
-                modifier = Modifier.weight(1f)
-            )
-            DangerKey(
-                text = "急停",
-                onClick = onEmergencyStop,
-                minHeight = Mc02Dimens.PrimaryKey,
-                modifier = Modifier.weight(1f)
-            )
+            // Left paired utility cluster: 取消 / 返回 | 失能
+            Row(
+                modifier = Modifier
+                    .weight(1.85f)
+                    .fillMaxHeight()
+                    .background(p.surfaceRaised)
+                    .border(hairline, p.matrixLine),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Box(
+                    modifier = Modifier
+                        .weight(1f)
+                        .fillMaxHeight()
+                        .clickable(
+                            interactionSource = cancelInteraction,
+                            indication = PressInvertIndication(p.ink),
+                            role = Role.Button,
+                            onClick = {
+                                Mc02Haptics.tap(context, view, haptics)
+                                onCancel()
+                            }
+                        ),
+                    contentAlignment = Alignment.Center
+                ) {
+                    Text(
+                        text = "取消 / 返回",
+                        color = p.ink2,
+                        style = Mc02TextStyles.labelUi.copy(fontSize = 13.sp),
+                        maxLines = 1,
+                        softWrap = false
+                    )
+                }
+
+                Box(
+                    modifier = Modifier
+                        .width(hairline)
+                        .fillMaxHeight()
+                        .padding(vertical = 10.dp)
+                        .background(p.matrixLine)
+                )
+
+                Row(
+                    modifier = Modifier
+                        .weight(0.85f)
+                        .fillMaxHeight()
+                        .clickable(
+                            interactionSource = disarmInteraction,
+                            indication = PressInvertIndication(p.ink),
+                            role = Role.Button,
+                            onClick = {
+                                Mc02Haptics.tap(context, view, haptics)
+                                onDisarm()
+                            }
+                        ),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.Center
+                ) {
+                    Box(
+                        modifier = Modifier
+                            .size(6.dp)
+                            .background(p.amber)
+                    )
+                    Spacer(modifier = Modifier.width(7.dp))
+                    Text(
+                        text = "失能",
+                        color = p.ink,
+                        style = Mc02TextStyles.labelUi.copy(
+                            fontSize = 13.5.sp,
+                            fontWeight = FontWeight.Bold
+                        ),
+                        maxLines = 1,
+                        softWrap = false
+                    )
+                }
+            }
+
+            // Right standalone emergency stop actuator
+            Box(
+                modifier = Modifier
+                    .weight(1.15f)
+                    .fillMaxHeight()
+                    .background(p.danger)
+                    .clickable(
+                        interactionSource = stopInteraction,
+                        indication = PressInvertIndication(Color.Black),
+                        role = Role.Button,
+                        onClick = {
+                            onEmergencyStop()
+                            Mc02Haptics.danger(context, view, haptics)
+                        }
+                    ),
+                contentAlignment = Alignment.Center
+            ) {
+                Text(
+                    text = "急停",
+                    color = Color.White,
+                    style = Mc02TextStyles.keyLabel.copy(
+                        fontSize = 14.sp,
+                        fontWeight = FontWeight.Bold,
+                        letterSpacing = 1.sp
+                    ),
+                    maxLines = 1,
+                    softWrap = false
+                )
+            }
         }
+
         Spacer(
             modifier = Modifier
                 .fillMaxWidth()
                 .navigationBarsPadding()
-                .height(22.dp)
-        )
-    }
-}
-
-@Composable
-internal fun GuideAlertWell(
-    badge: String,
-    message: String,
-    fillColor: Color,
-    striped: Boolean = false,
-    modifier: Modifier = Modifier
-) {
-    val p = Mc02Theme.palette
-    Row(
-        modifier = modifier
-            .fillMaxWidth()
-            .background(p.surfaceRaised)
-            .border(1.dp, fillColor)
-            .padding(horizontal = 10.dp, vertical = 8.dp),
-        horizontalArrangement = Arrangement.spacedBy(8.dp),
-        verticalAlignment = Alignment.CenterVertically
-    ) {
-        StatusBlock(
-            text = badge,
-            fillColor = fillColor,
-            textColor = Color.Black,
-            striped = striped
-        )
-        Text(
-            text = message,
-            color = p.ink,
-            style = Mc02TextStyles.bodyUi,
-            modifier = Modifier.weight(1f)
+                .height(54.dp)
         )
     }
 }

@@ -27,7 +27,9 @@ enum {
   DS5_MSG_CMD_UP = 0x01,             // Pico -> MC02 手柄控制帧 (22 B, 100 Hz)
   DS5_MSG_APP_CMD_UP = 0x02,         // Android -> Pico -> MC02 校准/参数/控制指令帧 (28 B, 按需)
   DS5_MSG_APP_HELLO = 0x03,          // Android -> Pico UDP 发现与订阅心跳帧 (8 B, 2 Hz)
-  DS5_MSG_KEYMAP_CFG_UP = 0x04,      // Android -> Pico 动态键位配置下发帧 (64 B, 按需)
+  DS5_MSG_KEYMAP_CFG_UP = 0x04,      // Android -> Pico 动态键位配置下发帧 (64 B, Pico 本地消费，绝不转发 MC02)
+  DS5_MSG_CLI_TX_UP = 0x05,          // App/PC -> Pico -> MC02 无线双向 CLI 上行帧 (64 B, 镜像 0x85)
+  // 0x06..0x07 预留：未来高频云台/发射控制上行帧 (Yaw=DM4310, 步兵/哨兵Pitch=HT4438, 重装Pitch=HT5036)
   DS5_MSG_FEEDBACK_DOWN = 0x81,      // MC02 -> Pico 手柄灯条/震动回传帧 (12 B, 50 Hz)
   DS5_MSG_TELEMETRY_DOWN = 0x82,     // MC02 -> Pico -> Android 实时姿态与 RL 状态遥测帧 (84 B, 50 Hz)
   DS5_MSG_ACK_DOWN = 0x83,           // MC02/Pico -> Android 指令执行应答与校准结果帧 (24 B)
@@ -35,6 +37,8 @@ enum {
   DS5_MSG_CLI_RX_DOWN = 0x85,        // MC02 -> Pico -> Android 只读终端日志流帧 (64 B)
   DS5_MSG_TELEMETRY_EXT_DOWN = 0x86, // MC02 -> Pico -> Android 全传感器与 RL 扩展遥测帧 (96 B, 50 Hz)
   DS5_MSG_KEYMAP_CFG_DOWN = 0x87     // Pico -> Android 当前激活键位配置回传帧 (64 B)
+  // 0x88 预留：未来扩展云台/发射/裁判系统遥测帧
+  // 0x89 预留：未来 Pico 链路/Wi-Fi/SWD 诊断遥测帧
 };
 
 // 0x01 flags 位定义
@@ -95,12 +99,44 @@ enum {
   // Snapshot expires 500 ms after request dispatch; actual start checks remain independent.
   DS5_ACT_STAND_PREFLIGHT = 0x17,
 
+  // 0x18: 安全档位切换 (p0..p5)。避开旧版 App 已占用的 0x10 (ACT_TRIGGER_RECOVERY)。
+  // Request: arg_u8=0..5; bytes[6..25] (arg_i16[0..3] 与 arg_f32[0..2]) 必须全 0x00（拒绝 NaN / -0.0f）。
+  // Gate: IsBusyForConfigMutationLocked() 为真返回 DS5_ACK_ERR_ARMED；校验 stop_gen_，递增 config_version_。
+  // ACK: result_i16=[active_profile_idx, standup_mode, hip_cap_cNm, wheel_cap_cNm] (原始档位上限，不预乘 torque_scale),
+  //      detail_u32=config_version_, reserved_u32=(uint16_t)start_tilt_cdeg | ((uint32_t)(uint16_t)run_tilt_cdeg << 16)。
+  DS5_ACT_SET_SAFE_PROFILE = 0x18,
+
+  // 0x19: 车端 TIM12_CH2 蜂鸣器故障提示音配置。0x1A..0x1F 预留给底盘。
+  // Request: arg_u8=0 query / 1 unmute / 2 mute+stop / 3 disarmed test tone_id (arg_i16[0]=0..15; 其余字节全 0)。
+  // ACK: result_i16=[muted(0/1), playing(0/1), last_tone_id, tier(1=NPWM,2=ADPCM)], detail=0, reserved=0。
+  DS5_ACT_SET_BUZZER_CFG = 0x19,
+
   // Pico 2 W 本地处理的桥接管理命令 (0x20..0x2F)
   DS5_ACT_PICO_RUMBLE_LED_TEST = 0x20, // arg_i16 = [r, g, b, rumble]，测试当前配对手柄灯条与震动
   DS5_ACT_PICO_LOCK_DS5_MAC = 0x21,    // arg_u8: 1=绑定当前已连接 DS5 MAC 白名单, 0=解除白名单绑定
   DS5_ACT_PICO_FORGET_BT_KEYS = 0x22,  // 清除 Pico 保存的蓝牙配对密钥并重新扫描
   DS5_ACT_PICO_ENTER_BOOTSEL = 0x23,   // arg_u8 == 0xB0: 远程触发 Pico 2 W 复位进入 BOOTSEL
-  DS5_ACT_PICO_GET_KEYMAP = 0x24       // 立即回传当前激活键位配置 (0x87 + 0x83 ACK)
+  DS5_ACT_PICO_GET_KEYMAP = 0x24,      // 立即回传当前激活键位配置 (0x87 + 0x83 ACK)
+  // 0x25: 查询 Pico 2 W 固件版本与能力位图。0x26..0x2F 预留给 Pico Wi-Fi / SWD / OTA。
+  // ACK: result_i16=[major, minor, patch, proto_ver], detail_u32=git_short_hash_u32, reserved_u32=DS5_PICO_CAP_*。
+  DS5_ACT_PICO_GET_VERSION = 0x25
+  // 0x30..0x3F 预留：未来云台/发射标定、模态与台架配置 (Yaw=DM4310, 步兵/哨兵Pitch=HT4438, 重装Pitch=HT5036)
+};
+
+// 0x19 蜂鸣器操作码
+enum {
+  DS5_BUZZER_OP_QUERY = 0,
+  DS5_BUZZER_OP_UNMUTE = 1,
+  DS5_BUZZER_OP_MUTE = 2,
+  DS5_BUZZER_OP_TEST = 3,
+};
+
+// 0x25 Pico 能力位图 (reserved_u32)
+enum {
+  DS5_PICO_CAP_CLI_0X05 = (1u << 0),
+  DS5_PICO_CAP_PROFILE_0X18 = (1u << 1),
+  DS5_PICO_CAP_SWD_STAGE = (1u << 2),
+  DS5_PICO_CAP_SELF_OTA = (1u << 3),
 };
 
 // 0x12 平地髋关节归零。ACK result_i16 为 LF/LR/RF/RR 偏移 (mrad)，detail_u32 为诊断位图。
@@ -410,6 +446,17 @@ typedef struct {
   uint16_t crc16;                               // CRC-16/CCITT-FALSE (覆盖前 62 字节)
 } ds5_keymap_frame_t;
 
+// 0x05: App/PC -> Pico -> MC02 无线双向终端字符流上行帧（总长 64 字节，小端，镜像 0x85）
+typedef struct {
+  uint8_t sof0;      // 0xA5
+  uint8_t sof1;      // 0x5A
+  uint8_t msg_type;  // DS5_MSG_CLI_TX_UP (0x05)
+  uint8_t seq;       // 递增序号
+  uint8_t len;       // 有效负载字节数 (0..57，>57 拒绝)
+  uint8_t data[57];  // UTF-8/ASCII 文本载荷（尾部清零）
+  uint16_t crc16;    // CRC-16/CCITT-FALSE (覆盖前 62 字节)
+} ds5_cli_tx_frame_t;
+
 // 0x85: MC02 -> Pico -> Android 只读终端字符流帧（总长 64 字节，小端）
 typedef struct {
   uint8_t sof0;      // 0xA5
@@ -469,6 +516,7 @@ static_assert(sizeof(ds5_ack_frame_t) == 24, "ds5_ack_frame_t size mismatch");
 static_assert(sizeof(ds5_bridge_status_frame_t) == 36, "ds5_bridge_status_frame_t size mismatch");
 static_assert(sizeof(ds5_axis_bind_t) == 4, "ds5_axis_bind_t size mismatch");
 static_assert(sizeof(ds5_keymap_frame_t) == 64, "ds5_keymap_frame_t size mismatch");
+static_assert(sizeof(ds5_cli_tx_frame_t) == 64, "ds5_cli_tx_frame_t size mismatch");
 static_assert(sizeof(ds5_cli_rx_frame_t) == 64, "ds5_cli_rx_frame_t size mismatch");
 static_assert(sizeof(ds5_telemetry_ext_frame_t) == 96, "ds5_telemetry_ext_frame_t size mismatch");
 #else
@@ -481,6 +529,7 @@ _Static_assert(sizeof(ds5_ack_frame_t) == 24, "ds5_ack_frame_t size mismatch");
 _Static_assert(sizeof(ds5_bridge_status_frame_t) == 36, "ds5_bridge_status_frame_t size mismatch");
 _Static_assert(sizeof(ds5_axis_bind_t) == 4, "ds5_axis_bind_t size mismatch");
 _Static_assert(sizeof(ds5_keymap_frame_t) == 64, "ds5_keymap_frame_t size mismatch");
+_Static_assert(sizeof(ds5_cli_tx_frame_t) == 64, "ds5_cli_tx_frame_t size mismatch");
 _Static_assert(sizeof(ds5_cli_rx_frame_t) == 64, "ds5_cli_rx_frame_t size mismatch");
 _Static_assert(sizeof(ds5_telemetry_ext_frame_t) == 96, "ds5_telemetry_ext_frame_t size mismatch");
 #endif
@@ -512,6 +561,8 @@ static inline size_t ds5_expected_frame_size(uint8_t msg_type) {
       return sizeof(ds5_app_hello_frame_t);
     case DS5_MSG_KEYMAP_CFG_UP:
       return sizeof(ds5_keymap_frame_t);
+    case DS5_MSG_CLI_TX_UP:
+      return sizeof(ds5_cli_tx_frame_t);
     case DS5_MSG_FEEDBACK_DOWN:
       return sizeof(ds5_feedback_frame_t);
     case DS5_MSG_TELEMETRY_DOWN:

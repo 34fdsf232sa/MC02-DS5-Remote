@@ -592,7 +592,7 @@ class BridgeProtocolAndKinematicsTest {
         assertEquals(0x14, BridgeProtocol.ACT_ZERO_HIPS_MEASURED)
         assertEquals(0x15, BridgeProtocol.ACT_CLEAR_HIP_ERROR)
         assertEquals(0x16, BridgeProtocol.ACT_SET_IDLE_HIP_POLL)
-        assertEquals("v6.3 bus-isolation · aabaf7a · v3b best", BridgeProtocol.FIRMWARE_SYNC_TAG)
+        assertEquals("v6.3 vNext · 289eb3a · v3b best", BridgeProtocol.FIRMWARE_SYNC_TAG)
         assertEquals("FDCAN1 · 4×Mi Hips (ID2..5 / 0x006)", BridgeProtocol.BUS_FDCAN1_SUMMARY)
         assertEquals(
             "FDCAN2 · 2×M3508 (0x202/0x204) + M2006 ID5 (0x205/0x1FF)",
@@ -633,6 +633,13 @@ class BridgeProtocolAndKinematicsTest {
         assertEquals("读取髋关节/CAN 诊断", BridgeProtocol.cmdName(BridgeProtocol.ACT_READ_HIP_DIAG))
         assertEquals("实测/竖直小腿髋关节归零", BridgeProtocol.actionLabel(BridgeProtocol.ACT_ZERO_HIPS_MEASURED))
         assertEquals("清除单髋电机故障 (MIT 0xFB)", BridgeProtocol.cmdName(BridgeProtocol.ACT_CLEAR_HIP_ERROR))
+        val clearBlockedMsg = BridgeProtocol.formatCommandAckMessage(
+            cmdId = BridgeProtocol.ACT_CLEAR_HIP_ERROR,
+            status = BridgeProtocol.ACK_ERR_UNSUPPORTED,
+            resultI16 = IntArray(4),
+            detailU32 = 0x1501L
+        )
+        assertTrue(clearBlockedMsg, clearBlockedMsg.contains("0x1501") && clearBlockedMsg.contains("在线且健康"))
         assertEquals("设置失能髋关节轮询租约", BridgeProtocol.actionLabel(BridgeProtocol.ACT_SET_IDLE_HIP_POLL))
 
         // Verify ACK wire decode and formatted status messages
@@ -663,5 +670,127 @@ class BridgeProtocolAndKinematicsTest {
         val pollBad = requireNotNull(BridgeProtocol.decodeAck(buildAck(12, 0x16, BridgeProtocol.ACK_ERR_INVALID_ARG, intArrayOf())))
         assertFalse(pollBad.isOk)
         assertTrue(pollBad.statusMessage.contains("duration"))
+    }
+
+    @Test
+    fun vNext_cliTx0x05_encodes64ByteMirroredChunksWithCrc() {
+        val longLine = "rl profile p2 && echo " + "0123456789".repeat(6)
+        val frames = BridgeProtocol.encodeCliLineFrames(startSeq = 254, commandLine = longLine)
+        assertEquals(2, frames.size)
+        for ((idx, raw) in frames.withIndex()) {
+            assertEquals(BridgeProtocol.SIZE_CLI_TX_UP, raw.size)
+            assertEquals(BridgeProtocol.SOF0, raw[0])
+            assertEquals(BridgeProtocol.SOF1, raw[1])
+            assertEquals(BridgeProtocol.MSG_CLI_TX_UP, raw[2].toInt() and 0xFF)
+            assertEquals((254 + idx) and 0xFF, raw[3].toInt() and 0xFF)
+            val len = raw[4].toInt() and 0xFF
+            assertTrue(len in 1..BridgeProtocol.CLI_TX_MAX_CHUNK)
+            for (i in (5 + len) until 62) {
+                assertEquals("unused tail byte $i must be zero", 0, raw[i].toInt())
+            }
+            val wireCrc = (raw[62].toInt() and 0xFF) or ((raw[63].toInt() and 0xFF) shl 8)
+            assertEquals(BridgeProtocol.crc16Ccitt(raw, 0, 62), wireCrc)
+        }
+        assertEquals(64, BridgeProtocol.expectedFrameSize(BridgeProtocol.MSG_CLI_TX_UP))
+    }
+
+    @Test
+    fun vNext_safeProfile0x18_buzzer0x19_picoVersion0x25_matchContractAndSimulator() {
+        // Strict zero-padding checks on encoders
+        val p2Cmd = BridgeProtocol.encodeSetSafeProfile(seq = 1, profileIdx = 2)
+        assertEquals(BridgeProtocol.SIZE_APP_CMD_UP, p2Cmd.size)
+        assertEquals(0x18, p2Cmd[4].toInt() and 0xFF)
+        assertEquals(2, p2Cmd[5].toInt() and 0xFF)
+        for (i in 6..25) assertEquals(0, p2Cmd[i].toInt())
+
+        val muteCmd = BridgeProtocol.encodeBuzzerCfg(seq = 2, op = BridgeProtocol.BUZZER_OP_MUTE)
+        assertEquals(0x19, muteCmd[4].toInt() and 0xFF)
+        assertEquals(2, muteCmd[5].toInt() and 0xFF)
+        for (i in 6..25) assertEquals(0, muteCmd[i].toInt())
+
+        val testToneCmd = BridgeProtocol.encodeBuzzerCfg(seq = 3, op = BridgeProtocol.BUZZER_OP_TEST, toneId = 7)
+        assertEquals(3, testToneCmd[5].toInt() and 0xFF)
+        assertEquals(7, testToneCmd[6].toInt() and 0xFF)
+        for (i in 8..25) assertEquals(0, testToneCmd[i].toInt())
+
+        val verCmd = BridgeProtocol.encodePicoGetVersion(seq = 4)
+        assertEquals(0x25, verCmd[4].toInt() and 0xFF)
+        for (i in 5..25) assertEquals(0, verCmd[i].toInt())
+
+        // Verify DemoSimulator responses for 0x18, 0x19, 0x25, and 0x05 CLI
+        val frames = LinkedBlockingQueue<ParsedDownlinkFrame>()
+        val sim = DemoSimulatorTransport(object : TransportListener {
+            override fun onConnectionChanged(connected: Boolean, message: String) {}
+            override fun onDownlinkFrame(frame: ParsedDownlinkFrame) { frames.offer(frame) }
+        })
+        fun awaitAck(cmdId: Int, seq: Int): AckFrame {
+            val deadline = System.currentTimeMillis() + 1500L
+            while (System.currentTimeMillis() < deadline) {
+                val f = frames.poll(100, TimeUnit.MILLISECONDS)
+                if (f is AckFrame && f.cmdId == cmdId && f.seq == seq) return f
+            }
+            throw AssertionError("Timed out waiting for ACK cmd=0x${cmdId.toString(16)} seq=$seq")
+        }
+
+        // 0x18 p1 raw limits (1000/150 cNm even though torque_scale_pct=35)
+        sim.sendCommand(BridgeProtocol.encodeSetSafeProfile(seq = 10, profileIdx = 1))
+        val p1Ack = awaitAck(0x18, 10)
+        assertTrue(p1Ack.isOk)
+        assertEquals(1, p1Ack.resultI16[0])
+        assertEquals(1000, p1Ack.resultI16[2])
+        assertEquals(150, p1Ack.resultI16[3])
+
+        // 0x18 p2 raw limits (1250/300 cNm, 1995/3687 cdeg)
+        sim.sendCommand(BridgeProtocol.encodeSetSafeProfile(seq = 11, profileIdx = 2))
+        val p2Ack = awaitAck(0x18, 11)
+        assertTrue(p2Ack.isOk)
+        assertEquals(1250, p2Ack.resultI16[2])
+        assertEquals(300, p2Ack.resultI16[3])
+        assertEquals(1995L, p2Ack.reservedU32 and 0xFFFFL)
+        assertEquals(3687L, (p2Ack.reservedU32 ushr 16) and 0xFFFFL)
+        assertTrue(p2Ack.statusMessage.contains("12.50"))
+        assertTrue(p2Ack.statusMessage.contains("19.95"))
+        assertTrue(p2Ack.statusMessage.contains("36.87"))
+
+        // 0x18 rejects non-zero bytes[6..25] (e.g. -0.0f)
+        val badNegZero = BridgeProtocol.encodeAppCommand(
+            seq = 12,
+            cmdId = 0x18,
+            argU8 = 2,
+            argF32 = floatArrayOf(-0.0f, 0f, 0f)
+        )
+        sim.sendCommand(badNegZero)
+        val badAck = awaitAck(0x18, 12)
+        assertEquals(BridgeProtocol.ACK_ERR_INVALID_ARG, badAck.status)
+
+        // 0x19 mute / test / query
+        sim.sendCommand(BridgeProtocol.encodeBuzzerCfg(seq = 13, op = BridgeProtocol.BUZZER_OP_MUTE))
+        val mAck = awaitAck(0x19, 13)
+        assertTrue(mAck.isOk)
+        assertEquals(1, mAck.resultI16[0])
+        assertEquals(1, mAck.resultI16[3])
+
+        sim.sendCommand(BridgeProtocol.encodeBuzzerCfg(seq = 14, op = BridgeProtocol.BUZZER_OP_TEST, toneId = 5))
+        val tAck = awaitAck(0x19, 14)
+        assertTrue(tAck.isOk)
+        assertEquals(5, tAck.resultI16[2])
+
+        // 0x25 Pico version
+        sim.sendCommand(BridgeProtocol.encodePicoGetVersion(seq = 15))
+        val vAck = awaitAck(0x25, 15)
+        assertTrue(vAck.isOk)
+        assertEquals(3, vAck.resultI16[0])
+        assertEquals(3, vAck.resultI16[1])
+        assertEquals(4, vAck.resultI16[3])
+        assertTrue((vAck.reservedU32 and BridgeProtocol.PICO_CAP_CLI_0X05) != 0L)
+        assertTrue((vAck.reservedU32 and BridgeProtocol.PICO_CAP_PROFILE_0X18) != 0L)
+        assertTrue(vAck.statusMessage.contains("CLI·PROF"))
+
+        // 0x18 rejected when armed
+        sim.sendCommand(BridgeProtocol.encodeAction(seq = 16, cmdId = BridgeProtocol.ACT_ARM_TELEOP, argU8 = 1))
+        assertTrue(awaitAck(BridgeProtocol.ACT_ARM_TELEOP, 16).isOk)
+        sim.sendCommand(BridgeProtocol.encodeSetSafeProfile(seq = 17, profileIdx = 2))
+        assertEquals(BridgeProtocol.ACK_ERR_ARMED, awaitAck(0x18, 17).status)
+        sim.stop()
     }
 }

@@ -10,12 +10,12 @@
 
 #define MEM_LIBC_MALLOC             0
 #define MEM_ALIGNMENT               4
-#define MEM_SIZE                    (16 * 1024)
-#define MEMP_NUM_PBUF               24
+#define MEM_SIZE                    (48 * 1024)
+#define MEMP_NUM_PBUF               48
 #define MEMP_NUM_UDP_PCB            8
-#define MEMP_NUM_TCP_PCB            4
+#define MEMP_NUM_TCP_PCB            6
 #define MEMP_NUM_ARP_QUEUE          10
-#define PBUF_POOL_SIZE              24
+#define PBUF_POOL_SIZE              48
 
 #define LWIP_IPV4                   1
 #define LWIP_ARP                    1

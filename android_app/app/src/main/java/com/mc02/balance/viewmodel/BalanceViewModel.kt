@@ -159,7 +159,12 @@ data class BalanceUiState(
     val wpmPollingActive: Boolean = false,
     val wpmStatusMessage: String = "未连接（支持 WPM-PRO 只读 HTTP GET /api/state）",
     val mc02CliStatus: Mc02CliStatus? = null,
-    val selectedGroundProfile: GroundSafeProfile = GroundSafeProfile.P2_STAND6_SAFE
+    val selectedGroundProfile: GroundSafeProfile = GroundSafeProfile.P2_STAND6_SAFE,
+    val picoVersionLabel: String = "",
+    val picoCapabilities: Long = 0L,
+    val buzzerMuted: Boolean? = null,
+    val buzzerTier: Int = 0,
+    val activeSafeProfileAck: String = ""
 ) {
     val hasFreshTelemetry get() = linkConnected && lastTelemetryRxMs != null && !isTelemetryStale
     val isDisarmedForFloorZero: Boolean
@@ -673,7 +678,15 @@ class BalanceViewModel(application: Application) : AndroidViewModel(application)
                 wrote -> "垂直标定已写入 RAM，重启后需核对零偏"
                 ack.isOk && request.op == 2 -> "垂直标定预览 · 候选偏置 mrad ${ack.resultI16.joinToString()}"
                 ack.isOk -> "应答语义不符，写入状态未验证"
-                else -> "垂直标定拒绝 status=${ack.status} detail=0x${ack.detailU32.toString(16)}"
+                else -> {
+                    val reason = when (ack.status) {
+                        BridgeProtocol.ACK_ERR_ARMED -> "垂直标定拒绝 · 需完全失能/非忙"
+                        BridgeProtocol.ACK_ERR_SENSOR_OFFLINE -> "垂直标定拒绝 · 四髋电机未全部在线"
+                        BridgeProtocol.ACK_ERR_NOT_STATIONARY -> "垂直标定拒绝 · 机身或关节晃动超限 (4帧判稳)"
+                        else -> "垂直标定拒绝 status=${ack.status}"
+                    }
+                    if (ack.detailU32 != 0L) "$reason · detail=0x${ack.detailU32.toString(16)}" else reason
+                }
             }) }
             if (wrote) openStandupGuide()
             return
@@ -764,10 +777,42 @@ class BalanceViewModel(application: Application) : AndroidViewModel(application)
                 when (ack.cmdId) {
                     BridgeProtocol.ACT_SET_STANDUP_MODE -> StandupMode.fromId(ack.resultI16[0])
                     BridgeProtocol.ACT_SET_MODEL_AND_MIT -> StandupMode.fromId(ack.resultI16[2])
+                    BridgeProtocol.ACT_SET_SAFE_PROFILE -> StandupMode.fromId(ack.resultI16[1])
                     else -> prev.selectedStandupMode
                 }
             } else {
                 prev.selectedStandupMode
+            }
+            val syncedProfile = if (ack.isOk && ack.cmdId == BridgeProtocol.ACT_SET_SAFE_PROFILE) {
+                GroundSafeProfile.entries.getOrNull(ack.resultI16[0]) ?: prev.selectedGroundProfile
+            } else {
+                prev.selectedGroundProfile
+            }
+            val nextProfileAck = if (ack.cmdId == BridgeProtocol.ACT_SET_SAFE_PROFILE) {
+                statusMsg
+            } else {
+                prev.activeSafeProfileAck
+            }
+            val nextBuzzerMuted = if (ack.isOk && ack.cmdId == BridgeProtocol.ACT_SET_BUZZER_CFG && ack.resultI16.size >= 4) {
+                ack.resultI16[0] != 0
+            } else {
+                prev.buzzerMuted
+            }
+            val nextBuzzerTier = if (ack.isOk && ack.cmdId == BridgeProtocol.ACT_SET_BUZZER_CFG && ack.resultI16.size >= 4) {
+                ack.resultI16[3]
+            } else {
+                prev.buzzerTier
+            }
+            val nextPicoVer = if (ack.isOk && ack.cmdId == BridgeProtocol.ACT_PICO_GET_VERSION && ack.resultI16.size >= 4) {
+                val hashHex = ack.detailU32.toString(16).uppercase().padStart(8, '0')
+                "v${ack.resultI16[0]}.${ack.resultI16[1]}.${ack.resultI16[2]} · p${ack.resultI16[3]} #$hashHex · ${BridgeProtocol.formatPicoCapabilities(ack.reservedU32)}"
+            } else {
+                prev.picoVersionLabel
+            }
+            val nextPicoCaps = if (ack.isOk && ack.cmdId == BridgeProtocol.ACT_PICO_GET_VERSION) {
+                ack.reservedU32
+            } else {
+                prev.picoCapabilities
             }
             prev.copy(
                 lastAckBanner = banner,
@@ -776,7 +821,13 @@ class BalanceViewModel(application: Application) : AndroidViewModel(application)
                 ackBannerVisible = true,
                 benchmarkResult = newBench,
                 floorZero = floorZero ?: prev.floorZero,
-                selectedStandupMode = syncedStandup
+                selectedStandupMode = syncedStandup,
+                selectedGroundProfile = syncedProfile,
+                activeSafeProfileAck = nextProfileAck,
+                buzzerMuted = nextBuzzerMuted,
+                buzzerTier = nextBuzzerTier,
+                picoVersionLabel = nextPicoVer,
+                picoCapabilities = nextPicoCaps
             )
         }
     }
@@ -884,6 +935,11 @@ class BalanceViewModel(application: Application) : AndroidViewModel(application)
                 floorZero = if (it.floorZero.unknownOutcome) it.floorZero else FloorZeroState(),
                 selectedStandupMode = StandupMode.RL_UNIFIED_HEADLESS,
                 lastTelemetryRxMs = null,
+                picoVersionLabel = "",
+                picoCapabilities = 0L,
+                buzzerMuted = null,
+                buzzerTier = 0,
+                activeSafeProfileAck = "",
                 wpmPower = if (wasDemoWpm) WpmPowerTelemetry(host = it.wpmHostInput) else it.wpmPower,
                 wpmStatusMessage = if (wasDemoWpm) "未连接（支持 WPM-PRO 只读 HTTP GET /api/state）" else it.wpmStatusMessage
             )
@@ -1475,6 +1531,41 @@ class BalanceViewModel(application: Application) : AndroidViewModel(application)
         sendAppCommand(BridgeProtocol.ACT_PICO_LOCK_DS5_MAC, argU8 = if (locked) 1 else 0)
 
     fun forgetPicoBtKeys() = sendAppCommand(BridgeProtocol.ACT_PICO_FORGET_BT_KEYS)
+
+    @Synchronized fun setSafeProfile(profileIdx: Int) {
+        if (profileIdx !in 0..5) return
+        guideConfigRevision++
+        closeStandupGuide()
+        val wire = BridgeProtocol.encodeSetSafeProfile(cmdSeq.getAndIncrement(), profileIdx)
+        dispatchRawCommand(wire)
+    }
+
+    fun queryBuzzerConfig() =
+        dispatchRawCommand(BridgeProtocol.encodeBuzzerCfg(cmdSeq.getAndIncrement(), BridgeProtocol.BUZZER_OP_QUERY))
+
+    fun setBuzzerMuted(muted: Boolean) {
+        val op = if (muted) BridgeProtocol.BUZZER_OP_MUTE else BridgeProtocol.BUZZER_OP_UNMUTE
+        dispatchRawCommand(BridgeProtocol.encodeBuzzerCfg(cmdSeq.getAndIncrement(), op))
+    }
+
+    fun testBuzzerTone(toneId: Int = 0) {
+        val safeTone = toneId.coerceIn(0, 15)
+        dispatchRawCommand(BridgeProtocol.encodeBuzzerCfg(cmdSeq.getAndIncrement(), BridgeProtocol.BUZZER_OP_TEST, safeTone))
+    }
+
+    fun queryPicoVersion() =
+        dispatchRawCommand(BridgeProtocol.encodePicoGetVersion(cmdSeq.getAndIncrement()))
+
+    fun sendWirelessCliCommand(command: String) {
+        val trimmed = command.trim()
+        if (trimmed.isEmpty() || !_uiState.value.linkConnected) return
+        val frames = BridgeProtocol.encodeCliLineFrames(cmdSeq.get(), trimmed)
+        cmdSeq.addAndGet(frames.size)
+        diagnostics.addMarker("CLI TX [0x05]: $trimmed")
+        for (frame in frames) {
+            dispatchRawCommand(frame)
+        }
+    }
 
     // ---- Oscilloscope Controls ----
 

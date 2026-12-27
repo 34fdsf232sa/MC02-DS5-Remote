@@ -25,6 +25,7 @@ object BridgeProtocol {
     const val MSG_APP_CMD_UP = 0x02
     const val MSG_APP_HELLO = 0x03
     const val MSG_KEYMAP_CFG_UP = 0x04
+    const val MSG_CLI_TX_UP = 0x05
     const val MSG_FEEDBACK_DOWN = 0x81
     const val MSG_TELEMETRY_DOWN = 0x82
     const val MSG_ACK_DOWN = 0x83
@@ -41,6 +42,8 @@ object BridgeProtocol {
     const val SIZE_APP_CMD_UP = 28
     const val SIZE_APP_HELLO = 8
     const val SIZE_KEYMAP_CFG = 64
+    const val SIZE_CLI_TX_UP = 64
+    const val CLI_TX_MAX_CHUNK = 57
     const val SIZE_FEEDBACK_DOWN = 12
     const val SIZE_TELEMETRY_DOWN = 84
     const val SIZE_ACK_DOWN = 24
@@ -81,9 +84,16 @@ object BridgeProtocol {
     const val ACT_SET_IDLE_HIP_POLL = 0x16
     const val ACT_STAND_PREFLIGHT = 0x17
     const val STAND_PREFLIGHT_V1_P2 = 0x5102
+    const val ACT_SET_SAFE_PROFILE = 0x18
+    const val ACT_SET_BUZZER_CFG = 0x19
+
+    const val BUZZER_OP_QUERY = 0
+    const val BUZZER_OP_UNMUTE = 1
+    const val BUZZER_OP_MUTE = 2
+    const val BUZZER_OP_TEST = 3
 
     // Firmware & CAN bus isolation sync metadata (MC02-Infantry feat/rl-v6.3-deploy)
-    const val FIRMWARE_SYNC_TAG = "v6.3 bus-isolation · aabaf7a · v3b best"
+    const val FIRMWARE_SYNC_TAG = "v6.3 vNext · 289eb3a · v3b best"
     const val BUS_FDCAN1_SUMMARY = "FDCAN1 · 4×Mi Hips (ID2..5 / 0x006)"
     const val BUS_FDCAN2_SUMMARY = "FDCAN2 · 2×M3508 (0x202/0x204) + M2006 ID5 (0x205/0x1FF)"
 
@@ -97,6 +107,12 @@ object BridgeProtocol {
     const val ACT_PICO_FORGET_BT_KEYS = 0x22
     const val ACT_PICO_ENTER_BOOTSEL = 0x23
     const val ACT_PICO_GET_KEYMAP = 0x24
+    const val ACT_PICO_GET_VERSION = 0x25
+
+    const val PICO_CAP_CLI_0X05 = 1L shl 0
+    const val PICO_CAP_PROFILE_0X18 = 1L shl 1
+    const val PICO_CAP_SWD_STAGE = 1L shl 2
+    const val PICO_CAP_SELF_OTA = 1L shl 3
 
     // 0x83 ACK status codes
     const val ACK_OK = 0x00
@@ -173,6 +189,7 @@ object BridgeProtocol {
         MSG_APP_CMD_UP -> SIZE_APP_CMD_UP
         MSG_APP_HELLO -> SIZE_APP_HELLO
         MSG_KEYMAP_CFG_UP -> SIZE_KEYMAP_CFG
+        MSG_CLI_TX_UP -> SIZE_CLI_TX_UP
         MSG_FEEDBACK_DOWN -> SIZE_FEEDBACK_DOWN
         MSG_TELEMETRY_DOWN -> SIZE_TELEMETRY_DOWN
         MSG_ACK_DOWN -> SIZE_ACK_DOWN
@@ -232,6 +249,83 @@ object BridgeProtocol {
         return raw
     }
 
+    fun encodeCliTx(
+        seq: Int,
+        payload: ByteArray,
+        offset: Int = 0,
+        length: Int = payload.size - offset
+    ): ByteArray {
+        require(offset >= 0 && length in 0..CLI_TX_MAX_CHUNK && offset + length <= payload.size) {
+            "CLI TX chunk length must be 0..$CLI_TX_MAX_CHUNK bytes"
+        }
+        val raw = ByteArray(SIZE_CLI_TX_UP)
+        raw[0] = SOF0
+        raw[1] = SOF1
+        raw[2] = MSG_CLI_TX_UP.toByte()
+        raw[3] = (seq and 0xFF).toByte()
+        raw[4] = length.toByte()
+        if (length > 0) {
+            System.arraycopy(payload, offset, raw, 5, length)
+        }
+        val crc = crc16Ccitt(raw, 0, SIZE_CLI_TX_UP - 2)
+        raw[62] = (crc and 0xFF).toByte()
+        raw[63] = ((crc ushr 8) and 0xFF).toByte()
+        return raw
+    }
+
+    fun encodeCliLineFrames(startSeq: Int, commandLine: String): List<ByteArray> {
+        val terminated = if (commandLine.endsWith("\n") || commandLine.endsWith("\r")) {
+            commandLine
+        } else {
+            "$commandLine\r\n"
+        }
+        val bytes = terminated.toByteArray(Charsets.UTF_8)
+        if (bytes.isEmpty()) return emptyList()
+        val frames = ArrayList<ByteArray>((bytes.size + CLI_TX_MAX_CHUNK - 1) / CLI_TX_MAX_CHUNK)
+        var offset = 0
+        var seq = startSeq
+        while (offset < bytes.size) {
+            val len = minOf(CLI_TX_MAX_CHUNK, bytes.size - offset)
+            frames.add(encodeCliTx(seq++, bytes, offset, len))
+            offset += len
+        }
+        return frames
+    }
+
+    fun encodeSetSafeProfile(seq: Int, profileIdx: Int): ByteArray {
+        require(profileIdx in 0..5) { "Safe profile index must be 0..5" }
+        return encodeAction(seq, ACT_SET_SAFE_PROFILE, profileIdx)
+    }
+
+    fun encodeBuzzerCfg(seq: Int, op: Int, toneId: Int = 0): ByteArray {
+        require(op in BUZZER_OP_QUERY..BUZZER_OP_TEST) { "Buzzer op must be 0..3" }
+        if (op == BUZZER_OP_TEST) {
+            require(toneId in 0..15) { "Buzzer test tone_id must be 0..15" }
+        } else {
+            require(toneId == 0) { "Buzzer tone_id must be 0 when op != 3" }
+        }
+        return encodeAppCommand(
+            seq = seq,
+            cmdId = ACT_SET_BUZZER_CFG,
+            argU8 = op,
+            argI16 = intArrayOf(toneId, 0, 0, 0),
+            argF32 = FloatArray(3)
+        )
+    }
+
+    fun encodePicoGetVersion(seq: Int): ByteArray =
+        encodeAction(seq, ACT_PICO_GET_VERSION, 0)
+
+    fun formatPicoCapabilities(caps: Long): String {
+        val tags = buildList {
+            if (caps and PICO_CAP_CLI_0X05 != 0L) add("CLI")
+            if (caps and PICO_CAP_PROFILE_0X18 != 0L) add("PROF")
+            if (caps and PICO_CAP_SWD_STAGE != 0L) add("SWD")
+            if (caps and PICO_CAP_SELF_OTA != 0L) add("OTA")
+        }
+        return if (tags.isEmpty()) "0x${caps.toString(16).uppercase()}" else tags.joinToString("·")
+    }
+
     /** Actions with only a byte operand leave all four i16 and three f32 slots zero. */
     fun encodeAction(seq: Int, cmdId: Int, argU8: Int = 0): ByteArray =
         encodeAppCommand(seq, cmdId, argU8)
@@ -282,6 +376,14 @@ object BridgeProtocol {
         6 -> "神经网络推理异常"
         7 -> "起身超时 (StandupTimeout)"
         8 -> "CAN 发送失败 (CanTxFailed)"
+        9 -> "启动晃动超限 (StartSwing)"
+        10 -> "启动收腿超限 (StartFold)"
+        11 -> "启动左右不对称 (StartAsymmetry)"
+        12 -> "启动运动超限 (StartMotion)"
+        13 -> "启动反馈缺失 (StartFeedback)"
+        14 -> "髋关节帧被拒收 (HipFrameRejected)"
+        15 -> "控制周期中断 (ControlGap)"
+        16 -> "急停触发 (EmergencyStop)"
         else -> "未知故障($fault)"
     }
 
@@ -333,7 +435,8 @@ object BridgeProtocol {
         cmdId: Int,
         status: Int,
         resultI16: IntArray = IntArray(4),
-        detailU32: Long = 0L
+        detailU32: Long = 0L,
+        reservedU32: Long = 0L
     ): String {
         if (cmdId == ACT_ZERO_HIPS_FLOOR && status != ACK_OK) {
             return floorZeroDetailReasons(detailU32).firstOrNull() ?: ackStatusMessage(status)
@@ -347,6 +450,11 @@ object BridgeProtocol {
             ACT_CLEAR_HIP_ERROR -> when (status) {
                 ACK_ERR_ARMED -> "底盘未完全失能或忙，拒绝排队 MIT 0xFB 清错"
                 ACK_ERR_INVALID_ARG -> "髋关节索引非法（须为 0..3，其余参数全零）"
+                ACK_ERR_UNSUPPORTED -> if (detailU32 == 0x1501L) {
+                    "目标髋在线且健康，车端已拒绝 MIT 0xFB 清错 (0x1501)"
+                } else {
+                    "车端已拒绝 MIT 0xFB 清错 (detail=0x${detailU32.toString(16)})"
+                }
                 else -> ackStatusMessage(status, detailU32)
             }
             ACT_SET_IDLE_HIP_POLL -> when (status) {
@@ -369,6 +477,35 @@ object BridgeProtocol {
                 "诊断轮询租约已启动：mask=0x${(resultI16[0] and 0x0F).toString(16).uppercase()}, ${resultI16[1]}ms @ ${resultI16[2]}ms"
             } else {
                 "诊断轮询租约已更新"
+            }
+            ACT_SET_SAFE_PROFILE -> if (resultI16.size >= 4) {
+                val idx = resultI16[0]
+                val modeId = resultI16[1]
+                val hipNm = resultI16[2] / 100f
+                val wheelNm = resultI16[3] / 100f
+                val startDeg = (reservedU32 and 0xFFFFL) / 100f
+                val runDeg = ((reservedU32 ushr 16) and 0xFFFFL) / 100f
+                val pCode = GroundSafeProfile.entries.getOrNull(idx)?.code ?: "p$idx"
+                "已切至 $pCode (mode=$modeId, cfg=v$detailU32) · H%.2f/W%.2fNm · %.2f°/%.2f°".format(
+                    java.util.Locale.ROOT, hipNm, wheelNm, startDeg, runDeg
+                )
+            } else {
+                "安全档位已更新 (cfg=v$detailU32)"
+            }
+            ACT_SET_BUZZER_CFG -> if (resultI16.size >= 4) {
+                val muted = resultI16[0] != 0
+                val playing = resultI16[1] != 0
+                val tone = resultI16[2]
+                val tier = resultI16[3]
+                "蜂鸣器：${if (muted) "已静音" else "已开启"}${if (playing) " · 播放中" else ""} · tone=$tone · tier=$tier"
+            } else {
+                "蜂鸣器配置已更新"
+            }
+            ACT_PICO_GET_VERSION -> if (resultI16.size >= 4) {
+                val hashHex = detailU32.toString(16).uppercase().padStart(8, '0')
+                "Pico v${resultI16[0]}.${resultI16[1]}.${resultI16[2]} (proto=${resultI16[3]}, #$hashHex) · ${formatPicoCapabilities(reservedU32)}"
+            } else {
+                "已读取 Pico 版本"
             }
             else -> ackStatusMessage(status, detailU32)
         }
@@ -406,6 +543,9 @@ object BridgeProtocol {
         ACT_PICO_ENTER_BOOTSEL -> "触发 Pico 2 W 进入 BOOTSEL"
         ACT_PICO_GET_KEYMAP -> "读取 Pico 当前键位配置"
         ACT_STAND_PREFLIGHT -> "P2 只读起身预检"
+        ACT_SET_SAFE_PROFILE -> "切换安全档位 [0x18]"
+        ACT_SET_BUZZER_CFG -> "蜂鸣器故障提示音配置 [0x19]"
+        ACT_PICO_GET_VERSION -> "查询 Pico 2 W 版本 [0x25]"
         else -> "指令 0x${cmdId.toString(16).uppercase()}"
     }
 
@@ -867,7 +1007,7 @@ data class AckFrame(
 
     // Floor diagnostics are a bitmap, even where bits overlap the 0x0C / 0x0D subcodes.
     val statusMessage: String
-        get() = BridgeProtocol.formatCommandAckMessage(cmdId, status, resultI16, detailU32)
+        get() = BridgeProtocol.formatCommandAckMessage(cmdId, status, resultI16, detailU32, reservedU32)
 }
 
 data class BridgeStatusFrame(

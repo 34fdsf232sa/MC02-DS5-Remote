@@ -35,6 +35,7 @@ import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.drawscope.ContentDrawScope
+import androidx.compose.ui.graphics.luminance
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.node.DelegatableNode
 import androidx.compose.ui.node.DrawModifierNode
@@ -223,13 +224,13 @@ fun SecondaryKey(
     val view = LocalView.current
     val haptics = LocalHapticFeedback.current
     val fg = if (enabled) (accent ?: p.ink) else p.ink3
-    val border = if (enabled) (accent ?: p.matrixStrong) else p.matrixLine
+    val border = if (enabled) (accent ?: p.matrixLine) else p.matrixLine
     val interactionSource = remember { MutableInteractionSource() }
 
     Box(
         modifier = modifier
             .heightIn(min = minHeight)
-            .background(if (enabled) p.surfaceRaised else p.surface)
+            .background(if (enabled) p.surface else p.surfaceRaised)
             .border(1.dp, border)
             .clickable(
                 interactionSource = interactionSource,
@@ -273,7 +274,7 @@ fun DangerKey(
     val view = LocalView.current
     val haptics = LocalHapticFeedback.current
     val bg = if (enabled) p.danger else p.surfaceRaised
-    val fg = if (enabled) Color.Black else p.ink3
+    val fg = if (enabled) Color.White else p.ink3
     val interactionSource = remember { MutableInteractionSource() }
 
     Box(
@@ -283,7 +284,7 @@ fun DangerKey(
             .border(1.dp, if (enabled) p.danger else p.matrixLine)
             .clickable(
                 interactionSource = interactionSource,
-                indication = PressInvertIndication(Color.White),
+                indication = PressInvertIndication(Color.Black),
                 enabled = enabled,
                 role = Role.Button,
                 onClick = {
@@ -298,7 +299,7 @@ fun DangerKey(
             text = text,
             sublabel = sublabel,
             textColor = fg,
-            sublabelColor = fg.copy(alpha = 0.78f),
+            sublabelColor = fg.copy(alpha = 0.85f),
             ledColor = null,
             enabled = enabled
         )
@@ -306,7 +307,7 @@ fun DangerKey(
 }
 
 /**
- * Tactile 0px toggle key with Pin 2 cobalt active bar and black/white polarity inversion.
+ * Tactile 0px toggle key with quiet monochrome/cobalt active polarity inversion.
  */
 @Composable
 fun ToggleKey(
@@ -324,21 +325,30 @@ fun ToggleKey(
     val context = LocalContext.current
     val view = LocalView.current
     val haptics = LocalHapticFeedback.current
-    val activeBg = checkedFill ?: p.cobalt
+    val activeBg = checkedFill ?: p.knockout
+    val activeInk = if (checkedFill == null) {
+        p.onKnockout
+    } else if (activeBg == p.danger) {
+        Color.White
+    } else if (activeBg.luminance() > 0.18f) {
+        Color.Black
+    } else {
+        checkedInk
+    }
     val bg = when {
-        !enabled -> p.surface
+        !enabled -> p.surfaceRaised
         checked -> activeBg
-        else -> p.surfaceRaised
+        else -> p.surface
     }
     val fg = when {
         !enabled -> p.ink3
-        checked -> checkedInk
+        checked -> activeInk
         else -> p.ink2
     }
     val border = when {
         !enabled -> p.matrixLine
         checked -> activeBg
-        else -> p.matrixStrong
+        else -> p.matrixLine
     }
     val interactionSource = remember { MutableInteractionSource() }
 
@@ -347,15 +357,6 @@ fun ToggleKey(
             .heightIn(min = minHeight)
             .background(bg)
             .border(1.dp, border)
-            .drawBehind {
-                if (checked && enabled) {
-                    drawRect(
-                        color = p.lime,
-                        topLeft = Offset.Zero,
-                        size = Size(size.width, Mc02Dimens.ActiveBar.toPx())
-                    )
-                }
-            }
             .clickable(
                 interactionSource = interactionSource,
                 indication = PressInvertIndication(p.ink),
@@ -366,7 +367,6 @@ fun ToggleKey(
                     onCheckedChange(!checked)
                 }
             )
-            .padding(top = Mc02Dimens.ActiveBar)
             .padding(horizontal = 10.dp, vertical = 6.dp),
         contentAlignment = Alignment.Center
     ) {

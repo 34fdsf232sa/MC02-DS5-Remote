@@ -6,12 +6,11 @@ import android.net.LinkProperties
 import android.net.Network
 import android.net.NetworkCapabilities
 import android.net.NetworkRequest
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
-import kotlinx.coroutines.async
-import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
@@ -27,7 +26,9 @@ import java.net.SocketTimeoutException
 import java.net.UnknownHostException
 import java.net.Proxy
 import java.net.URL
+import java.util.Collections
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.atomic.AtomicInteger
 import kotlin.math.roundToLong
 
 data class WpmPowerTelemetry(
@@ -111,26 +112,45 @@ object WpmPowerParser {
         nowMs: Long = System.currentTimeMillis()
     ): WpmPowerTelemetry? {
         val root = runCatching { MiniJsonReader(rawJson).parseObjectOrNull() }.getOrNull() ?: return null
-        val voltageV = root.finiteFloat("voltage_v") ?: return null
-        val outputOn = root["output_on"] as? Boolean ?: return null
+        @Suppress("UNCHECKED_CAST")
+        val src = (root["state"] as? Map<String, Any?>)
+            ?: (root["data"] as? Map<String, Any?>)
+            ?: root
+        val voltageV = src.finiteFloat("voltage_v") ?: return null
+        val outputOn = src.flag("output_on") ?: return null
 
-        val currentA = root.finiteFloat("current_a") ?: 0f
-        val powerW = root.finiteFloat("power_w") ?: 0f
-        val boardTempC = root.finiteFloat("board_temp_c") ?: 0f
-        val chipTempC = root.finiteFloat("chip_temp_c") ?: 0f
-        val energyMwh = root.finiteFloat("energy_mwh") ?: 0f
-        val chargeMah = root.finiteFloat("charge_mah") ?: 0f
-        val uptimeMs = root.longVal("uptime_ms") ?: root.longVal("meter_time_ms") ?: 0L
-        val meterTimeMs = root.longVal("meter_time_ms") ?: uptimeMs
-        val protectBypassed = root.flag("protect_bypassed") ?: false
-        val wifiMode = root["wifi_mode"] as? String ?: ""
+        val currentA = src.finiteFloat("current_a") ?: 0f
+        val powerW = src.finiteFloat("power_w") ?: (voltageV * currentA)
+        val boardTempC = src.finiteFloat("board_temp_c") ?: 0f
+        val chipTempC = src.finiteFloat("chip_temp_c") ?: 0f
+        val energyMwh = src.finiteFloat("energy_mwh") ?: 0f
+        val chargeMah = src.finiteFloat("charge_mah") ?: 0f
+        val uptimeMs = src.longVal("uptime_ms")
+            ?: root.longVal("uptime_ms")
+            ?: src.longVal("meter_time_ms")
+            ?: root.longVal("meter_time_ms")
+            ?: 0L
+        val meterTimeMs = src.longVal("meter_time_ms")
+            ?: root.longVal("meter_time_ms")
+            ?: uptimeMs
+        val protectBypassed = src.flag("protect_bypassed") ?: root.flag("protect_bypassed") ?: false
+        val wifiMode = ((src["wifi_mode"] as? String)
+            ?: (src["mode"] as? String)
+            ?: (root["wifi_mode"] as? String)
+            ?: (root["mode"] as? String)
+            ?: "").trim()
 
         @Suppress("UNCHECKED_CAST")
-        val protectObj = root["protect"] as? Map<String, Any?>
-        val protectOtp = (protectObj?.flag("otp") ?: false) || (root.flag("protect_otp") ?: false)
-        val protectOvp = (protectObj?.flag("ovp") ?: false) || (root.flag("protect_ovp") ?: false)
-        val protectUvp = (protectObj?.flag("uvp") ?: false) || (root.flag("protect_uvp") ?: false)
-        val protectOcp = (protectObj?.flag("ocp") ?: false) || (root.flag("protect_ocp") ?: false)
+        val protectObj = (src["protect"] as? Map<String, Any?>)
+            ?: (root["protect"] as? Map<String, Any?>)
+        val protectOtp = (protectObj?.flag("otp") ?: false) ||
+            (src.flag("protect_otp") ?: root.flag("protect_otp") ?: false)
+        val protectOvp = (protectObj?.flag("ovp") ?: false) ||
+            (src.flag("protect_ovp") ?: root.flag("protect_ovp") ?: false)
+        val protectUvp = (protectObj?.flag("uvp") ?: false) ||
+            (src.flag("protect_uvp") ?: root.flag("protect_uvp") ?: false)
+        val protectOcp = (protectObj?.flag("ocp") ?: false) ||
+            (src.flag("protect_ocp") ?: root.flag("protect_ocp") ?: false)
 
         val cleanHost = normalizeHost(host).ifBlank { prev.host }
         return WpmPowerTelemetry(
@@ -170,6 +190,11 @@ object WpmPowerParser {
     private fun Map<String, Any?>.flag(key: String): Boolean? = when (val v = this[key]) {
         is Boolean -> v
         is Number -> v.toInt() != 0
+        is String -> when (v.trim().lowercase()) {
+            "1", "true", "on", "yes" -> true
+            "0", "false", "off", "no" -> false
+            else -> null
+        }
         else -> null
     }
 }
@@ -350,6 +375,43 @@ internal object WpmNetworkDiagnostics {
     fun onDiscoverySubnet(ip: String) = ip.startsWith("192.168.4.") &&
         ip.substringAfterLast('.').toIntOrNull() in 1..254
 
+    fun isPrivateLanIpv4(ip: String): Boolean {
+        val parts = ip.split('.')
+        if (parts.size != 4) return false
+        val octets = parts.map { it.toIntOrNull() ?: return false }
+        if (octets.any { it !in 0..255 } || octets[3] !in 1..254) return false
+        return when (octets[0]) {
+            10 -> true
+            192 -> octets[1] == 168
+            172 -> octets[1] in 16..31
+            else -> false
+        }
+    }
+
+    fun buildDiscoveryCandidates(localIp: String, preferredHost: String? = null): List<String> {
+        val preferred = preferredHost?.let(WpmPowerParser::normalizeHost)
+            ?.takeIf { it.isNotBlank() && validHost(it) && it != localIp }
+        val raw = when {
+            onDiscoverySubnet(localIp) -> buildList {
+                if (preferred != null && preferred.startsWith("192.168.4.")) add(preferred)
+                add("192.168.4.1")
+                for (i in 100..107) add("192.168.4.$i")
+            }
+            isPrivateLanIpv4(localIp) -> {
+                val prefix = localIp.substringBeforeLast('.') + "."
+                buildList {
+                    if (preferred != null) add(preferred)
+                    add("wpm-pro.local")
+                    add("wpm.local")
+                    add("${prefix}1")
+                    for (i in 100..107) add("$prefix$i")
+                }
+            }
+            else -> listOfNotNull(preferred)
+        }
+        return raw.filter { it != localIp }.distinct()
+    }
+
     fun validHost(host: String): Boolean {
         val name = host.substringBefore(':')
         if (name.isEmpty() || name.length > 253) return false
@@ -468,6 +530,7 @@ class WpmPowerTransport(
     ) {
         val session = currentCoroutineContext()
         var host = manual
+        var lastFoundHost: String? = null
         var previousRoute: WifiRoute? = null
         var errors = 0
         while (session.isActive) {
@@ -481,8 +544,8 @@ class WpmPowerTransport(
             }
             val issue = when {
                 route == null -> trackerError ?: "未连接 Wi-Fi 或未取得 IPv4 地址，请连接 MC02-RL-XXXX"
-                manual == null && !WpmNetworkDiagnostics.onDiscoverySubnet(route.ip) ->
-                    "Wi-Fi ${route.ip} 不在 192.168.4.x，请连接 MC02-RL-XXXX 或手动输入同网段地址"
+                manual == null && !WpmNetworkDiagnostics.isPrivateLanIpv4(route.ip) ->
+                    "Wi-Fi ${route.ip} 非私有局域网 IPv4，请连接 MC02-RL-XXXX、WPM AP 或实验室内网后重试"
                 else -> null
             }
             if (changed || issue != null) synchronized(stateLock) {
@@ -499,7 +562,11 @@ class WpmPowerTransport(
             }
 
             val target = host
-            val result = if (target == null) discover(route.network) else httpGetState(route.network, target)
+            val result = if (target == null) {
+                discover(route.network, route.ip, lastFoundHost)
+            } else {
+                httpGetState(route.network, target)
+            }
             if (!session.isActive) return
             if (findActiveWifiNetwork(networks, manual) != route) continue
             val sample = result.sample
@@ -507,6 +574,7 @@ class WpmPowerTransport(
                 if (!session.isActive) return
                 if (sample != null) {
                     host = sample.host
+                    lastFoundHost = sample.host
                     errors = 0
                     latestTelemetry = sample.withHistory(latestTelemetry)
                     listener.onWpmStatusChanged(true, "Wi-Fi ${route.ip} · WPM-PRO ${sample.host} 在线 · HTTP GET")
@@ -517,7 +585,11 @@ class WpmPowerTransport(
                         latestTelemetry = latestTelemetry.copy(online = false)
                         listener.onWpmTelemetry(latestTelemetry)
                     }
-                    val label = target ?: ".100–.107 / .1"
+                    val label = target ?: if (WpmNetworkDiagnostics.onDiscoverySubnet(route.ip)) {
+                        ".1 / .100–.107"
+                    } else {
+                        "${route.ip.substringBeforeLast('.')}.x / .local"
+                    }
                     listener.onWpmStatusChanged(true, "Wi-Fi ${route.ip} · $label ${result.error}，自动重试中")
                     if (manual == null && errors >= AUTO_REDISCOVER_THRESHOLD) host = null
                 }
@@ -528,26 +600,72 @@ class WpmPowerTransport(
         }
     }
 
-    private suspend fun discover(network: Network): Probe = coroutineScope {
-        val results = PRIMARY_CANDIDATE_HOSTS.map { host ->
-            async(Dispatchers.IO) { httpGetState(network, host) }
-        }.awaitAll()
-        results.firstOrNull { it.sample != null } ?: run {
-            if (!isActive) return@coroutineScope Probe()
-            val fallback = httpGetState(network, "192.168.4.1")
-            if (fallback.sample != null) fallback
-            else Probe(error = (results + fallback).map { it.error }.distinct().joinToString(" / "))
+    private suspend fun discover(
+        network: Network,
+        localIp: String,
+        preferredHost: String?
+    ): Probe = coroutineScope {
+        val candidates = WpmNetworkDiagnostics.buildDiscoveryCandidates(localIp, preferredHost)
+        if (candidates.isEmpty()) return@coroutineScope Probe(error = "当前网段无可扫描候选地址")
+        val nextIndex = AtomicInteger(0)
+        val errors = Collections.synchronizedList(mutableListOf<String>())
+        val activeConns = ConcurrentHashMap.newKeySet<HttpURLConnection>()
+        val found = CompletableDeferred<Probe>()
+        val workerCount = minOf(DISCOVERY_CONCURRENCY, candidates.size)
+        val workers = (0 until workerCount).map {
+            launch(Dispatchers.IO) {
+                while (isActive && !found.isCompleted) {
+                    val idx = nextIndex.getAndIncrement()
+                    if (idx >= candidates.size) break
+                    val probe = httpGetState(
+                        network = network,
+                        host = candidates[idx],
+                        connectTimeoutMs = DISCOVER_CONNECT_TIMEOUT_MS,
+                        readTimeoutMs = DISCOVER_READ_TIMEOUT_MS,
+                        onConnOpen = { activeConns.add(it) },
+                        onConnClose = { activeConns.remove(it) }
+                    )
+                    if (probe.sample != null) {
+                        found.complete(probe)
+                        return@launch
+                    }
+                    if (probe.error.isNotBlank()) {
+                        errors += probe.error
+                    }
+                }
+            }
         }
+        val finisher = launch {
+            workers.forEach { it.join() }
+            if (!found.isCompleted) {
+                found.complete(Probe(error = errors.distinct().joinToString(" / ")))
+            }
+        }
+        val result = found.await()
+        finisher.cancel()
+        workers.forEach { it.cancel() }
+        // Immediately abort sibling blocking sockets so discovery returns right away on hit.
+        activeConns.forEach { conn -> runCatching { conn.disconnect() } }
+        activeConns.clear()
+        result
     }
 
-    private fun httpGetState(network: Network, host: String): Probe {
+    private fun httpGetState(
+        network: Network,
+        host: String,
+        connectTimeoutMs: Int = POLL_CONNECT_TIMEOUT_MS,
+        readTimeoutMs: Int = POLL_READ_TIMEOUT_MS,
+        onConnOpen: ((HttpURLConnection) -> Unit)? = null,
+        onConnClose: ((HttpURLConnection) -> Unit)? = null
+    ): Probe {
         var conn: HttpURLConnection? = null
         return try {
             val url = URL("http://$host/api/state")
             conn = network.openConnection(url, Proxy.NO_PROXY) as HttpURLConnection
+            onConnOpen?.invoke(conn)
             conn.requestMethod = "GET"
-            conn.connectTimeout = HTTP_TIMEOUT_MS
-            conn.readTimeout = HTTP_TIMEOUT_MS
+            conn.connectTimeout = connectTimeoutMs
+            conn.readTimeout = readTimeoutMs
             conn.useCaches = false
             conn.doInput = true
             conn.doOutput = false
@@ -572,7 +690,10 @@ class WpmPowerTransport(
         } catch (e: Exception) {
             Probe(error = WpmNetworkDiagnostics.error(e))
         } finally {
-            runCatching { conn?.disconnect() }
+            conn?.let {
+                onConnClose?.invoke(it)
+                runCatching { it.disconnect() }
+            }
         }
     }
 
@@ -633,12 +754,15 @@ class WpmPowerTransport(
         (1000.0 / pollHz.coerceIn(0.5, 20.0)).roundToLong().coerceAtLeast(50L)
 
     companion object {
-        private const val DEFAULT_POLL_HZ = 5.0
-        private const val HTTP_TIMEOUT_MS = 900
+        private const val DEFAULT_POLL_HZ = 2.0
+        private const val POLL_CONNECT_TIMEOUT_MS = 1800
+        private const val POLL_READ_TIMEOUT_MS = 2500
+        private const val DISCOVER_CONNECT_TIMEOUT_MS = 1200
+        private const val DISCOVER_READ_TIMEOUT_MS = 2200
+        private const val DISCOVERY_CONCURRENCY = 2
         private const val DISCOVERY_RETRY_MS = 1800L
-        private const val OFFLINE_ERROR_THRESHOLD = 2
-        private const val AUTO_REDISCOVER_THRESHOLD = 3
+        private const val OFFLINE_ERROR_THRESHOLD = 3
+        private const val AUTO_REDISCOVER_THRESHOLD = 5
         private const val MAX_RESPONSE_CHARS = 16384
-        private val PRIMARY_CANDIDATE_HOSTS = (100..107).map { "192.168.4.$it" }
     }
 }

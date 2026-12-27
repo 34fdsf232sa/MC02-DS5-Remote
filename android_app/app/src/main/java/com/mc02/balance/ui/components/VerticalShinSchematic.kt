@@ -4,6 +4,7 @@ import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
@@ -33,6 +34,7 @@ import androidx.compose.ui.unit.sp
 import com.mc02.balance.kinematics.ClosedChainLegPose
 import com.mc02.balance.kinematics.WheelLegKinematics
 import com.mc02.balance.protocol.TelemetryFrame
+import com.mc02.balance.ui.theme.Mc02Dimens
 import com.mc02.balance.ui.theme.Mc02Palette
 import com.mc02.balance.ui.theme.Mc02TextStyles
 import com.mc02.balance.ui.theme.Mc02Theme
@@ -95,18 +97,18 @@ fun VerticalShinSchematic(
         )
     ).toFloat()
 
+    val hairline = Mc02Dimens.hairlineDp()
     Column(
         modifier = modifier.fillMaxWidth(),
         verticalArrangement = Arrangement.spacedBy(0.dp)
     ) {
-        InstrumentViewport(
+        Box(
             modifier = Modifier
                 .fillMaxWidth()
                 .height(206.dp)
-                .clipToBounds(),
-            borderColor = if (liveOverlay) p.matrixLine else p.amber,
-            fiducialColor = if (liveOverlay) p.matrixStrong else p.amber,
-            showGrid = true
+                .background(p.surfaceRaised)
+                .border(hairline, if (liveOverlay) p.matrixLine else p.amber)
+                .clipToBounds()
         ) {
             Canvas(modifier = Modifier.fillMaxSize()) {
                 drawVerticalShinScene(

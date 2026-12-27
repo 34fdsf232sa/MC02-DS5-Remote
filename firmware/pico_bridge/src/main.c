@@ -25,9 +25,22 @@
 #define BRIDGE_UART_ID uart0
 #define BRIDGE_UART_TX_PIN 0
 #define BRIDGE_UART_RX_PIN 1
+#define BRIDGE_SWD_SWCLK_PIN 2
+#define BRIDGE_SWD_SWDIO_PIN 3
 #define BRIDGE_TICK_PERIOD_MS 5
 #define BRIDGE_WIFI_PASSWORD "mc02balance"
 #define UART_IRQ_RING_SIZE 1024u
+#define WIRELESS_CMD_QUEUE_SIZE 8u
+#define WIRELESS_CLI_QUEUE_SIZE 8u
+
+#define PICO_BRIDGE_VER_MAJOR 3
+#define PICO_BRIDGE_VER_MINOR 3
+#define PICO_BRIDGE_VER_PATCH 0
+#define PICO_BRIDGE_PROTO_VER 4
+#ifndef PICO_BRIDGE_GIT_HASH_U32
+#define PICO_BRIDGE_GIT_HASH_U32 0x00000000u
+#endif
+#define PICO_BRIDGE_CAP_FLAGS (DS5_PICO_CAP_CLI_0X05 | DS5_PICO_CAP_PROFILE_0X18)
 
 typedef struct {
   bool bt_connected;
@@ -56,6 +69,21 @@ static bool g_has_mc02_rx = false;
 static uint32_t g_led_test_until_ms = 0;
 static btstack_timer_source_t g_bridge_timer;
 static char g_node_name[24] = "MC02-RL-0000";
+
+// IRQ-guarded wireless -> main-loop queues (eliminates cross-context lwIP/BTstack/UART0 races)
+static volatile bool g_estop_pending = false;
+static ds5_app_cmd_frame_t g_estop_cmd;
+static ds5_app_cmd_frame_t g_app_cmd_q[WIRELESS_CMD_QUEUE_SIZE];
+static volatile uint8_t g_app_cmd_head = 0;
+static volatile uint8_t g_app_cmd_tail = 0;
+static volatile uint8_t g_app_cmd_count = 0;
+static ds5_cli_tx_frame_t g_cli_tx_q[WIRELESS_CLI_QUEUE_SIZE];
+static volatile uint8_t g_cli_tx_head = 0;
+static volatile uint8_t g_cli_tx_tail = 0;
+static volatile uint8_t g_cli_tx_count = 0;
+static volatile bool g_keymap_pending = false;
+static ds5_keymap_frame_t g_keymap_cmd;
+static volatile bool g_hello_pending = false;
 
 // 中断安全单生产者/单消费者 UART0 RX 环形缓冲（防止 RP2350 32B 硬件 FIFO 在 84B 遥测帧下溢出）
 static volatile uint8_t g_uart_rx_ring[UART_IRQ_RING_SIZE];
@@ -106,7 +134,7 @@ static void forward_to_wireless_clients(const uint8_t* data, size_t len, uint32_
 }
 
 static void send_local_ack(uint8_t seq, uint8_t cmd_id, uint8_t status, const int16_t res[4],
-                           uint32_t detail, uint32_t now_ms) {
+                           uint32_t detail, uint32_t reserved, uint32_t now_ms) {
   ds5_ack_frame_t ack;
   memset(&ack, 0, sizeof(ack));
   ack.sof0 = DS5_REMOTE_SOF0;
@@ -119,6 +147,7 @@ static void send_local_ack(uint8_t seq, uint8_t cmd_id, uint8_t status, const in
     for (int i = 0; i < 4; ++i) ack.result_i16[i] = res[i];
   }
   ack.detail_u32 = detail;
+  ack.reserved_u32 = reserved;
   ack.crc16 = ds5_crc16_ccitt((const uint8_t*)&ack, sizeof(ack) - sizeof(uint16_t));
   forward_to_wireless_clients((const uint8_t*)&ack, sizeof(ack), now_ms);
 }
@@ -192,20 +221,58 @@ static void on_wireless_virtual_cmd(const ds5_cmd_frame_t* cmd) {
   restore_interrupts(irq_state);
 }
 
-static void on_wireless_hello(void) { broadcast_bridge_status(now_ms_u32()); }
+static void on_wireless_hello(void) {
+  const uint32_t irq_state = save_and_disable_interrupts();
+  g_hello_pending = true;
+  restore_interrupts(irq_state);
+}
 
 static void on_wireless_keymap_cfg(const ds5_keymap_frame_t* cfg) {
-  const uint32_t now_ms = now_ms_u32();
+  if (cfg == NULL) return;
+  const uint32_t irq_state = save_and_disable_interrupts();
+  g_keymap_cmd = *cfg;
+  g_keymap_pending = true;
+  restore_interrupts(irq_state);
+}
+
+static void on_wireless_cli_tx(const ds5_cli_tx_frame_t* cli) {
+  if (cli == NULL || cli->len > sizeof(cli->data)) return;
+  const uint32_t irq_state = save_and_disable_interrupts();
+  if (g_cli_tx_count < WIRELESS_CLI_QUEUE_SIZE) {
+    g_cli_tx_q[g_cli_tx_head] = *cli;
+    g_cli_tx_head = (uint8_t)((g_cli_tx_head + 1u) % WIRELESS_CLI_QUEUE_SIZE);
+    ++g_cli_tx_count;
+  }
+  restore_interrupts(irq_state);
+}
+
+static void on_wireless_app_cmd(const ds5_app_cmd_frame_t* cmd) {
+  if (cmd == NULL) return;
+  const uint32_t irq_state = save_and_disable_interrupts();
+  if (cmd->cmd_id == DS5_ACT_EMERGENCY_STOP) {
+    // Latch E-stop in its own dedicated slot so a full queue can never drop it.
+    g_estop_cmd = *cmd;
+    g_estop_pending = true;
+  } else if (g_app_cmd_count < WIRELESS_CMD_QUEUE_SIZE) {
+    g_app_cmd_q[g_app_cmd_head] = *cmd;
+    g_app_cmd_head = (uint8_t)((g_app_cmd_head + 1u) % WIRELESS_CMD_QUEUE_SIZE);
+    ++g_app_cmd_count;
+  }
+  restore_interrupts(irq_state);
+}
+
+static void process_keymap_cfg_main(const ds5_keymap_frame_t* cfg, uint32_t now_ms) {
   if (cfg == NULL || cfg->sof0 != DS5_REMOTE_SOF0 || cfg->sof1 != DS5_REMOTE_SOF1 ||
       cfg->msg_type != DS5_MSG_KEYMAP_CFG_UP) {
     send_local_ack(cfg != NULL ? cfg->seq : 0u, DS5_ACT_PICO_GET_KEYMAP, DS5_ACK_ERR_INVALID_ARG,
-                   NULL, 0u, now_ms);
+                   NULL, 0u, 0u, now_ms);
     return;
   }
   const uint16_t calc_crc =
       ds5_crc16_ccitt((const uint8_t*)cfg, sizeof(*cfg) - sizeof(uint16_t));
   if (calc_crc != cfg->crc16) {
-    send_local_ack(cfg->seq, DS5_ACT_PICO_GET_KEYMAP, DS5_ACK_ERR_INVALID_ARG, NULL, 0u, now_ms);
+    send_local_ack(cfg->seq, DS5_ACT_PICO_GET_KEYMAP, DS5_ACK_ERR_INVALID_ARG, NULL, 0u, 0u,
+                   now_ms);
     return;
   }
 
@@ -227,17 +294,24 @@ static void on_wireless_keymap_cfg(const ds5_keymap_frame_t* cfg) {
   const int16_t res[4] = {(int16_t)g_active_keymap.preset_id,
                           (int16_t)g_active_keymap.keymap_hash, (int16_t)persisted, 0};
   send_local_ack(cfg->seq, DS5_ACT_PICO_GET_KEYMAP, DS5_ACK_OK, res,
-                 g_active_keymap.keymap_hash, now_ms);
+                 g_active_keymap.keymap_hash, 0u, now_ms);
 }
 
-static void on_wireless_app_cmd(const ds5_app_cmd_frame_t* cmd) {
+static bool app_cmd_args_all_zero(const ds5_app_cmd_frame_t* cmd) {
+  const uint8_t* raw = (const uint8_t*)cmd;
+  for (size_t i = 5u; i < 26u; ++i) {
+    if (raw[i] != 0u) return false;
+  }
+  return true;
+}
+
+static void process_app_cmd_main(const ds5_app_cmd_frame_t* cmd, uint32_t now_ms) {
   if (cmd == NULL) return;
-  const uint32_t now_ms = now_ms_u32();
 
   // Pico 2 W 本地处理的桥接器与手柄管理指令 (0x20..0x2F)
   if (cmd->cmd_id == DS5_ACT_PICO_RUMBLE_LED_TEST) {
     if (g_active_dev == NULL) {
-      send_local_ack(cmd->seq, cmd->cmd_id, DS5_ACK_ERR_SENSOR_OFFLINE, NULL, 0, now_ms);
+      send_local_ack(cmd->seq, cmd->cmd_id, DS5_ACK_ERR_SENSOR_OFFLINE, NULL, 0u, 0u, now_ms);
       return;
     }
     const uint8_t r = clamp_u8(cmd->arg_i16[0]);
@@ -251,26 +325,26 @@ static void on_wireless_app_cmd(const ds5_app_cmd_frame_t* cmd) {
     if (rumble > 0u && g_active_dev->report_parser.play_dual_rumble) {
       g_active_dev->report_parser.play_dual_rumble(g_active_dev, 0, 300, rumble, rumble);
     }
-    send_local_ack(cmd->seq, cmd->cmd_id, DS5_ACK_OK, cmd->arg_i16, 0, now_ms);
+    send_local_ack(cmd->seq, cmd->cmd_id, DS5_ACK_OK, cmd->arg_i16, 0u, 0u, now_ms);
     return;
   }
 
   if (cmd->cmd_id == DS5_ACT_PICO_LOCK_DS5_MAC) {
     if (cmd->arg_u8 != 0u) {
       if (g_active_dev == NULL) {
-        send_local_ack(cmd->seq, cmd->cmd_id, DS5_ACK_ERR_SENSOR_OFFLINE, NULL, 0, now_ms);
+        send_local_ack(cmd->seq, cmd->cmd_id, DS5_ACK_ERR_SENSOR_OFFLINE, NULL, 0u, 0u, now_ms);
         return;
       }
       uni_bt_allowlist_remove_all();
       uni_bt_allowlist_add_addr(g_active_dev->conn.btaddr);
       uni_bt_allowlist_set_enabled(true);
       const int16_t res[4] = {1, 0, 0, 0};
-      send_local_ack(cmd->seq, cmd->cmd_id, DS5_ACK_OK, res, 1u, now_ms);
+      send_local_ack(cmd->seq, cmd->cmd_id, DS5_ACK_OK, res, 1u, 0u, now_ms);
     } else {
       uni_bt_allowlist_remove_all();
       uni_bt_allowlist_set_enabled(false);
       const int16_t res[4] = {0, 0, 0, 0};
-      send_local_ack(cmd->seq, cmd->cmd_id, DS5_ACK_OK, res, 0u, now_ms);
+      send_local_ack(cmd->seq, cmd->cmd_id, DS5_ACK_OK, res, 0u, 0u, now_ms);
     }
     broadcast_bridge_status(now_ms);
     return;
@@ -281,17 +355,17 @@ static void on_wireless_app_cmd(const ds5_app_cmd_frame_t* cmd) {
     uni_bt_allowlist_set_enabled(false);
     uni_bt_del_keys_unsafe();
     uni_bt_start_scanning_and_autoconnect_unsafe();
-    send_local_ack(cmd->seq, cmd->cmd_id, DS5_ACK_OK, NULL, 0, now_ms);
+    send_local_ack(cmd->seq, cmd->cmd_id, DS5_ACK_OK, NULL, 0u, 0u, now_ms);
     broadcast_bridge_status(now_ms);
     return;
   }
 
   if (cmd->cmd_id == DS5_ACT_PICO_ENTER_BOOTSEL) {
     if (cmd->arg_u8 != 0xB0u) {
-      send_local_ack(cmd->seq, cmd->cmd_id, DS5_ACK_ERR_INVALID_ARG, NULL, 0, now_ms);
+      send_local_ack(cmd->seq, cmd->cmd_id, DS5_ACK_ERR_INVALID_ARG, NULL, 0u, 0u, now_ms);
       return;
     }
-    send_local_ack(cmd->seq, cmd->cmd_id, DS5_ACK_OK, NULL, 0, now_ms);
+    send_local_ack(cmd->seq, cmd->cmd_id, DS5_ACK_OK, NULL, 0u, 0u, now_ms);
     sleep_ms(50);
     reset_usb_boot(0u, 0u);
     return;
@@ -301,7 +375,20 @@ static void on_wireless_app_cmd(const ds5_app_cmd_frame_t* cmd) {
     emit_active_keymap(cmd->seq, now_ms);
     const int16_t res[4] = {(int16_t)g_active_keymap.preset_id,
                             (int16_t)g_active_keymap.keymap_hash, 0, 0};
-    send_local_ack(cmd->seq, cmd->cmd_id, DS5_ACK_OK, res, g_active_keymap.keymap_hash, now_ms);
+    send_local_ack(cmd->seq, cmd->cmd_id, DS5_ACK_OK, res, g_active_keymap.keymap_hash, 0u,
+                   now_ms);
+    return;
+  }
+
+  if (cmd->cmd_id == DS5_ACT_PICO_GET_VERSION) {
+    if (!app_cmd_args_all_zero(cmd)) {
+      send_local_ack(cmd->seq, cmd->cmd_id, DS5_ACK_ERR_INVALID_ARG, NULL, 0u, 0u, now_ms);
+      return;
+    }
+    const int16_t res[4] = {PICO_BRIDGE_VER_MAJOR, PICO_BRIDGE_VER_MINOR, PICO_BRIDGE_VER_PATCH,
+                            PICO_BRIDGE_PROTO_VER};
+    send_local_ack(cmd->seq, cmd->cmd_id, DS5_ACK_OK, res, PICO_BRIDGE_GIT_HASH_U32,
+                   PICO_BRIDGE_CAP_FLAGS, now_ms);
     return;
   }
 
@@ -400,6 +487,13 @@ static void poll_mc02_uart_stream(uint32_t now_ms) {
       } else if (msg_type == DS5_MSG_TELEMETRY_DOWN || msg_type == DS5_MSG_ACK_DOWN ||
                  msg_type == DS5_MSG_CLI_RX_DOWN || msg_type == DS5_MSG_TELEMETRY_EXT_DOWN) {
         forward_to_wireless_clients(g_mc02_stream, expected, now_ms);
+        if (msg_type == DS5_MSG_CLI_RX_DOWN) {
+          ds5_cli_rx_frame_t cli;
+          memcpy(&cli, g_mc02_stream, sizeof(cli));
+          if (cli.len > 0u && cli.len <= sizeof(cli.data)) {
+            wifi_udp_bridge_tcp_cli_send(cli.data, cli.len);
+          }
+        }
       }
 
       mc02_shift_left(expected);
@@ -413,6 +507,84 @@ static void bridge_timer_handler(btstack_timer_source_t* ts) {
   ++tick_count;
 
   poll_mc02_uart_stream(now_ms);
+
+  // Drain wireless queues strictly in main/BTstack context (single UART0 TX writer, E-stop first).
+  bool estop_ready = false;
+  ds5_app_cmd_frame_t estop_tx;
+  {
+    const uint32_t irq_state = save_and_disable_interrupts();
+    if (g_estop_pending) {
+      estop_tx = g_estop_cmd;
+      g_estop_pending = false;
+      estop_ready = true;
+    }
+    restore_interrupts(irq_state);
+  }
+  if (estop_ready) {
+    uart_write_blocking(BRIDGE_UART_ID, (const uint8_t*)&estop_tx, sizeof(estop_tx));
+    ++g_tx_frames;
+  }
+
+  for (;;) {
+    bool has_cmd = false;
+    ds5_app_cmd_frame_t app_cmd;
+    const uint32_t irq_state = save_and_disable_interrupts();
+    if (g_app_cmd_count > 0u) {
+      app_cmd = g_app_cmd_q[g_app_cmd_tail];
+      g_app_cmd_tail = (uint8_t)((g_app_cmd_tail + 1u) % WIRELESS_CMD_QUEUE_SIZE);
+      --g_app_cmd_count;
+      has_cmd = true;
+    }
+    restore_interrupts(irq_state);
+    if (!has_cmd) break;
+    process_app_cmd_main(&app_cmd, now_ms);
+  }
+
+  bool has_keymap = false;
+  ds5_keymap_frame_t km_cmd;
+  {
+    const uint32_t irq_state = save_and_disable_interrupts();
+    if (g_keymap_pending) {
+      km_cmd = g_keymap_cmd;
+      g_keymap_pending = false;
+      has_keymap = true;
+    }
+    restore_interrupts(irq_state);
+  }
+  if (has_keymap) {
+    process_keymap_cfg_main(&km_cmd, now_ms);
+  }
+
+  for (;;) {
+    bool has_cli = false;
+    ds5_cli_tx_frame_t cli_tx;
+    const uint32_t irq_state = save_and_disable_interrupts();
+    if (g_cli_tx_count > 0u) {
+      cli_tx = g_cli_tx_q[g_cli_tx_tail];
+      g_cli_tx_tail = (uint8_t)((g_cli_tx_tail + 1u) % WIRELESS_CLI_QUEUE_SIZE);
+      --g_cli_tx_count;
+      has_cli = true;
+    }
+    restore_interrupts(irq_state);
+    if (!has_cli) break;
+    if (cli_tx.len <= sizeof(cli_tx.data)) {
+      uart_write_blocking(BRIDGE_UART_ID, (const uint8_t*)&cli_tx, sizeof(cli_tx));
+      ++g_tx_frames;
+    }
+  }
+
+  bool has_hello = false;
+  {
+    const uint32_t irq_state = save_and_disable_interrupts();
+    if (g_hello_pending) {
+      g_hello_pending = false;
+      has_hello = true;
+    }
+    restore_interrupts(irq_state);
+  }
+  if (has_hello) {
+    broadcast_bridge_status(now_ms);
+  }
 
   // 每 10 ms (100 Hz) 发送一帧 0x01 手柄控制帧至 DM-MC02
   if ((tick_count % 2u) == 0u) {
@@ -462,7 +634,7 @@ static void bridge_init(int argc, const char** argv) {
 
 static void bridge_on_init_complete(void) {
   ble_gatt_bridge_init(g_node_name, &on_wireless_app_cmd, &on_wireless_keymap_cfg,
-                       &on_wireless_virtual_cmd);
+                       &on_wireless_virtual_cmd, &on_wireless_cli_tx);
   uni_bt_start_scanning_and_autoconnect_unsafe();
   cyw43_arch_gpio_put(CYW43_WL_GPIO_LED_PIN, 0);
 
@@ -582,6 +754,14 @@ int main(void) {
   stdio_init_all();
   init_unique_node_name();
 
+  // Keep future PIO SWD pins (GP2/GP3) Hi-Z input with pulls disabled so Horco DAPLink never contends.
+  gpio_init(BRIDGE_SWD_SWCLK_PIN);
+  gpio_set_dir(BRIDGE_SWD_SWCLK_PIN, GPIO_IN);
+  gpio_disable_pulls(BRIDGE_SWD_SWCLK_PIN);
+  gpio_init(BRIDGE_SWD_SWDIO_PIN);
+  gpio_set_dir(BRIDGE_SWD_SWDIO_PIN, GPIO_IN);
+  gpio_disable_pulls(BRIDGE_SWD_SWDIO_PIN);
+
   uart_init(BRIDGE_UART_ID, DS5_REMOTE_BAUDRATE);
   gpio_set_function(BRIDGE_UART_TX_PIN, GPIO_FUNC_UART);
   gpio_set_function(BRIDGE_UART_RX_PIN, GPIO_FUNC_UART);
@@ -597,7 +777,8 @@ int main(void) {
   cyw43_arch_gpio_put(CYW43_WL_GPIO_LED_PIN, 1);
 
   wifi_udp_bridge_init(g_node_name, BRIDGE_WIFI_PASSWORD, &on_wireless_app_cmd,
-                       &on_wireless_hello, &on_wireless_keymap_cfg, &on_wireless_virtual_cmd);
+                       &on_wireless_hello, &on_wireless_keymap_cfg, &on_wireless_virtual_cmd,
+                       &on_wireless_cli_tx);
 
   uni_platform_set_custom(get_bridge_platform());
   uni_init(0, NULL);

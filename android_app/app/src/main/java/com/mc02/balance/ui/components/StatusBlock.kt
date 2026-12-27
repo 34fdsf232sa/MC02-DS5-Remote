@@ -12,6 +12,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.luminance
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -91,6 +92,12 @@ fun StatusBlock(
     }
 }
 
+private fun autoInkOn(fill: Color, danger: Color): Color = when {
+    fill == danger -> Color.White
+    fill.luminance() > 0.18f -> Color.Black
+    else -> Color.White
+}
+
 @Composable
 fun LinkStatusBlock(
     kind: LinkKind,
@@ -110,29 +117,35 @@ fun LinkStatusBlock(
             text = text,
             fillColor = Color.Transparent,
             textColor = p.ink3,
-            borderColor = p.matrixStrong,
+            borderColor = p.matrixLine,
             modifier = modifier
         )
-        LinkKind.UDP -> StatusBlock(
-            text = text,
-            fillColor = if (stale) p.amber else p.mint,
-            textColor = Color.Black,
-            striped = stale,
-            showDot = !stale,
-            modifier = modifier
-        )
-        LinkKind.BLE -> StatusBlock(
-            text = text,
-            fillColor = if (stale) p.amber else p.magenta,
-            textColor = Color.Black,
-            striped = stale,
-            showDot = !stale,
-            modifier = modifier
-        )
+        LinkKind.UDP -> {
+            val fill = if (stale) p.amber else p.mint
+            StatusBlock(
+                text = text,
+                fillColor = fill,
+                textColor = autoInkOn(fill, p.danger),
+                striped = stale,
+                showDot = !stale,
+                modifier = modifier
+            )
+        }
+        LinkKind.BLE -> {
+            val fill = if (stale) p.amber else p.magenta
+            StatusBlock(
+                text = text,
+                fillColor = fill,
+                textColor = autoInkOn(fill, p.danger),
+                striped = stale,
+                showDot = !stale,
+                modifier = modifier
+            )
+        }
         LinkKind.SIM -> StatusBlock(
             text = text,
             fillColor = p.amber,
-            textColor = Color.Black,
+            textColor = autoInkOn(p.amber, p.danger),
             showDot = true,
             modifier = modifier
         )
@@ -155,32 +168,32 @@ fun MachineStateBlock(
         StateKind.ARMED -> StatusBlock(
             text = "ARMED",
             fillColor = p.amber,
-            textColor = Color.Black,
+            textColor = autoInkOn(p.amber, p.danger),
             modifier = modifier
         )
         StateKind.SOFT -> StatusBlock(
             text = "SOFT",
             fillColor = p.mint,
-            textColor = Color.Black,
+            textColor = autoInkOn(p.mint, p.danger),
             striped = false,
             modifier = modifier
         )
         StateKind.ACTIVE -> StatusBlock(
             text = "ACTIVE",
             fillColor = p.mint,
-            textColor = Color.Black,
+            textColor = autoInkOn(p.mint, p.danger),
             modifier = modifier
         )
         StateKind.RECOVERY -> StatusBlock(
             text = "RECOV",
             fillColor = p.amber,
-            textColor = Color.Black,
+            textColor = autoInkOn(p.amber, p.danger),
             modifier = modifier
         )
         StateKind.FAULT -> StatusBlock(
             text = "FAULT",
             fillColor = p.danger,
-            textColor = Color.Black,
+            textColor = Color.White,
             modifier = modifier
         )
     }

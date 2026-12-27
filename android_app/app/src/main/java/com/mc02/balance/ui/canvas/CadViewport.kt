@@ -604,9 +604,9 @@ private class Scene(private val assets: AssetManager) : GLSurfaceView.Renderer {
         if (lastDaylight == daylight) return
         lastDaylight = daylight
         if (daylight) {
-            glClearColor(0.957f, 0.965f, 0.976f, 1f) // PAPER #F4F6F9
+            glClearColor(0.953f, 0.953f, 0.941f, 1f) // PAPER #F3F3F0
         } else {
-            glClearColor(0.039f, 0.047f, 0.063f, 1f) // VOID #0A0C10
+            glClearColor(0.067f, 0.071f, 0.086f, 1f) // VOID #111216
         }
     }
 
@@ -770,12 +770,12 @@ private class Scene(private val assets: AssetManager) : GLSurfaceView.Renderer {
     private fun drawGroundGrid(daylight: Boolean) {
         glBindBuffer(GL_ARRAY_BUFFER, gridVbo)
         glVertexAttribPointer(0, 3, GL_FLOAT, false, 0, 0)
-        if (daylight) glUniform3f(colorUniform, 0.78f, 0.82f, 0.88f)
-        else glUniform3f(colorUniform, 0.13f, 0.17f, 0.23f)
+        if (daylight) glUniform3f(colorUniform, 0.84f, 0.84f, 0.82f)
+        else glUniform3f(colorUniform, 0.14f, 0.16f, 0.19f)
         glDrawArrays(GL_LINES, 0, gridMinorCount)
 
-        if (daylight) glUniform3f(colorUniform, 0.54f, 0.61f, 0.71f)
-        else glUniform3f(colorUniform, 0.26f, 0.33f, 0.44f)
+        if (daylight) glUniform3f(colorUniform, 0.70f, 0.70f, 0.67f)
+        else glUniform3f(colorUniform, 0.24f, 0.27f, 0.32f)
         glDrawArrays(GL_LINES, gridMinorCount, gridMajorCount)
     }
 

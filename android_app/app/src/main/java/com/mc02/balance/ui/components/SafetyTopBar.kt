@@ -1,26 +1,26 @@
 package com.mc02.balance.ui.components
 
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
-import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.WindowInsetsSides
-import androidx.compose.foundation.layout.fillMaxHeight
-import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.only
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.safeDrawing
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.layout.windowInsetsPadding
-import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material3.HorizontalDivider
@@ -34,19 +34,17 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.luminance
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
-import androidx.compose.ui.semantics.role
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
-import androidx.compose.ui.unit.min
 import androidx.compose.ui.unit.sp
 import com.mc02.balance.protocol.BridgeProtocol
 import com.mc02.balance.protocol.StandupPhase
@@ -58,10 +56,10 @@ import com.mc02.balance.viewmodel.BalanceUiState
 import kotlinx.coroutines.delay
 
 /**
- * Persistent MATRIX // VOID Safety & Live Telemetry TopBar.
- * - Portrait (`compact = false`): 8-column x 2-row 48.dp matrix (cols 1..6 telemetry, cols 7..8 96.dp ISO-13850 E-STOP).
- * - Landscape (`compact = true`): single 48.dp matrix row with right-pinned E-STOP clear of gesture edges.
- * - Bottom 4.dp [HeartbeatTickStrip] marches 1 tick unit per incoming frame and freezes if stale (>500 ms).
+ * Calm Swiss/Braun single-row instrument top bar (56.dp portrait / 50.dp compact landscape):
+ * - Left: quiet live link dot + concise label + hairline divider + concise machine state.
+ * - Right: outlined 手柄 button + authoritative solid vermilion 急停 (1-tap 3-burst).
+ * - Bottom: sleek 2.dp [HeartbeatTickStrip], plus conditional fault and dismissible ACK strips.
  */
 @Composable
 fun SafetyTopBar(
@@ -76,12 +74,20 @@ fun SafetyTopBar(
     val t = state.telemetry
     val hasFault = t.rlMode == 3 || t.rlFault != 0
 
-    val linkKind = when {
-        !state.linkConnected -> LinkKind.OFFLINE
-        state.linkMode == LinkMode.WIFI_UDP -> LinkKind.UDP
-        state.linkMode == LinkMode.BLE_GATT -> LinkKind.BLE
-        state.linkMode == LinkMode.DEMO_SIM -> LinkKind.SIM
-        else -> LinkKind.OFFLINE
+    val linkDotColor = when {
+        !state.linkConnected -> p.ink3
+        state.isTelemetryStale -> p.amber
+        state.linkMode == LinkMode.WIFI_UDP -> p.mint
+        state.linkMode == LinkMode.BLE_GATT -> p.magenta
+        state.linkMode == LinkMode.DEMO_SIM -> p.amber
+        else -> p.ink3
+    }
+    val linkLabel = when {
+        !state.linkConnected -> "离线"
+        state.linkMode == LinkMode.WIFI_UDP -> if (state.isTelemetryStale) "UDP 中断" else "UDP ${state.telemetryHz}Hz"
+        state.linkMode == LinkMode.BLE_GATT -> if (state.isTelemetryStale) "BLE 中断" else "BLE ${state.telemetryHz}Hz"
+        state.linkMode == LinkMode.DEMO_SIM -> "SIM ${state.telemetryHz}Hz"
+        else -> "离线"
     }
 
     val stateKind = when {
@@ -92,12 +98,16 @@ fun SafetyTopBar(
         t.isArmed -> StateKind.ARMED
         else -> StateKind.LOCKED
     }
+    val (stateLabel, stateDotColor, stateTextColor) = when (stateKind) {
+        StateKind.LOCKED -> Triple("LOCKED", p.ink3, p.ink2)
+        StateKind.ARMED -> Triple("ARMED", p.amber, p.amberInk)
+        StateKind.SOFT -> Triple("SOFT", p.mint, p.mintInk)
+        StateKind.ACTIVE -> Triple("ACTIVE", p.mint, p.mintInk)
+        StateKind.RECOVERY -> Triple("RECOV", p.amber, p.amberInk)
+        StateKind.FAULT -> Triple("FAULT", p.danger, p.danger)
+    }
 
-    val uptimeSec = (t.uptimeMs / 1000L).coerceAtLeast(0L)
-    val upHh = (uptimeSec / 3600L).coerceAtMost(99L)
-    val upMm = (uptimeSec % 3600L) / 60L
-    val upSs = uptimeSec % 60L
-    val uptimeStr = "%02d:%02d:%02d".format(upHh, upMm, upSs)
+    val barHeight = if (compact) 50.dp else 56.dp
 
     Column(
         modifier = Modifier
@@ -106,182 +116,83 @@ fun SafetyTopBar(
             .statusBarsPadding()
             .windowInsetsPadding(WindowInsets.safeDrawing.only(WindowInsetsSides.Horizontal))
     ) {
-        if (compact) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .height(barHeight)
+                .padding(start = 16.dp, end = 12.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(10.dp)
+        ) {
             Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .height(48.dp)
+                modifier = Modifier.weight(1f),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
             ) {
                 Row(
-                    modifier = Modifier
-                        .weight(6f)
-                        .fillMaxHeight()
-                        .exposedMatrix(cols = 6, rows = 1, lineColor = p.matrixLine),
-                    verticalAlignment = Alignment.CenterVertically
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp)
                 ) {
-                    PadLaunchCell(
-                        onClick = onOpenVirtualPad,
-                        modifier = Modifier
-                            .weight(1f)
-                            .fillMaxHeight()
-                    )
                     Box(
                         modifier = Modifier
-                            .weight(1f)
-                            .fillMaxHeight()
-                            .padding(horizontal = 4.dp),
-                        contentAlignment = Alignment.Center
-                    ) {
-                        LinkStatusBlock(kind = linkKind, hz = state.telemetryHz, stale = state.isTelemetryStale)
-                    }
-                    Box(
-                        modifier = Modifier
-                            .weight(1f)
-                            .fillMaxHeight()
-                            .padding(horizontal = 4.dp),
-                        contentAlignment = Alignment.Center
-                    ) {
-                        MachineStateBlock(kind = stateKind)
-                    }
-                    LoopDwtCell(
-                        loopHz = t.loopHz,
-                        inferLastUs = t.inferLastUs,
-                        modifier = Modifier
-                            .weight(1f)
-                            .fillMaxHeight()
+                            .size(6.dp)
+                            .background(linkDotColor)
                     )
-                    TorqueThermalCell(
-                        torqueScalePct = t.torqueScalePct,
-                        maxMotorTempC = t.maxMotorTempC,
-                        modifier = Modifier
-                            .weight(1f)
-                            .fillMaxHeight()
-                    )
-                    CounterCell(
-                        rxCount = state.rxTelemetryCount,
-                        uptimeStr = uptimeStr,
-                        modifier = Modifier
-                            .weight(1f)
-                            .fillMaxHeight()
+                    Text(
+                        text = linkLabel,
+                        color = if (state.linkConnected) p.ink else p.ink3,
+                        style = Mc02TextStyles.metricCompact.copy(fontSize = 11.5.sp),
+                        maxLines = 1,
+                        softWrap = false
                     )
                 }
 
                 Box(
                     modifier = Modifier
-                        .size(width = 1.dp, height = 48.dp)
+                        .width(hairline)
+                        .height(14.dp)
                         .background(p.matrixLine)
                 )
 
-                EmergencyStopKey(
-                    onClick = onEmergencyStop,
-                    compact = true,
-                    modifier = Modifier
-                        .weight(2f)
-                        .fillMaxHeight()
-                )
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(5.dp)
+                ) {
+                    if (stateKind != StateKind.LOCKED) {
+                        Box(
+                            modifier = Modifier
+                                .size(6.dp)
+                                .background(stateDotColor)
+                        )
+                    }
+                    Text(
+                        text = stateLabel,
+                        color = stateTextColor,
+                        style = Mc02TextStyles.metricCompact.copy(fontSize = 11.sp, letterSpacing = 0.5.sp),
+                        maxLines = 1,
+                        softWrap = false,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                }
             }
-        } else {
-            Row(
+
+            PadLaunchCell(onClick = onOpenVirtualPad)
+
+            EmergencyStopKey(
+                onClick = onEmergencyStop,
+                compact = compact,
                 modifier = Modifier
-                    .fillMaxWidth()
-                    .height(96.dp)
-            ) {
-                Column(
-                    modifier = Modifier
-                        .weight(6f)
-                        .fillMaxHeight()
-                        .exposedMatrix(cols = 3, rows = 2, lineColor = p.matrixLine)
-                ) {
-                    // Row 1: Virtual pad | Link | Counter
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .height(48.dp),
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        PadLaunchCell(
-                            onClick = onOpenVirtualPad,
-                            modifier = Modifier
-                                .weight(1f)
-                                .fillMaxHeight()
-                        )
-                        Box(
-                            modifier = Modifier
-                                .weight(1f)
-                                .fillMaxHeight()
-                                .padding(horizontal = 4.dp),
-                            contentAlignment = Alignment.Center
-                        ) {
-                            LinkStatusBlock(kind = linkKind, hz = state.telemetryHz, stale = state.isTelemetryStale)
-                        }
-                        CounterCell(
-                            rxCount = state.rxTelemetryCount,
-                            uptimeStr = uptimeStr,
-                            modifier = Modifier
-                                .weight(1f)
-                                .fillMaxHeight()
-                        )
-                    }
-
-                    // Row 2: State | Loop·DWT | Torque·Thermal
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .height(48.dp),
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        Box(
-                            modifier = Modifier
-                                .weight(1f)
-                                .fillMaxHeight()
-                                .padding(horizontal = 4.dp),
-                            contentAlignment = Alignment.Center
-                        ) {
-                            MachineStateBlock(kind = stateKind)
-                        }
-                        LoopDwtCell(
-                            loopHz = t.loopHz,
-                            inferLastUs = t.inferLastUs,
-                            modifier = Modifier
-                                .weight(1f)
-                                .fillMaxHeight()
-                        )
-                        TorqueThermalCell(
-                            torqueScalePct = t.torqueScalePct,
-                            maxMotorTempC = t.maxMotorTempC,
-                            modifier = Modifier
-                                .weight(1f)
-                                .fillMaxHeight()
-                        )
-                    }
-                }
-
-                Box(
-                    modifier = Modifier
-                        .size(width = 1.dp, height = 96.dp)
-                        .background(p.matrixLine)
-                )
-
-                EmergencyStopKey(
-                    onClick = onEmergencyStop,
-                    compact = false,
-                    modifier = Modifier
-                        .weight(2f)
-                        .fillMaxHeight()
-                )
-            }
+                    .widthIn(min = 72.dp)
+                    .height(if (compact) 36.dp else 40.dp)
+            )
         }
 
-        HorizontalDivider(thickness = hairline, color = p.matrixLine)
-
-        // 4.dp telemetry heartbeat tick strip
         HeartbeatTickStrip(
             rxCount = state.rxTelemetryCount,
             isLive = state.linkConnected,
             isStale = state.isTelemetryStale
         )
 
-        // Conditional Fault Strip (36.dp red fill, black ink)
         if (t.rlFault != 0) {
             FaultStrip(
                 faultCode = t.rlFault,
@@ -289,7 +200,6 @@ fun SafetyTopBar(
             )
         }
 
-        // Conditional Dismissible ACK Strip (44.dp knockout fill)
         if (state.ackBannerVisible && state.lastAckBanner.isNotBlank()) {
             AckStrip(
                 success = state.lastAckSuccess,
@@ -303,128 +213,35 @@ fun SafetyTopBar(
 
 @Composable
 private fun PadLaunchCell(onClick: () -> Unit, modifier: Modifier = Modifier) {
+    val p = Mc02Theme.palette
     val context = LocalContext.current
     val view = LocalView.current
     val haptics = LocalHapticFeedback.current
     Box(
-        modifier.background(Mc02Theme.palette.cobalt)
+        modifier = modifier
+            .heightIn(min = 40.dp)
+            .background(p.surface)
+            .border(1.dp, p.matrixLine)
             .semantics { contentDescription = "虚拟手柄 PAD" }
             .clickable(role = Role.Button) {
                 Mc02Haptics.tap(context, view, haptics)
                 onClick()
-            },
+            }
+            .padding(horizontal = 12.dp),
         contentAlignment = Alignment.Center
     ) {
-        Column(horizontalAlignment = Alignment.CenterHorizontally) {
-            Text("虚拟手柄", color = Color.White, fontSize = 12.sp, lineHeight = 15.sp, maxLines = 1)
-            Text("PAD", color = Color.White, style = Mc02TextStyles.metricCompact, fontSize = 12.sp)
-        }
-    }
-}
-
-@Composable
-private fun CounterCell(
-    rxCount: Long,
-    uptimeStr: String,
-    modifier: Modifier = Modifier
-) {
-    val p = Mc02Theme.palette
-    Column(
-        modifier = modifier.padding(horizontal = 6.dp, vertical = 4.dp),
-        verticalArrangement = Arrangement.Center
-    ) {
         Text(
-            text = "RX %06d".format(rxCount.coerceAtMost(999999L)),
+            text = "手柄",
             color = p.ink,
-            style = Mc02TextStyles.metricCompact.copy(fontSize = 10.5.sp),
+            style = Mc02TextStyles.labelUi.copy(fontSize = 12.5.sp),
             maxLines = 1,
             softWrap = false
-        )
-        Text(
-            text = "UP $uptimeStr",
-            color = p.ink3,
-            style = Mc02TextStyles.microLabel.copy(fontSize = 9.5.sp, letterSpacing = 0.2.sp),
-            maxLines = 1,
-            softWrap = false,
-            modifier = Modifier.padding(top = 2.dp)
-        )
-    }
-}
-
-@Composable
-private fun LoopDwtCell(
-    loopHz: Int,
-    inferLastUs: Int,
-    modifier: Modifier = Modifier
-) {
-    val p = Mc02Theme.palette
-    Column(
-        modifier = modifier.padding(horizontal = 6.dp, vertical = 4.dp),
-        verticalArrangement = Arrangement.Center
-    ) {
-        Text(
-            text = "LOOP %3dHz".format(loopHz.coerceIn(0, 999)),
-            color = if (loopHz >= 450) p.mintInk else p.amberInk,
-            style = Mc02TextStyles.metricCompact.copy(fontSize = 10.5.sp),
-            maxLines = 1,
-            softWrap = false
-        )
-        Text(
-            text = "DWT %4dµs".format(inferLastUs.coerceIn(0, 9999)),
-            color = p.ink2,
-            style = Mc02TextStyles.microLabel.copy(fontSize = 10.sp, letterSpacing = 0.2.sp),
-            maxLines = 1,
-            softWrap = false,
-            modifier = Modifier.padding(top = 2.dp)
-        )
-    }
-}
-
-@Composable
-private fun TorqueThermalCell(
-    torqueScalePct: Int,
-    maxMotorTempC: Int,
-    modifier: Modifier = Modifier
-) {
-    val p = Mc02Theme.palette
-    val tempCritical = maxMotorTempC >= 70
-    val tempWarn = maxMotorTempC >= 55
-
-    Column(
-        modifier = modifier
-            .background(if (tempCritical) p.danger else Color.Transparent)
-            .padding(horizontal = 6.dp, vertical = 4.dp),
-        verticalArrangement = Arrangement.Center
-    ) {
-        Text(
-            text = "TQ %3d%%".format(torqueScalePct.coerceIn(0, 100)),
-            color = when {
-                tempCritical -> Color.Black
-                torqueScalePct <= 40 -> p.amberInk
-                else -> p.ink
-            },
-            style = Mc02TextStyles.metricCompact.copy(fontSize = 10.5.sp),
-            maxLines = 1,
-            softWrap = false
-        )
-        Text(
-            text = "%2d°C".format(maxMotorTempC.coerceIn(0, 199)),
-            color = when {
-                tempCritical -> Color.Black
-                tempWarn -> p.amberInk
-                else -> p.ink2
-            },
-            style = Mc02TextStyles.metricCompact.copy(fontSize = 10.5.sp),
-            maxLines = 1,
-            softWrap = false,
-            modifier = Modifier.padding(top = 2.dp)
         )
     }
 }
 
 /**
- * Sole circular element in the entire app (ISO-13850 E-STOP):
- * Square yellow plate (`estopPlate`) + circular red actuator (`danger`) + 1-tap 3-burst dispatch.
+ * Authoritative solid vermilion E-STOP button with crisp white ink and 1-tap 3-burst dispatch.
  */
 @Composable
 fun EmergencyStopKey(
@@ -446,9 +263,9 @@ fun EmergencyStopKey(
         }
     }
 
-    BoxWithConstraints(
+    Box(
         modifier = modifier
-            .background(if (flashActive) Color.White else p.estopPlate)
+            .background(if (flashActive) p.ink else p.danger)
             .clickable(
                 interactionSource = interactionSource,
                 indication = null,
@@ -460,75 +277,21 @@ fun EmergencyStopKey(
                 flashActive = true
                 Mc02Haptics.danger(context, view, haptics)
             }
-            .semantics { contentDescription = "急停 E-STOP" },
+            .semantics { contentDescription = "急停 E-STOP" }
+            .padding(horizontal = if (compact) 12.dp else 16.dp),
         contentAlignment = Alignment.Center
     ) {
-        if (compact) {
-            Row(
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(5.dp),
-                modifier = Modifier.padding(horizontal = 6.dp)
-            ) {
-                Box(
-                    modifier = Modifier
-                        .size(28.dp)
-                        .clip(CircleShape)
-                        .background(p.danger),
-                    contentAlignment = Alignment.Center
-                ) {
-                    Text(
-                        text = "STOP",
-                        color = Color.White,
-                        style = Mc02TextStyles.microLabel.copy(
-                            fontSize = 8.sp,
-                            fontWeight = FontWeight.Bold,
-                            letterSpacing = 0.2.sp
-                        ),
-                        maxLines = 1
-                    )
-                }
-                Text(
-                    text = "急停",
-                    color = Color.Black,
-                    style = Mc02TextStyles.titlePanel.copy(fontWeight = FontWeight.ExtraBold),
-                    maxLines = 1
-                )
-            }
-        } else {
-            val circleDiameter = (min(maxWidth, maxHeight) * 0.72f).coerceIn(56.dp, 72.dp)
-            Box(
-                modifier = Modifier
-                    .size(circleDiameter)
-                    .clip(CircleShape)
-                    .background(p.danger),
-                contentAlignment = Alignment.Center
-            ) {
-                Column(
-                    horizontalAlignment = Alignment.CenterHorizontally,
-                    verticalArrangement = Arrangement.spacedBy(1.dp)
-                ) {
-                    Text(
-                        text = "急停",
-                        color = Color.White,
-                        style = Mc02TextStyles.titlePanel.copy(
-                            fontSize = 14.sp,
-                            fontWeight = FontWeight.ExtraBold
-                        ),
-                        maxLines = 1
-                    )
-                    Text(
-                        text = "E-STOP",
-                        color = Color.White,
-                        style = Mc02TextStyles.microLabel.copy(
-                            fontSize = 8.5.sp,
-                            fontWeight = FontWeight.Bold,
-                            letterSpacing = 0.6.sp
-                        ),
-                        maxLines = 1
-                    )
-                }
-            }
-        }
+        Text(
+            text = "急停",
+            color = if (flashActive) p.surface else Color.White,
+            style = Mc02TextStyles.keyLabel.copy(
+                fontSize = if (compact) 13.sp else 14.sp,
+                fontWeight = FontWeight.Bold,
+                letterSpacing = 1.sp
+            ),
+            maxLines = 1,
+            softWrap = false
+        )
     }
 }
 
@@ -539,41 +302,38 @@ private fun FaultStrip(
 ) {
     val p = Mc02Theme.palette
     val hairline = Mc02Dimens.hairlineDp()
-    val context = LocalContext.current
-    val view = LocalView.current
-    val haptics = LocalHapticFeedback.current
     Column(modifier = Modifier.fillMaxWidth()) {
         Row(
             modifier = Modifier
                 .fillMaxWidth()
                 .height(36.dp)
                 .background(p.danger)
-                .padding(horizontal = 12.dp),
+                .padding(horizontal = 16.dp),
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(8.dp)
         ) {
             Box(
                 modifier = Modifier
-                    .size(8.dp)
-                    .background(Color.Black)
+                    .size(6.dp)
+                    .background(Color.White)
             )
             Text(
                 text = "FAULT #$faultCode",
-                color = Color.Black,
+                color = Color.White,
                 style = Mc02TextStyles.metricCompact.copy(fontWeight = FontWeight.Bold),
                 maxLines = 1,
                 softWrap = false
             )
             Text(
                 text = faultMessage,
-                color = Color.Black,
+                color = Color.White,
                 style = Mc02TextStyles.bodyUi.copy(fontWeight = FontWeight.Bold),
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis,
                 modifier = Modifier.weight(1f)
             )
         }
-        HorizontalDivider(thickness = hairline, color = p.matrixStrong)
+        HorizontalDivider(thickness = hairline, color = p.matrixLine)
     }
 }
 
@@ -589,25 +349,28 @@ private fun AckStrip(
     val context = LocalContext.current
     val view = LocalView.current
     val haptics = LocalHapticFeedback.current
+    val badgeFill = if (success) p.mint else p.amber
+    val badgeInk = if (badgeFill.luminance() > 0.18f) Color.Black else Color.White
+
     Column(modifier = Modifier.fillMaxWidth()) {
         Row(
             modifier = Modifier
                 .fillMaxWidth()
-                .height(44.dp)
-                .background(p.knockout)
-                .padding(start = 10.dp),
+                .heightIn(min = 42.dp)
+                .background(p.surfaceRaised)
+                .padding(start = 16.dp, top = 4.dp, bottom = 4.dp),
             verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(6.dp)
+            horizontalArrangement = Arrangement.spacedBy(8.dp)
         ) {
             StatusBlock(
                 text = if (success) "OK" else "WARN",
-                fillColor = if (success) p.mint else p.amber,
-                textColor = Color.Black
+                fillColor = badgeFill,
+                textColor = badgeInk
             )
             if (timestamp.isNotBlank()) {
                 Text(
                     text = timestamp,
-                    color = p.onKnockout.copy(alpha = 0.7f),
+                    color = p.ink3,
                     style = Mc02TextStyles.microLabel,
                     maxLines = 1,
                     softWrap = false
@@ -615,15 +378,15 @@ private fun AckStrip(
             }
             Text(
                 text = message,
-                color = p.onKnockout,
-                style = Mc02TextStyles.bodyUi.copy(fontSize = 12.sp, lineHeight = 15.sp),
+                color = p.ink,
+                style = Mc02TextStyles.bodyUi.copy(fontSize = 12.sp, lineHeight = 16.sp),
                 maxLines = 2,
                 overflow = TextOverflow.Ellipsis,
                 modifier = Modifier.weight(1f)
             )
             Box(
                 modifier = Modifier
-                    .size(48.dp, 44.dp)
+                    .size(44.dp, 40.dp)
                     .clickable(role = Role.Button, onClick = {
                         Mc02Haptics.tap(context, view, haptics)
                         onDismiss()
@@ -634,8 +397,8 @@ private fun AckStrip(
                 Icon(
                     imageVector = Icons.Filled.Close,
                     contentDescription = "关闭提示",
-                    tint = p.onKnockout,
-                    modifier = Modifier.size(18.dp)
+                    tint = p.ink2,
+                    modifier = Modifier.size(16.dp)
                 )
             }
         }

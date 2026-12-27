@@ -9,10 +9,11 @@
 #include "lwip/ip4_addr.h"
 #include "lwip/netif.h"
 #include "lwip/pbuf.h"
+#include "lwip/tcp.h"
 #include "lwip/udp.h"
 
 #define WIFI_MAX_SUBSCRIBERS 4
-#define WIFI_SUBSCRIBER_TTL_MS 6000u
+#define WIFI_SUBSCRIBER_TTL_MS 15000u
 
 typedef struct {
   bool active;
@@ -22,11 +23,15 @@ typedef struct {
 } udp_subscriber_t;
 
 static struct udp_pcb* g_udp_pcb = NULL;
+static struct tcp_pcb* g_cli_tcp_listen = NULL;
+static struct tcp_pcb* g_cli_tcp_client = NULL;
+static uint8_t g_cli_tcp_seq = 0;
 static udp_subscriber_t g_subs[WIFI_MAX_SUBSCRIBERS];
 static wifi_virtual_cmd_cb_t g_on_virtual_cmd = NULL;
 static wifi_app_cmd_cb_t g_on_cmd = NULL;
 static wifi_app_hello_cb_t g_on_hello = NULL;
 static wifi_keymap_cfg_cb_t g_on_keymap = NULL;
+static wifi_cli_tx_cb_t g_on_cli_tx = NULL;
 static bool g_ap_up = false;
 
 static dhcp_entry_t g_dhcp_entries[8] = {
@@ -146,19 +151,99 @@ static void on_udp_recv(void* arg, struct udp_pcb* pcb, struct pbuf* p, const ip
     if (g_on_keymap != NULL) {
       g_on_keymap(&cfg);
     }
+  } else if (msg_type == DS5_MSG_CLI_TX_UP) {
+    ds5_cli_tx_frame_t cli;
+    memcpy(&cli, buf, sizeof(cli));
+    if (cli.len > sizeof(cli.data)) {
+      return;
+    }
+    if (addr != NULL) {
+      touch_subscriber(addr, port, now_ms);
+    }
+    if (g_on_cli_tx != NULL) {
+      g_on_cli_tx(&cli);
+    }
   }
+}
+
+static void on_cli_tcp_err(void* arg, err_t err) {
+  (void)arg;
+  (void)err;
+  // lwIP has already freed the PCB when err callback fires.
+  g_cli_tcp_client = NULL;
+}
+
+static err_t on_cli_tcp_recv(void* arg, struct tcp_pcb* tpcb, struct pbuf* p, err_t err) {
+  (void)arg;
+  if (err != ERR_OK || p == NULL) {
+    if (p != NULL) pbuf_free(p);
+    if (g_cli_tcp_client == tpcb) {
+      g_cli_tcp_client = NULL;
+    }
+    tcp_arg(tpcb, NULL);
+    tcp_recv(tpcb, NULL);
+    tcp_err(tpcb, NULL);
+    tcp_close(tpcb);
+    return ERR_OK;
+  }
+
+  tcp_recved(tpcb, p->tot_len);
+  if (g_on_cli_tx != NULL) {
+    uint16_t offset = 0;
+    while (offset < p->tot_len) {
+      ds5_cli_tx_frame_t cli;
+      memset(&cli, 0, sizeof(cli));
+      const uint16_t rem = (uint16_t)(p->tot_len - offset);
+      const uint16_t chunk = rem < sizeof(cli.data) ? rem : (uint16_t)sizeof(cli.data);
+      pbuf_copy_partial(p, cli.data, chunk, offset);
+      cli.sof0 = DS5_REMOTE_SOF0;
+      cli.sof1 = DS5_REMOTE_SOF1;
+      cli.msg_type = DS5_MSG_CLI_TX_UP;
+      cli.seq = g_cli_tcp_seq++;
+      cli.len = (uint8_t)chunk;
+      cli.crc16 = ds5_crc16_ccitt((const uint8_t*)&cli, sizeof(cli) - sizeof(uint16_t));
+      g_on_cli_tx(&cli);
+      offset = (uint16_t)(offset + chunk);
+    }
+  }
+  pbuf_free(p);
+  return ERR_OK;
+}
+
+static err_t on_cli_tcp_accept(void* arg, struct tcp_pcb* newpcb, err_t err) {
+  (void)arg;
+  if (err != ERR_OK || newpcb == NULL) return ERR_VAL;
+  if (g_cli_tcp_client != NULL) {
+    tcp_abort(newpcb);
+    return ERR_ABRT;
+  }
+  g_cli_tcp_client = newpcb;
+  tcp_nagle_disable(newpcb);
+  tcp_arg(newpcb, NULL);
+  tcp_recv(newpcb, on_cli_tcp_recv);
+  tcp_err(newpcb, on_cli_tcp_err);
+  return ERR_OK;
 }
 
 bool wifi_udp_bridge_init(const char* ssid, const char* password, wifi_app_cmd_cb_t on_cmd,
                           wifi_app_hello_cb_t on_hello, wifi_keymap_cfg_cb_t on_keymap,
-                          wifi_virtual_cmd_cb_t on_virtual_cmd) {
+                          wifi_virtual_cmd_cb_t on_virtual_cmd, wifi_cli_tx_cb_t on_cli_tx) {
   memset(g_subs, 0, sizeof(g_subs));
   g_on_cmd = on_cmd;
   g_on_virtual_cmd = on_virtual_cmd;
   g_on_hello = on_hello;
   g_on_keymap = on_keymap;
+  g_on_cli_tx = on_cli_tx;
 
   cyw43_arch_enable_ap_mode(ssid, password, CYW43_AUTH_WPA2_AES_PSK);
+  // Disable CYW43439 power-save to avoid SoftAP stalls & STA-to-STA RTT spikes under BT/BLE/UDP load.
+  // CYW43439 SoftAP keeps ap_isolate=0 by default, allowing STA-to-STA HTTP (phone <-> WPM-PRO-V2).
+#ifdef CYW43_NONE_PM
+  const int pm_err = cyw43_wifi_pm(&cyw43_state, CYW43_NONE_PM);
+#else
+  const int pm_err = cyw43_wifi_pm(
+      &cyw43_state, cyw43_pm_value(CYW43_NO_POWERSAVE_MODE, 200, 1, 1, 10));
+#endif
 
   cyw43_arch_lwip_begin();
   ip4_addr_t ip, mask, gw;
@@ -178,11 +263,28 @@ bool wifi_udp_bridge_init(const char* ssid, const char* password, wifi_app_cmd_c
       udp_recv(g_udp_pcb, on_udp_recv, NULL);
     }
   }
+
+  err_t cli_tcp_err = ERR_MEM;
+  struct tcp_pcb* listen_pcb = tcp_new_ip_type(IPADDR_TYPE_V4);
+  if (listen_pcb != NULL) {
+    cli_tcp_err = tcp_bind(listen_pcb, IP4_ADDR_ANY, DS5_BRIDGE_CLI_TCP_PORT);
+    if (cli_tcp_err == ERR_OK) {
+      g_cli_tcp_listen = tcp_listen_with_backlog(listen_pcb, 1);
+      if (g_cli_tcp_listen != NULL) {
+        tcp_accept(g_cli_tcp_listen, on_cli_tcp_accept);
+      } else {
+        cli_tcp_err = ERR_MEM;
+      }
+    } else {
+      tcp_close(listen_pcb);
+    }
+  }
   cyw43_arch_lwip_end();
 
   g_ap_up = (dhcp_err == ERR_OK) && (g_udp_pcb != NULL) && (bind_err == ERR_OK);
-  printf("[wifi_ap] ssid=%s ip=192.168.4.1:%d dhcp=%d udp=%d\n", ssid, DS5_BRIDGE_UDP_PORT,
-         (int)dhcp_err, (int)bind_err);
+  printf("[wifi_ap] ssid=%s ip=192.168.4.1:%d cli_tcp=%d(%d) pm=%d dhcp=%d udp=%d\n", ssid,
+         DS5_BRIDGE_UDP_PORT, DS5_BRIDGE_CLI_TCP_PORT, (int)cli_tcp_err, pm_err, (int)dhcp_err,
+         (int)bind_err);
   return g_ap_up;
 }
 
@@ -190,6 +292,7 @@ bool wifi_udp_bridge_is_up(void) { return g_ap_up; }
 
 uint8_t wifi_udp_bridge_client_count(uint32_t now_ms) {
   uint8_t count = 0;
+  cyw43_arch_lwip_begin();
   for (int i = 0; i < WIFI_MAX_SUBSCRIBERS; ++i) {
     if (g_subs[i].active) {
       if ((now_ms - g_subs[i].last_seen_ms) <= WIFI_SUBSCRIBER_TTL_MS) {
@@ -199,12 +302,14 @@ uint8_t wifi_udp_bridge_client_count(uint32_t now_ms) {
       }
     }
   }
+  cyw43_arch_lwip_end();
   return count;
 }
 
 void wifi_udp_bridge_broadcast(const uint8_t* data, size_t len, uint32_t now_ms) {
   if (!g_ap_up || g_udp_pcb == NULL || data == NULL || len == 0u) return;
 
+  cyw43_arch_lwip_begin();
   bool any_active = false;
   for (int i = 0; i < WIFI_MAX_SUBSCRIBERS; ++i) {
     if (g_subs[i].active) {
@@ -215,9 +320,11 @@ void wifi_udp_bridge_broadcast(const uint8_t* data, size_t len, uint32_t now_ms)
       }
     }
   }
-  if (!any_active) return;
+  if (!any_active) {
+    cyw43_arch_lwip_end();
+    return;
+  }
 
-  cyw43_arch_lwip_begin();
   for (int i = 0; i < WIFI_MAX_SUBSCRIBERS; ++i) {
     if (!g_subs[i].active) continue;
     struct pbuf* p = pbuf_alloc(PBUF_TRANSPORT, (u16_t)len, PBUF_RAM);
@@ -225,6 +332,17 @@ void wifi_udp_bridge_broadcast(const uint8_t* data, size_t len, uint32_t now_ms)
       memcpy(p->payload, data, len);
       udp_sendto(g_udp_pcb, p, &g_subs[i].addr, g_subs[i].port);
       pbuf_free(p);
+    }
+  }
+  cyw43_arch_lwip_end();
+}
+
+void wifi_udp_bridge_tcp_cli_send(const uint8_t* data, size_t len) {
+  if (!g_ap_up || data == NULL || len == 0u) return;
+  cyw43_arch_lwip_begin();
+  if (g_cli_tcp_client != NULL && tcp_sndbuf(g_cli_tcp_client) >= len) {
+    if (tcp_write(g_cli_tcp_client, data, (u16_t)len, TCP_WRITE_FLAG_COPY) == ERR_OK) {
+      tcp_output(g_cli_tcp_client);
     }
   }
   cyw43_arch_lwip_end();

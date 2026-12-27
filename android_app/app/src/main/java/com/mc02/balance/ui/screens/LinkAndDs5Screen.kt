@@ -330,6 +330,13 @@ private fun WifiAndSimPanel(
                 color = if (state.hasFreshTelemetry && state.telemetry.areHipsOnline) p.ink2 else p.amberInk,
                 style = Mc02TextStyles.bodyUi
             )
+            if (state.picoVersionLabel.isNotBlank()) {
+                Text(
+                    text = "PICO FW: ${state.picoVersionLabel}",
+                    color = p.cobaltInk,
+                    style = Mc02TextStyles.codeTag
+                )
+            }
         }
 
         // 5-cell Bridge Diagnostics Matrix (previously decoded in 0x84 but unrendered)
@@ -405,6 +412,15 @@ private fun WifiAndSimPanel(
                 modifier = Modifier.weight(1f)
             )
         }
+
+        SecondaryKey(
+            text = "查询 Pico 版本 [0x25]",
+            sublabel = if (state.picoVersionLabel.isBlank()) "VERSION & CAPABILITIES" else state.picoVersionLabel,
+            enabled = state.linkConnected,
+            onClick = viewModel::queryPicoVersion,
+            minHeight = Mc02Dimens.MinTouch,
+            modifier = Modifier.fillMaxWidth()
+        )
 
         if (state.linkMode != LinkMode.DISCONNECTED) {
             DangerKey(
@@ -1183,7 +1199,7 @@ private fun WpmPowerPanel(
         index = 6,
         title = "WPM-PRO 无线功率计 (HTTP READ-ONLY)",
         tag = "GET /api/state // READ-ONLY",
-        subtitle = "仅 GET /api/state。BLE 只连接底盘。请让功率计和手机都加入 MC02-RL-XXXX Wi-Fi，提示无互联网时选择保持连接，再自动扫描 .100–.107 和 .1。其他局域网请手动输入功率计地址。",
+        subtitle = "仅 GET /api/state。BLE 只连接底盘。支持 MC02-RL-XXXX SoftAP（.100–.107）、WPM AP 模式（192.168.4.1）以及同网段实验室路由器 Wi-Fi（BLE + 内网并发）；提示无互联网时选择保持连接。",
         accentShardColor = when {
             wpm.hasAnyProtectTrip -> p.danger
             wpm.online -> p.mint
@@ -1255,7 +1271,7 @@ private fun WpmPowerPanel(
             horizontalArrangement = Arrangement.spacedBy(8.dp)
         ) {
             PrimaryKey(
-                text = "自动扫描 192.168.4.x",
+                text = "自动扫描 WPM",
                 sublabel = "AUTO DISCOVER",
                 onClick = viewModel::startWpmAutoDiscover,
                 modifier = Modifier.weight(1f)

@@ -192,7 +192,8 @@ fun RecordingsScreen(
             DiagnosticLogPanel(
                 log = log,
                 state = state,
-                modifier = Modifier.weight(1f)
+                modifier = Modifier.weight(1f),
+                onSendCli = viewModel::sendWirelessCliCommand
             )
         } else {
             LazyColumn(

@@ -4,11 +4,13 @@ import com.mc02.balance.protocol.AckFrame
 import com.mc02.balance.protocol.BridgeProtocol
 import com.mc02.balance.protocol.BridgeStatusFrame
 import com.mc02.balance.protocol.ChassisMode
+import com.mc02.balance.protocol.GroundSafeProfile
 import com.mc02.balance.protocol.KeymapWirePayload
 import com.mc02.balance.protocol.StandupMode
 import com.mc02.balance.protocol.StandupPhase
 import com.mc02.balance.protocol.TelemetryExtFrame
 import com.mc02.balance.protocol.TelemetryFrame
+import com.mc02.balance.protocol.TerminalChunk
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -91,6 +93,16 @@ class DemoSimulatorTransport(
     private var activeKeymapId: Int = 0
     @Volatile
     private var activeKeymapHash: Int = extractKeymapHash(activeKeymapPayload)
+    @Volatile
+    private var activeProfileIdx: Int = 2
+    @Volatile
+    private var configVersion: Long = 1L
+    @Volatile
+    private var buzzerMuted: Boolean = false
+    @Volatile
+    private var buzzerLastTone: Int = 0
+    private val cliRxAccum = StringBuilder()
+    private var cliTxSeq: Int = 0
 
     private val hipOffsets = BridgeProtocol.PRESET_HIP_OFFSETS_RAD.copyOf()
     @Volatile
@@ -515,8 +527,58 @@ class DemoSimulatorTransport(
             return
         }
 
+        if (msgType == BridgeProtocol.MSG_CLI_TX_UP) {
+            if (raw.size != BridgeProtocol.SIZE_CLI_TX_UP) return
+            val wireCrc = ((raw[62].toInt() and 0xFF) or ((raw[63].toInt() and 0xFF) shl 8))
+            val calcCrc = BridgeProtocol.crc16Ccitt(raw, 0, BridgeProtocol.SIZE_CLI_TX_UP - 2)
+            val payloadLen = raw[4].toInt() and 0xFF
+            if (wireCrc != calcCrc || payloadLen > BridgeProtocol.CLI_TX_MAX_CHUNK) return
+            val text = String(raw, 5, payloadLen, Charsets.UTF_8)
+            val linesToReply = mutableListOf<String>()
+            synchronized(cliRxAccum) {
+                for (ch in text) {
+                    if (ch == '\r' || ch == '\n') {
+                        val line = cliRxAccum.toString().trim()
+                        cliRxAccum.setLength(0)
+                        if (line.isNotEmpty()) linesToReply.add(line)
+                    } else if (cliRxAccum.length < 160) {
+                        cliRxAccum.append(ch)
+                    }
+                }
+            }
+            if (linesToReply.isNotEmpty()) {
+                scope.launch {
+                    delay(18L)
+                    for (line in linesToReply) {
+                        val reply = when (line.lowercase()) {
+                            "rl dump" -> {
+                                val prof = GroundSafeProfile.entries.getOrNull(activeProfileIdx)
+                                val pCode = prof?.code ?: "custom"
+                                val defS = (prof?.durationMs ?: 6000) / 1000
+                                val sm = StandupMode.fromId(standupMode).code
+                                "{\"profile\":\"$pCode\",\"profile_default_s\":$defS,\"standup_mode\":\"$sm\",\"rl_mode\":\"${if (armed) "Active" else "Disabled"}\",\"rl_fault\":\"None\",\"last_fault\":\"None\",\"stop_incomplete\":false,\"disable_tx_fails\":0}\r\n"
+                            }
+                            "can stat" -> "FDCAN1: 4xMi Hips OK (0x006) | FDCAN2: 2xM3508 + M2006 ID5 OK\r\n"
+                            "ds5" -> "ds5[uart7]: sim active, proto=4, profile=p$activeProfileIdx\r\n"
+                            "help" -> "sim cmds: rl dump | can stat | ds5 | help\r\n"
+                            else -> "[sim] unknown cmd: $line\r\n"
+                        }
+                        val bytes = reply.toByteArray(Charsets.UTF_8)
+                        var off = 0
+                        while (off < bytes.size) {
+                            val n = minOf(BridgeProtocol.CLI_TX_MAX_CHUNK, bytes.size - off)
+                            listener.onDownlinkFrame(TerminalChunk(cliTxSeq++ and 0xFF, bytes.copyOfRange(off, off + n)))
+                            off += n
+                        }
+                    }
+                }
+            }
+            return
+        }
+
         if (msgType != BridgeProtocol.MSG_APP_CMD_UP || raw.size < BridgeProtocol.SIZE_APP_CMD_UP) return
-        val buf = ByteBuffer.wrap(raw).order(ByteOrder.LITTLE_ENDIAN)
+        val rawCopy = raw.copyOf(BridgeProtocol.SIZE_APP_CMD_UP)
+        val buf = ByteBuffer.wrap(rawCopy).order(ByteOrder.LITTLE_ENDIAN)
         val seq = buf.get(3).toInt() and 0xFF
         val cmdId = buf.get(4).toInt() and 0xFF
         val argU8 = buf.get(5).toInt() and 0xFF
@@ -535,7 +597,7 @@ class DemoSimulatorTransport(
                 echo[63] = ((crc ushr 8) and 0xFF).toByte()
                 listener.onDownlinkFrame(KeymapWirePayload(seq = seq, payload64 = echo))
             }
-            val ack = handleSimulatedCommand(seq, cmdId, argU8, argI16, argF32)
+            val ack = handleSimulatedCommand(seq, cmdId, argU8, argI16, argF32, rawCopy)
             listener.onDownlinkFrame(ack)
         }
     }
@@ -546,7 +608,8 @@ class DemoSimulatorTransport(
         cmdId: Int,
         argU8: Int,
         argI16: IntArray,
-        argF32: FloatArray
+        argF32: FloatArray,
+        raw: ByteArray
     ): AckFrame {
         return when (cmdId) {
             BridgeProtocol.ACT_EMERGENCY_STOP -> {
@@ -694,6 +757,95 @@ class DemoSimulatorTransport(
                     BridgeProtocol.ACK_OK,
                     intArrayOf(activeKeymapId, activeKeymapHash.toShort().toInt(), 0, 0),
                     activeKeymapHash.toLong()
+                )
+            }
+            BridgeProtocol.ACT_CLEAR_HIP_ERROR -> {
+                val tailZero = (6..25).all { raw[it].toInt() == 0 }
+                if (armed || recoveryActive || timedRunEndMs > System.currentTimeMillis()) {
+                    return AckFrame(seq, cmdId, BridgeProtocol.ACK_ERR_ARMED, IntArray(4), 0L)
+                }
+                if (argU8 !in 0..3 || !tailZero) {
+                    return AckFrame(seq, cmdId, BridgeProtocol.ACK_ERR_INVALID_ARG, IntArray(4), 0L)
+                }
+                // Match 289eb3a safety gate: online healthy Xiaomi hips reject MIT 0xFB clear.
+                AckFrame(seq, cmdId, BridgeProtocol.ACK_ERR_UNSUPPORTED, IntArray(4), 0x1501L)
+            }
+            BridgeProtocol.ACT_SET_SAFE_PROFILE -> {
+                val tailZero = (6..25).all { raw[it].toInt() == 0 }
+                if (argU8 !in 0..5 || !tailZero) {
+                    return AckFrame(seq, cmdId, BridgeProtocol.ACK_ERR_INVALID_ARG, IntArray(4), 0L)
+                }
+                if (armed || recoveryActive || timedRunEndMs > System.currentTimeMillis()) {
+                    return AckFrame(seq, cmdId, BridgeProtocol.ACK_ERR_ARMED, IntArray(4), 0L)
+                }
+                val prof = GroundSafeProfile.entries[argU8]
+                activeProfileIdx = argU8
+                standupMode = prof.standupMode.id
+                fullModel = prof.standupMode.isFullVehicle
+                torqueScale = prof.torqueScalePct / 100f
+                configVersion++
+                // Raw profile limits (not multiplied by torque_scale) and tilt cdeg via acos(min_up_z)
+                val (hipCnm, wheelCnm, startCdeg, runCdeg) = when (argU8) {
+                    0 -> intArrayOf(0, 0, 1500, 3000)
+                    1 -> intArrayOf(1000, 150, 1500, 3000)
+                    2 -> intArrayOf(1250, 300, 1995, 3687)
+                    3 -> intArrayOf(1550, 380, 2504, 4000)
+                    4 -> intArrayOf(1800, 416, 3000, 4500)
+                    else -> intArrayOf(1500, 350, 1995, 4000)
+                }
+                val reserved = (startCdeg.toLong() and 0xFFFFL) or ((runCdeg.toLong() and 0xFFFFL) shl 16)
+                AckFrame(
+                    seq = seq,
+                    cmdId = cmdId,
+                    status = BridgeProtocol.ACK_OK,
+                    resultI16 = intArrayOf(activeProfileIdx, standupMode, hipCnm, wheelCnm),
+                    detailU32 = configVersion,
+                    reservedU32 = reserved
+                )
+            }
+            BridgeProtocol.ACT_SET_BUZZER_CFG -> {
+                val tailZero = (8..25).all { raw[it].toInt() == 0 }
+                val toneZero = raw[6].toInt() == 0 && raw[7].toInt() == 0
+                if (argU8 !in BridgeProtocol.BUZZER_OP_QUERY..BridgeProtocol.BUZZER_OP_TEST || !tailZero) {
+                    return AckFrame(seq, cmdId, BridgeProtocol.ACK_ERR_INVALID_ARG, IntArray(4), 0L)
+                }
+                if (argU8 != BridgeProtocol.BUZZER_OP_TEST && !toneZero) {
+                    return AckFrame(seq, cmdId, BridgeProtocol.ACK_ERR_INVALID_ARG, IntArray(4), 0L)
+                }
+                if (argU8 == BridgeProtocol.BUZZER_OP_TEST) {
+                    if (argI16[0] !in 0..15) {
+                        return AckFrame(seq, cmdId, BridgeProtocol.ACK_ERR_INVALID_ARG, IntArray(4), 0L)
+                    }
+                    if (armed || recoveryActive || timedRunEndMs > System.currentTimeMillis()) {
+                        return AckFrame(seq, cmdId, BridgeProtocol.ACK_ERR_ARMED, IntArray(4), 0L)
+                    }
+                    buzzerLastTone = argI16[0]
+                } else if (argU8 == BridgeProtocol.BUZZER_OP_UNMUTE) {
+                    buzzerMuted = false
+                } else if (argU8 == BridgeProtocol.BUZZER_OP_MUTE) {
+                    buzzerMuted = true
+                }
+                AckFrame(
+                    seq = seq,
+                    cmdId = cmdId,
+                    status = BridgeProtocol.ACK_OK,
+                    resultI16 = intArrayOf(if (buzzerMuted) 1 else 0, 0, buzzerLastTone, 1),
+                    detailU32 = 0L,
+                    reservedU32 = 0L
+                )
+            }
+            BridgeProtocol.ACT_PICO_GET_VERSION -> {
+                val allZero = (5..25).all { raw[it].toInt() == 0 }
+                if (!allZero) {
+                    return AckFrame(seq, cmdId, BridgeProtocol.ACK_ERR_INVALID_ARG, IntArray(4), 0L)
+                }
+                AckFrame(
+                    seq = seq,
+                    cmdId = cmdId,
+                    status = BridgeProtocol.ACK_OK,
+                    resultI16 = intArrayOf(3, 3, 0, 4),
+                    detailU32 = 0x00C0FFEEL,
+                    reservedU32 = BridgeProtocol.PICO_CAP_CLI_0X05 or BridgeProtocol.PICO_CAP_PROFILE_0X18
                 )
             }
             else -> AckFrame(seq, cmdId, BridgeProtocol.ACK_ERR_UNSUPPORTED, IntArray(4), 0L)

@@ -146,18 +146,22 @@ fun HeartbeatTickStrip(
     modifier: Modifier = Modifier
 ) {
     val p = Mc02Theme.palette
-    val tickOn = if (isLive && !isStale) p.ink else p.ink3
+    val tickOn = when {
+        !isLive -> p.matrixLine
+        isStale -> p.amber
+        else -> p.ink2
+    }
     val tickOff = p.surface
 
     Canvas(
         modifier = modifier
             .fillMaxWidth()
-            .height(Mc02Dimens.TickStrip)
+            .height(2.dp)
     ) {
         drawRect(tickOff)
-        val toothW = 4.dp.toPx().coerceAtLeast(2f)
-        val period = toothW * 2f
-        val phase = if (isLive) (((rxCount % 1024L).toFloat() * 1.5f) % period) else 0f
+        val toothW = 6.dp.toPx().coerceAtLeast(3f)
+        val period = toothW * 2.5f
+        val phase = if (isLive && !isStale) (((rxCount % 1024L).toFloat() * 1.5f) % period) else 0f
         var x = -phase - period
         while (x < size.width) {
             val left = x.coerceAtLeast(0f)
@@ -171,7 +175,6 @@ fun HeartbeatTickStrip(
             }
             x += period
         }
-        // Bottom 1px matrix rule
         drawLine(p.matrixLine, Offset(0f, size.height - 0.5f), Offset(size.width, size.height - 0.5f), 1f)
     }
 }

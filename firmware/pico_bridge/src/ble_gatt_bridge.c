@@ -43,6 +43,7 @@ static uint16_t g_tx_cccd_handle = 0;
 static ble_virtual_cmd_cb_t g_on_virtual_cmd = NULL;
 static ble_app_cmd_cb_t g_on_cmd = NULL;
 static ble_keymap_cfg_cb_t g_on_keymap = NULL;
+static ble_cli_tx_cb_t g_on_cli_tx = NULL;
 
 static btstack_packet_callback_registration_t g_hci_cb_reg;
 static btstack_context_callback_registration_t g_notify_cb_reg;
@@ -110,7 +111,8 @@ static void ble_feed_rx_bytes(const uint8_t* data, uint16_t len) {
       const uint8_t msg_type = g_rx_stream[2];
       const size_t expected = ds5_expected_frame_size(msg_type);
       if ((msg_type != DS5_MSG_APP_CMD_UP && msg_type != DS5_MSG_APP_HELLO &&
-           msg_type != DS5_MSG_KEYMAP_CFG_UP && msg_type != DS5_MSG_CMD_UP) ||
+           msg_type != DS5_MSG_KEYMAP_CFG_UP && msg_type != DS5_MSG_CMD_UP &&
+           msg_type != DS5_MSG_CLI_TX_UP) ||
           expected == 0u || expected > sizeof(g_rx_stream)) {
         rx_resync_from(1u);
         continue;
@@ -137,6 +139,12 @@ static void ble_feed_rx_bytes(const uint8_t* data, uint16_t len) {
         ds5_keymap_frame_t cfg;
         memcpy(&cfg, g_rx_stream, sizeof(cfg));
         g_on_keymap(&cfg);
+      } else if (msg_type == DS5_MSG_CLI_TX_UP && g_on_cli_tx != NULL) {
+        ds5_cli_tx_frame_t cli;
+        memcpy(&cli, g_rx_stream, sizeof(cli));
+        if (cli.len <= sizeof(cli.data)) {
+          g_on_cli_tx(&cli);
+        }
       }
       rx_shift_left(expected);
     }
@@ -287,10 +295,12 @@ static void ble_hci_packet_handler(uint8_t packet_type, uint16_t channel, uint8_
 
 void ble_gatt_bridge_init(const char* device_name, ble_app_cmd_cb_t on_cmd,
                           ble_keymap_cfg_cb_t on_keymap,
-                          ble_virtual_cmd_cb_t on_virtual_cmd) {
+                          ble_virtual_cmd_cb_t on_virtual_cmd,
+                          ble_cli_tx_cb_t on_cli_tx) {
   g_on_cmd = on_cmd;
   g_on_virtual_cmd = on_virtual_cmd;
   g_on_keymap = on_keymap;
+  g_on_cli_tx = on_cli_tx;
   const size_t name_len = strlen(device_name);
 
   // 1) 运行时构建 ATT 数据库（GAP + GATT + Nordic UART Service）

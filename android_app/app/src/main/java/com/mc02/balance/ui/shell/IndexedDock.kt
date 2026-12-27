@@ -32,13 +32,12 @@ import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.role
 import androidx.compose.ui.semantics.selected
 import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
-import com.mc02.balance.ui.components.CalibrationTicks
 import com.mc02.balance.ui.components.Mc02Haptics
 import com.mc02.balance.ui.components.PixelNumeral
 import com.mc02.balance.ui.components.PressInvertIndication
-import com.mc02.balance.ui.components.exposedMatrix
 import com.mc02.balance.ui.theme.Mc02Dimens
 import com.mc02.balance.ui.theme.Mc02TextStyles
 import com.mc02.balance.ui.theme.Mc02Theme
@@ -59,9 +58,8 @@ val NAV_TABS: List<NavTab> = listOf(
 )
 
 /**
- * Portrait 6-column bottom navigation dock with 4.dp [CalibrationTicks] ruler on top,
- * 5x7 dot-matrix [PixelNumeral] indices (3.dp cell = 21.dp height), and CJK labels.
- * Active cell fills solid cobalt with lime pixel numerals and white label.
+ * Calm Swiss/Braun 6-column bottom navigation dock:
+ * single top hairline divider, 2.dp monochrome active indicator bar, and 5x7 dot-matrix indices.
  */
 @Composable
 fun IndexedDock(
@@ -83,17 +81,10 @@ fun IndexedDock(
             .navigationBarsPadding()
     ) {
         HorizontalDivider(thickness = hairline, color = p.matrixLine)
-        CalibrationTicks(
-            segments = tabs.size,
-            activeIndex = currentTab,
-            activeColor = p.cobalt
-        )
-        HorizontalDivider(thickness = hairline, color = p.matrixLine)
         Row(
             modifier = Modifier
                 .fillMaxWidth()
-                .height(64.dp)
-                .exposedMatrix(cols = tabs.size, rows = 1, lineColor = p.matrixLine),
+                .height(60.dp),
             verticalAlignment = Alignment.CenterVertically
         ) {
             tabs.forEachIndexed { idx, tab ->
@@ -103,7 +94,6 @@ fun IndexedDock(
                     modifier = Modifier
                         .weight(1f)
                         .fillMaxHeight()
-                        .background(if (isSelected) p.cobalt else Color.Transparent)
                         .semantics {
                             role = Role.Tab
                             selected = isSelected
@@ -116,23 +106,38 @@ fun IndexedDock(
                                 Mc02Haptics.tap(context, view, haptics)
                                 onSelect(idx)
                             }
-                        )
-                        .padding(vertical = 6.dp),
-                    horizontalAlignment = Alignment.CenterHorizontally,
-                    verticalArrangement = Arrangement.Center
+                        ),
+                    horizontalAlignment = Alignment.CenterHorizontally
                 ) {
-                    PixelNumeral(
-                        text = tab.index,
-                        cell = 3.dp,
-                        color = if (isSelected) p.lime else p.ink3
+                    Box(
+                        modifier = Modifier
+                            .fillMaxWidth(0.55f)
+                            .height(2.dp)
+                            .background(if (isSelected) p.ink else Color.Transparent)
                     )
-                    Text(
-                        text = tab.label,
-                        color = if (isSelected) Color.White else p.ink2,
-                        style = Mc02TextStyles.labelUi.copy(fontSize = 11.sp),
-                        maxLines = 1,
-                        modifier = Modifier.padding(top = 5.dp)
-                    )
+                    Column(
+                        modifier = Modifier
+                            .weight(1f)
+                            .padding(vertical = 4.dp),
+                        horizontalAlignment = Alignment.CenterHorizontally,
+                        verticalArrangement = Arrangement.Center
+                    ) {
+                        PixelNumeral(
+                            text = tab.index,
+                            cell = 2.5.dp,
+                            color = if (isSelected) p.ink else p.ink3
+                        )
+                        Text(
+                            text = tab.label,
+                            color = if (isSelected) p.ink else p.ink2,
+                            style = Mc02TextStyles.labelUi.copy(
+                                fontSize = 11.sp,
+                                fontWeight = if (isSelected) FontWeight.Bold else FontWeight.Normal
+                            ),
+                            maxLines = 1,
+                            modifier = Modifier.padding(top = 4.dp)
+                        )
+                    }
                 }
             }
         }
@@ -184,7 +189,6 @@ fun IndexedNavRail(
                             Modifier.fillMaxHeight()
                         }
                     )
-                    .exposedMatrix(cols = 1, rows = tabs.size, lineColor = p.matrixLine)
             ) {
                 tabs.forEachIndexed { idx, tab ->
                     val isSelected = currentTab == idx
@@ -194,7 +198,6 @@ fun IndexedNavRail(
                             .fillMaxWidth()
                             .height(tabHeight)
                             .heightIn(min = minTabHeight)
-                            .background(if (isSelected) p.cobalt else Color.Transparent)
                             .semantics {
                                 role = Role.Tab
                                 selected = isSelected
@@ -212,9 +215,9 @@ fun IndexedNavRail(
                     ) {
                         Box(
                             modifier = Modifier
-                                .width(Mc02Dimens.ActiveBar)
+                                .width(2.dp)
                                 .fillMaxHeight()
-                                .background(if (isSelected) p.lime else Color.Transparent)
+                                .background(if (isSelected) p.ink else Color.Transparent)
                         )
                         Column(
                             modifier = Modifier
@@ -226,19 +229,22 @@ fun IndexedNavRail(
                             PixelNumeral(
                                 text = tab.index,
                                 cell = 2.5.dp,
-                                color = if (isSelected) p.lime else p.ink3
+                                color = if (isSelected) p.ink else p.ink3
                             )
                             Text(
                                 text = tab.label,
-                                color = if (isSelected) Color.White else p.ink2,
-                                style = Mc02TextStyles.labelUi.copy(fontSize = 11.sp),
+                                color = if (isSelected) p.ink else p.ink2,
+                                style = Mc02TextStyles.labelUi.copy(
+                                    fontSize = 11.sp,
+                                    fontWeight = if (isSelected) FontWeight.Bold else FontWeight.Normal
+                                ),
                                 maxLines = 1,
                                 modifier = Modifier.padding(top = 4.dp)
                             )
                             if (showEnLabel) {
                                 Text(
                                     text = tab.enLabel,
-                                    color = if (isSelected) Color.White.copy(alpha = 0.78f) else p.ink3,
+                                    color = if (isSelected) p.ink2 else p.ink3,
                                     style = Mc02TextStyles.microLabel.copy(fontSize = 8.5.sp),
                                     maxLines = 1,
                                     modifier = Modifier.padding(top = 1.dp)

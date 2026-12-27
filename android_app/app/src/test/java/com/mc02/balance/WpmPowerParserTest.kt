@@ -82,7 +82,70 @@ class WpmPowerParserTest {
         assertNull(WpmPowerParser.parseStateJson("192.168.4.100", """{"output_on":true}"""))
         assertNull(WpmPowerParser.parseStateJson("192.168.4.100", """{"voltage_v":"24.0","output_on":true}"""))
         assertNull(WpmPowerParser.parseStateJson("192.168.4.100", """{"voltage_v":24.0}"""))
-        assertNull(WpmPowerParser.parseStateJson("192.168.4.100", """{"voltage_v":24.0,"output_on":1}"""))
+        assertNull(WpmPowerParser.parseStateJson("192.168.4.100", """{"voltage_v":24.0,"output_on":"maybe"}"""))
+    }
+
+    @Test
+    fun parsesApProvisionModeFallbackIntegerAndStringOutputOnAndEnvelopes() {
+        val apMode = WpmPowerParser.parseStateJson(
+            "192.168.4.1",
+            """{"voltage_v":24.8,"current_a":2.0,"output_on":1,"mode":"ap_provision"}"""
+        )!!
+        assertEquals("ap_provision", apMode.wifiMode)
+        assertTrue(apMode.outputOn)
+        assertEquals(49.6f, apMode.powerW, 1e-3f)
+
+        val offInt = WpmPowerParser.parseStateJson(
+            "192.168.4.1",
+            """{"voltage_v":24.5,"output_on":0,"wifi_mode":"sta","mode":"ap_provision"}"""
+        )!!
+        assertFalse(offInt.outputOn)
+        assertEquals("sta", offInt.wifiMode)
+
+        val onStr = WpmPowerParser.parseStateJson(
+            "192.168.4.100",
+            """{"state":{"voltage_v":25.0,"current_a":3.0,"output_on":"true","mode":"sta"},"uptime_ms":5000}"""
+        )!!
+        assertTrue(onStr.outputOn)
+        assertEquals(75.0f, onStr.powerW, 1e-3f)
+        assertEquals("sta", onStr.wifiMode)
+        assertEquals(5000L, onStr.uptimeMs)
+
+        val dataWrapped = WpmPowerParser.parseStateJson(
+            "192.168.4.100",
+            """{"data":{"voltage_v":24.0,"current_a":1.5,"output_on":"off","mode":"ap_provision"}}"""
+        )!!
+        assertFalse(dataWrapped.outputOn)
+        assertEquals(36.0f, dataWrapped.powerW, 1e-3f)
+        assertEquals("ap_provision", dataWrapped.wifiMode)
+    }
+
+    @Test
+    fun buildsPrivateLanDiscoveryCandidatesWithoutSelfIp() {
+        assertTrue(WpmNetworkDiagnostics.isPrivateLanIpv4("192.168.4.102"))
+        assertTrue(WpmNetworkDiagnostics.isPrivateLanIpv4("10.10.0.5"))
+        assertTrue(WpmNetworkDiagnostics.isPrivateLanIpv4("172.16.1.20"))
+        assertTrue(WpmNetworkDiagnostics.isPrivateLanIpv4("172.31.255.254"))
+        assertFalse(WpmNetworkDiagnostics.isPrivateLanIpv4("172.32.0.1"))
+        assertFalse(WpmNetworkDiagnostics.isPrivateLanIpv4("8.8.8.8"))
+        assertFalse(WpmNetworkDiagnostics.isPrivateLanIpv4("192.168.4.255"))
+
+        val softAp = WpmNetworkDiagnostics.buildDiscoveryCandidates("192.168.4.102", "192.168.4.105")
+        assertFalse(softAp.contains("192.168.4.102"))
+        assertEquals("192.168.4.105", softAp[0])
+        assertEquals("192.168.4.1", softAp[1])
+        assertTrue(softAp.contains("192.168.4.100"))
+        assertTrue(softAp.contains("192.168.4.107"))
+        assertEquals(softAp.size, softAp.distinct().size)
+
+        val labLan = WpmNetworkDiagnostics.buildDiscoveryCandidates("192.168.1.55", "192.168.1.88")
+        assertFalse(labLan.contains("192.168.1.55"))
+        assertEquals("192.168.1.88", labLan[0])
+        assertTrue(labLan.contains("wpm-pro.local"))
+        assertTrue(labLan.contains("wpm.local"))
+        assertTrue(labLan.contains("192.168.1.1"))
+        assertTrue(labLan.contains("192.168.1.100"))
+        assertTrue(labLan.contains("192.168.1.107"))
     }
 
     @Test

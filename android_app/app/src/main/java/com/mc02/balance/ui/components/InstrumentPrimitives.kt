@@ -430,21 +430,18 @@ fun SegmentedKeyChip(
     val context = LocalContext.current
     val view = LocalView.current
     val haptics = LocalHapticFeedback.current
-    val selBg = accent ?: p.cobalt
-    val bg = if (selected) selBg else p.surfaceRaised
+    val selBg = accent ?: p.knockout
+    val bg = if (selected) selBg else p.surface
     val border = if (selected) selBg else p.matrixLine
-    val brightSelected = selected && selBg.luminance() > 0.35f
     val fg = when {
         !selected -> p.ink2
-        brightSelected -> Color.Black
+        accent == null -> p.onKnockout
+        selBg == p.danger -> Color.White
+        selBg.luminance() > 0.18f -> Color.Black
         else -> Color.White
     }
-    val headSelectedColor = if (brightSelected) Color.Black else p.lime
-    val barColor = topBarColor ?: if (selected) {
-        if (brightSelected) Color.Black else p.lime
-    } else {
-        Color.Transparent
-    }
+    val headSelectedColor = fg.copy(alpha = 0.72f)
+    val barColor = topBarColor ?: Color.Transparent
 
     Box(
         modifier = modifier
@@ -456,7 +453,7 @@ fun SegmentedKeyChip(
                     drawRect(
                         color = barColor,
                         topLeft = Offset.Zero,
-                        size = Size(size.width, Mc02Dimens.ActiveBar.toPx())
+                        size = Size(size.width, 2.dp.toPx())
                     )
                 }
             }
@@ -464,8 +461,7 @@ fun SegmentedKeyChip(
                 Mc02Haptics.toggle(context, view, haptics)
                 onClick()
             })
-            .padding(top = Mc02Dimens.ActiveBar)
-            .padding(horizontal = 6.dp, vertical = 6.dp),
+            .padding(horizontal = 8.dp, vertical = 6.dp),
         contentAlignment = Alignment.Center
     ) {
         val spaceAt = label.indexOf(' ')

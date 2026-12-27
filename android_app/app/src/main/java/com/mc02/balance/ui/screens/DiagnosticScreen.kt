@@ -3,15 +3,20 @@ package com.mc02.balance.ui.screens
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
+import androidx.compose.foundation.text.BasicTextField
+import androidx.compose.foundation.text.KeyboardActions
+import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Text
@@ -27,6 +32,8 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.SolidColor
+import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.unit.dp
 import com.mc02.balance.ui.components.MatrixCell
 import com.mc02.balance.ui.components.ModuleIndexBand
@@ -62,7 +69,8 @@ private fun formatEventBody(line: String): String =
 fun DiagnosticLogPanel(
     log: DiagnosticLog,
     state: BalanceUiState,
-    modifier: Modifier = Modifier
+    modifier: Modifier = Modifier,
+    onSendCli: ((String) -> Unit)? = null
 ) {
     val p = Mc02Theme.palette
     val hairline = Mc02Dimens.hairlineDp()
@@ -70,6 +78,7 @@ fun DiagnosticLogPanel(
     var snapshot by remember(log) { mutableStateOf(log.snapshot()) }
     var paused by rememberSaveable { mutableStateOf(false) }
     var filter by rememberSaveable { mutableIntStateOf(0) }
+    var cliInput by rememberSaveable { mutableStateOf("") }
     val scroll = rememberLazyListState()
 
     LaunchedEffect(log, paused) {
@@ -172,6 +181,79 @@ fun DiagnosticLogPanel(
                 enabled = paused,
                 modifier = Modifier.weight(1f)
             )
+        }
+
+        if (onSendCli != null) {
+            HorizontalDivider(thickness = hairline, color = p.matrixLine)
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .background(p.surface)
+                    .padding(horizontal = Mc02Dimens.ContentInset, vertical = 8.dp),
+                verticalArrangement = Arrangement.spacedBy(6.dp)
+            ) {
+                val submitCli = {
+                    val cmd = cliInput.trim()
+                    if (cmd.isNotEmpty() && state.linkConnected) {
+                        onSendCli(cmd)
+                        cliInput = ""
+                    }
+                }
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Box(
+                        modifier = Modifier
+                            .weight(1f)
+                            .heightIn(min = 42.dp)
+                            .background(p.surfaceRaised)
+                            .border(hairline, p.matrixStrong)
+                            .padding(horizontal = 10.dp, vertical = 8.dp),
+                        contentAlignment = Alignment.CenterStart
+                    ) {
+                        if (cliInput.isEmpty()) {
+                            Text(
+                                text = "无线 CLI [0x05]，例如 rl dump",
+                                style = Mc02TextStyles.codeTag,
+                                color = p.ink3
+                            )
+                        }
+                        BasicTextField(
+                            value = cliInput,
+                            onValueChange = { cliInput = it },
+                            singleLine = true,
+                            enabled = state.linkConnected,
+                            textStyle = Mc02TextStyles.codeTag.copy(color = p.ink),
+                            cursorBrush = SolidColor(p.cobalt),
+                            keyboardOptions = KeyboardOptions(imeAction = ImeAction.Send),
+                            keyboardActions = KeyboardActions(onSend = { submitCli() }),
+                            modifier = Modifier.fillMaxWidth()
+                        )
+                    }
+                    SecondaryKey(
+                        text = "发送",
+                        enabled = state.linkConnected && cliInput.isNotBlank(),
+                        onClick = submitCli,
+                        minHeight = 42.dp
+                    )
+                }
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    listOf("rl dump", "can stat", "ds5").forEach { quickCmd ->
+                        SegmentedKeyChip(
+                            label = quickCmd,
+                            selected = false,
+                            onClick = { if (state.linkConnected) onSendCli(quickCmd) },
+                            minHeight = 36.dp,
+                            modifier = Modifier.weight(1f)
+                        )
+                    }
+                }
+            }
         }
 
         Row(modifier = Modifier.fillMaxWidth()) {
