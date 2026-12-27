@@ -640,6 +640,33 @@ class BridgeProtocolAndKinematicsTest {
             detailU32 = 0x1501L
         )
         assertTrue(clearBlockedMsg, clearBlockedMsg.contains("0x1501") && clearBlockedMsg.contains("在线且健康"))
+
+        // Verify 0x14 rejection detail bit decoding, level gate & Sector 7 Flash persistence ACK formatting
+        val notStatHipXy = BridgeProtocol.formatMeasuredZeroRejectReason(BridgeProtocol.ACK_ERR_NOT_STATIONARY, 0x11L)
+        assertTrue(notStatHipXy, notStatHipXy.contains("髋关节抖动") && notStatHipXy.contains("机身俯仰/横滚超限") && notStatHipXy.contains("0x11"))
+        val notStatSkewGyroZ = BridgeProtocol.formatMeasuredZeroRejectReason(BridgeProtocol.ACK_ERR_NOT_STATIONARY, 0x0EL)
+        assertTrue(notStatSkewGyroZ, notStatSkewGyroZ.contains("四髋采样时间差过大") && notStatSkewGyroZ.contains("机体角速度超限") && notStatSkewGyroZ.contains("机身Z倾角超限"))
+        assertTrue(BridgeProtocol.isVerticalShinLevelOk(floatArrayOf(0.04908f, 0.02555f, 0.99847f)))
+        assertFalse(BridgeProtocol.isVerticalShinLevelOk(floatArrayOf(0.095f, 0f, 0.9955f)))
+        assertFalse(BridgeProtocol.isVerticalShinLevelOk(floatArrayOf(0f, 0f, 0.990f)))
+        val imuOffline = BridgeProtocol.formatMeasuredZeroRejectReason(BridgeProtocol.ACK_ERR_SENSOR_OFFLINE, 0x10L)
+        assertTrue(imuOffline, imuOffline.contains("IMU 离线") && imuOffline.contains("0x10"))
+        val persistedMsg = BridgeProtocol.formatCommandAckMessage(
+            cmdId = BridgeProtocol.ACT_ZERO_HIPS_MEASURED,
+            status = BridgeProtocol.ACK_OK,
+            resultI16 = intArrayOf(-1524, 4071, -109, -38),
+            detailU32 = 0L,
+            reservedU32 = BridgeProtocol.ZERO_MEASURED_RES_PERSISTED_OK
+        )
+        assertTrue(persistedMsg, persistedMsg.contains("Sector 7 Flash") && persistedMsg.contains("持久化"))
+        val flashErrMsg = BridgeProtocol.formatCommandAckMessage(
+            cmdId = BridgeProtocol.ACT_ZERO_HIPS_MEASURED,
+            status = BridgeProtocol.ACK_OK,
+            resultI16 = intArrayOf(-1524, 4071, -109, -38),
+            detailU32 = 0L,
+            reservedU32 = BridgeProtocol.ZERO_MEASURED_RES_PERSIST_ERR
+        )
+        assertTrue(flashErrMsg, flashErrMsg.contains("写入失败") && flashErrMsg.contains("RAM"))
         assertEquals("设置失能髋关节轮询租约", BridgeProtocol.actionLabel(BridgeProtocol.ACT_SET_IDLE_HIP_POLL))
 
         // Verify ACK wire decode and formatted status messages

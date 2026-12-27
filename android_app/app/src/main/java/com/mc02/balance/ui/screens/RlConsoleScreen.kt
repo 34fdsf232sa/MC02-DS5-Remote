@@ -472,7 +472,14 @@ fun RlConsoleScreen(
                 tag = "0x14 // 0x0D // BENCH 0x0F·0x0A",
                 onDismiss = { activeSheet = RlSubSheet.NONE }
             ) {
-                VerticalCalibrationPanel(state = state, viewModel = viewModel)
+                VerticalCalibrationPanel(
+                    state = state,
+                    viewModel = viewModel,
+                    onOpenStandupGuide = {
+                        activeSheet = RlSubSheet.NONE
+                        viewModel.openStandupGuide()
+                    }
+                )
                 TimedRunPanel(
                     onStartTimedRun = { durationMs -> viewModel.startTetheredTimedRun(durationMs) }
                 )
@@ -662,7 +669,8 @@ private fun AccordionToggleHeader(
 @Composable
 private fun VerticalCalibrationPanel(
     state: BalanceUiState,
-    viewModel: BalanceViewModel
+    viewModel: BalanceViewModel,
+    onOpenStandupGuide: () -> Unit
 ) {
     val p = Mc02Theme.palette
     val t = state.telemetry
@@ -671,11 +679,11 @@ private fun VerticalCalibrationPanel(
     Panel(
         index = 1,
         title = "小腿垂直标定",
-        tag = "0x14 // RAM",
+        tag = "0x14 // RAM + FLASH",
         subtitle = "保持底盘完全失能、松开 L1。在硬质水平地面正放车身，让机腹导轮和两个主轮同时贴地，用直角尺将左右膝轴到轮轴连线对齐垂线。"
     ) {
         Text(
-            "模型参考角约为前髋 +0.724 rad、后髋 +1.188 rad。保持同一姿态写入 RAM，重启后需核对零偏。",
+            "模型参考角约为前髋 +0.724 rad、后髋 +1.188 rad。写入后执行 RAM + Flash Sector 7 持久化（断电保留），旧固件仅写 RAM。",
             color = p.ink2,
             style = Mc02TextStyles.bodyUi
         )
@@ -714,7 +722,7 @@ private fun VerticalCalibrationPanel(
             modifier = Modifier.fillMaxWidth()
         )
         HoldToConfirmKey(
-            text = "垂直标定写入 RAM",
+            text = "垂直标定写入零偏",
             sublabel = "保持垂直姿态，长按提交",
             durationMs = 1200,
             enabled = state.isDisarmedForFloorZero && !state.measuredZeroPending,
@@ -726,10 +734,43 @@ private fun VerticalCalibrationPanel(
                 modifier = Modifier
                     .fillMaxWidth()
                     .background(p.surfaceRaised)
-                    .border(1.dp, p.amber)
+                    .border(1.dp, if (state.measuredZeroSucceeded) p.mint else p.amber)
                     .padding(horizontal = 10.dp, vertical = 8.dp)
             ) {
                 Text(state.measuredZeroMessage, color = p.ink, style = Mc02TextStyles.bodyUi)
+            }
+        }
+        if (state.measuredZeroSucceeded) {
+            val foldL = if (freshHips) 0.325f - (t.qHipRad[0] - t.qHipRad[1]) / 2f else Float.NaN
+            val foldR = if (freshHips) 0.325f - (t.qHipRad[2] - t.qHipRad[3]) / 2f else Float.NaN
+            val foldReady = freshHips && foldL in 0.45f..0.86f && foldR in 0.45f..0.86f
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .background(p.surfaceRaised)
+                    .border(1.dp, if (foldReady) p.mint else p.matrixLine)
+                    .padding(horizontal = 10.dp, vertical = 8.dp),
+                verticalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                Text(
+                    text = if (freshHips) {
+                        String.format(
+                            Locale.ROOT,
+                            "下一步：推回双轮收腿至 [0.45, 0.86] · 当前 L %.2f / R %.2f",
+                            foldL, foldR
+                        )
+                    } else {
+                        "下一步：推回双轮收腿至折叠窗口 [0.45, 0.86]，再进入起身预检"
+                    },
+                    color = if (foldReady) p.mintInk else p.amberInk,
+                    style = Mc02TextStyles.bodyUi
+                )
+                PrimaryKey(
+                    text = if (foldReady) "收腿到位 · 打开起身准备引导 [0x17]" else "收腿后打开起身准备引导 [0x17]",
+                    ledColor = if (foldReady) p.mint else p.amber,
+                    onClick = onOpenStandupGuide,
+                    modifier = Modifier.fillMaxWidth()
+                )
             }
         }
     }

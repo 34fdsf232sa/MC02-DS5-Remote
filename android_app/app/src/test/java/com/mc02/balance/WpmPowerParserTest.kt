@@ -149,6 +149,39 @@ class WpmPowerParserTest {
     }
 
     @Test
+    fun parsesExactLiveWpmProV2E73df5ApJsonAndTracksAbsPeakCurrent() {
+        val rawLive = """{"voltage_v":24.643,"current_a":-0.272,"power_w":6.704,"board_temp_c":22.49,"chip_temp_c":31.30,"energy_mwh":-773.070,"charge_mah":-31.289,"meter_time_ms":1218735,"output_on":true,"protect_bypassed":false,"uptime_ms":1218735,"protect":{"otp":0,"ovp":0,"uvp":0,"ocp":0},"wifi":{"mode":"ap_provision","state":0,"ip":"192.168.4.1","ap_ssid":"WPM-PRO-V2-E73DF5","boot_enabled":true,"last_error":"none"}}"""
+        val s1 = WpmPowerParser.parseStateJson("192.168.4.1", rawLive)!!
+        assertEquals(24.643f, s1.voltageV, 1e-3f)
+        assertEquals(-0.272f, s1.currentA, 1e-3f)
+        assertEquals(0.272f, s1.peakCurrentA, 1e-3f)
+        assertEquals(6.704f, s1.powerW, 1e-3f)
+        assertEquals(-773.070f, s1.energyMwh, 1e-2f)
+        assertEquals(-31.289f, s1.chargeMah, 1e-2f)
+        assertTrue(s1.outputOn)
+        assertEquals("ap_provision", s1.wifiMode)
+        assertEquals(0, s1.wifiState)
+        assertEquals("192.168.4.1", s1.wifiIp)
+        assertEquals("WPM-PRO-V2-E73DF5", s1.wifiApSsid)
+        assertEquals("none", s1.wifiLastError)
+
+        val s2 = WpmPowerParser.parseStateJson(
+            "192.168.4.1",
+            """{"voltage_v":24.4,"current_a":-1.85,"output_on":true}""",
+            s1
+        )!!
+        assertEquals(-1.85f, s2.currentA, 1e-3f)
+        assertEquals(1.85f, s2.peakCurrentA, 1e-3f)
+
+        val s3 = WpmPowerParser.parseStateJson(
+            "192.168.4.1",
+            """{"voltage_v":24.5,"current_a":0.90,"output_on":true}""",
+            s2
+        )!!
+        assertEquals(1.85f, s3.peakCurrentA, 1e-3f)
+    }
+
+    @Test
     fun tracksRunningBaselineMinPeakAndBusSag() {
         val s1 = WpmPowerParser.parseStateJson(
             "192.168.4.100",

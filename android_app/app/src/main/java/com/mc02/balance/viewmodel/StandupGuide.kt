@@ -188,4 +188,7 @@ fun startAckOutcome(ack: AckFrame): String {
 fun isGuideCalibrationWrite(request: GuideRequestTracker.Pending?, ack: AckFrame): Boolean =
     request != null && request.cmd == BridgeProtocol.ACT_ZERO_HIPS_MEASURED &&
         request.seq == ack.seq && request.cmd == ack.cmdId && request.op in listOf(1, 3) &&
-        ack.isOk && ack.resultI16.size == 4 && ack.detailU32 == 0L && ack.reservedU32 == 0L
+        ack.isOk && ack.resultI16.size == 4 && ack.detailU32 == 0L &&
+        (ack.reservedU32 == 0L ||
+            ack.reservedU32 == BridgeProtocol.ZERO_MEASURED_RES_PERSISTED_OK ||
+            ack.reservedU32 == BridgeProtocol.ZERO_MEASURED_RES_PERSIST_ERR)

@@ -104,7 +104,10 @@ class StandupGuideTest {
         assertFalse(isGuideCalibrationWrite(request, ack.copy(seq = 41)))
         assertFalse(isGuideCalibrationWrite(request, ack.copy(cmdId = 0x12)))
         assertFalse(isGuideCalibrationWrite(request, ack.copy(detailU32 = 1)))
-        assertFalse(isGuideCalibrationWrite(request, ack.copy(reservedU32 = 1)))
+        assertTrue(isGuideCalibrationWrite(request, ack.copy(reservedU32 = 1L)))
+        assertTrue(isGuideCalibrationWrite(request, ack.copy(reservedU32 = 2L)))
+        assertFalse(isGuideCalibrationWrite(request, ack.copy(reservedU32 = 3L)))
+        assertFalse(isGuideCalibrationWrite(request, ack.copy(reservedU32 = 4L)))
     }
 
     @Test fun offlineDefaultsCannotPassPhysicalChecks() {

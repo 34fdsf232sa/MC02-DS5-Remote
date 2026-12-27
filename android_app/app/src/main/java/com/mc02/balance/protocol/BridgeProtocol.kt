@@ -101,6 +101,16 @@ object BridgeProtocol {
     const val ZERO_FLOOR_OP_COMMIT = 1
     const val ZERO_FLOOR_OP_SHOW = 2
 
+    // 0x14 measured / vertical-shin zero ACK detail_u32 & reserved_u32 bits
+    const val ZERO_MEASURED_NOT_STAT_HIP_MOVING = 1L shl 0
+    const val ZERO_MEASURED_NOT_STAT_SAMPLE_SKEW = 1L shl 1
+    const val ZERO_MEASURED_NOT_STAT_GYRO_MOVING = 1L shl 2
+    const val ZERO_MEASURED_NOT_STAT_IMU_TILT_Z = 1L shl 3
+    const val ZERO_MEASURED_NOT_STAT_IMU_TILT_XY = 1L shl 4
+    const val ZERO_MEASURED_OFFLINE_IMU = 1L shl 4
+    const val ZERO_MEASURED_RES_PERSISTED_OK = 1L shl 0
+    const val ZERO_MEASURED_RES_PERSIST_ERR = 1L shl 1
+
     // Pico 2 W local commands
     const val ACT_PICO_RUMBLE_LED_TEST = 0x20
     const val ACT_PICO_LOCK_DS5_MAC = 0x21
@@ -431,6 +441,45 @@ object BridgeProtocol {
         else -> "未知应答状态 ($status)"
     }
 
+    fun isVerticalShinLevelOk(upInBody: FloatArray): Boolean =
+        upInBody.size >= 3 &&
+            upInBody[0].isFinite() && upInBody[1].isFinite() && upInBody[2].isFinite() &&
+            upInBody[2] >= 0.9945f &&
+            kotlin.math.abs(upInBody[0]) <= 0.090f &&
+            kotlin.math.abs(upInBody[1]) <= 0.090f
+
+    fun formatMeasuredZeroRejectReason(status: Int, detailU32: Long): String {
+        val hexSuffix = if (detailU32 != 0L) " (0x${detailU32.toString(16)})" else ""
+        return when (status) {
+            ACK_ERR_ARMED -> "需完全失能/非忙$hexSuffix"
+            ACK_ERR_INVALID_ARG -> "参数或保留字节非法$hexSuffix"
+            ACK_ERR_SENSOR_OFFLINE -> {
+                val parts = buildList {
+                    for (i in 0..3) {
+                        if ((detailU32 and (1L shl i)) != 0L) {
+                            add("${HIP_NAMES[i].substringBefore(' ')} 离线")
+                        }
+                    }
+                    if ((detailU32 and ZERO_MEASURED_OFFLINE_IMU) != 0L) add("IMU 离线")
+                }
+                val body = if (parts.isNotEmpty()) parts.joinToString("、") else "四髋或 IMU 离线"
+                "$body$hexSuffix"
+            }
+            ACK_ERR_NOT_STATIONARY -> {
+                val parts = buildList {
+                    if ((detailU32 and ZERO_MEASURED_NOT_STAT_HIP_MOVING) != 0L) add("髋关节抖动")
+                    if ((detailU32 and ZERO_MEASURED_NOT_STAT_SAMPLE_SKEW) != 0L) add("四髋采样时间差过大")
+                    if ((detailU32 and ZERO_MEASURED_NOT_STAT_GYRO_MOVING) != 0L) add("机体角速度超限")
+                    if ((detailU32 and ZERO_MEASURED_NOT_STAT_IMU_TILT_Z) != 0L) add("机身Z倾角超限")
+                    if ((detailU32 and ZERO_MEASURED_NOT_STAT_IMU_TILT_XY) != 0L) add("机身俯仰/横滚超限")
+                }
+                val body = if (parts.isNotEmpty()) parts.joinToString("、") else "机身或关节晃动超限 (4帧判稳)"
+                "$body$hexSuffix"
+            }
+            else -> "status=$status$hexSuffix"
+        }
+    }
+
     fun formatCommandAckMessage(
         cmdId: Int,
         status: Int,
@@ -442,6 +491,7 @@ object BridgeProtocol {
             return floorZeroDetailReasons(detailU32).firstOrNull() ?: ackStatusMessage(status)
         }
         if (status != ACK_OK) return when (cmdId) {
+            ACT_ZERO_HIPS_MEASURED -> "垂直标定拒绝 · ${formatMeasuredZeroRejectReason(status, detailU32)}"
             ACT_READ_HIP_DIAG -> when (status) {
                 ACK_ERR_INVALID_ARG -> "诊断索引或附加参数非法（索引须为 0..60，其余参数全零）"
                 ACK_ERR_UNSUPPORTED -> "控制器忙，无法获取诊断快照"
@@ -465,6 +515,13 @@ object BridgeProtocol {
             else -> ackStatusMessage(status, detailU32)
         }
         return when (cmdId) {
+            ACT_ZERO_HIPS_MEASURED -> when {
+                (reservedU32 and ZERO_MEASURED_RES_PERSISTED_OK) != 0L ->
+                    "垂直标定已写入 RAM 并持久化至 Sector 7 Flash · mrad ${resultI16.joinToString()}"
+                (reservedU32 and ZERO_MEASURED_RES_PERSIST_ERR) != 0L ->
+                    "垂直标定已写入 RAM，但 Sector 7 Flash 写入失败 · mrad ${resultI16.joinToString()}"
+                else -> "垂直标定应答 OK (仅 RAM) · mrad ${resultI16.joinToString()}"
+            }
             ACT_READ_HIP_DIAG -> "诊断快照已读取（通过 0x85 终端流返回）"
             ACT_CLEAR_HIP_ERROR -> if (resultI16.size >= 3 && resultI16[2] > 0) {
                 val hipIdx = resultI16[0]

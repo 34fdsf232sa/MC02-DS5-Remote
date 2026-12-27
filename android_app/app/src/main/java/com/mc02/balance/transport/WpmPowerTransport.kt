@@ -29,6 +29,7 @@ import java.net.URL
 import java.util.Collections
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicInteger
+import kotlin.math.abs
 import kotlin.math.roundToLong
 
 data class WpmPowerTelemetry(
@@ -55,7 +56,11 @@ data class WpmPowerTelemetry(
     val minVoltageV: Float = 0f,
     val peakCurrentA: Float = 0f,
     val peakPowerW: Float = 0f,
-    val lastUpdateMs: Long = 0L
+    val lastUpdateMs: Long = 0L,
+    val wifiState: Int = -1,
+    val wifiIp: String = "",
+    val wifiApSsid: String = "",
+    val wifiLastError: String = ""
 ) {
     val hasAnyProtectTrip: Boolean
         get() = protectOtp || protectOvp || protectUvp || protectOcp
@@ -79,8 +84,8 @@ internal fun WpmPowerTelemetry.withHistory(previous: WpmPowerTelemetry): WpmPowe
             voltageV > 0f -> minOf(prev.minVoltageV, voltageV)
             else -> prev.minVoltageV
         },
-        peakCurrentA = maxOf(prev.peakCurrentA, currentA),
-        peakPowerW = maxOf(prev.peakPowerW, powerW)
+        peakCurrentA = maxOf(prev.peakCurrentA, abs(currentA)),
+        peakPowerW = maxOf(prev.peakPowerW, abs(powerW))
     )
 }
 
@@ -120,7 +125,7 @@ object WpmPowerParser {
         val outputOn = src.flag("output_on") ?: return null
 
         val currentA = src.finiteFloat("current_a") ?: 0f
-        val powerW = src.finiteFloat("power_w") ?: (voltageV * currentA)
+        val powerW = src.finiteFloat("power_w") ?: (voltageV * abs(currentA))
         val boardTempC = src.finiteFloat("board_temp_c") ?: 0f
         val chipTempC = src.finiteFloat("chip_temp_c") ?: 0f
         val energyMwh = src.finiteFloat("energy_mwh") ?: 0f
@@ -134,11 +139,19 @@ object WpmPowerParser {
             ?: root.longVal("meter_time_ms")
             ?: uptimeMs
         val protectBypassed = src.flag("protect_bypassed") ?: root.flag("protect_bypassed") ?: false
+        @Suppress("UNCHECKED_CAST")
+        val wifiObj = (src["wifi"] as? Map<String, Any?>)
+            ?: (root["wifi"] as? Map<String, Any?>)
         val wifiMode = ((src["wifi_mode"] as? String)
+            ?: (wifiObj?.get("mode") as? String)
             ?: (src["mode"] as? String)
             ?: (root["wifi_mode"] as? String)
             ?: (root["mode"] as? String)
             ?: "").trim()
+        val wifiState = wifiObj?.longVal("state")?.toInt() ?: -1
+        val wifiIp = (wifiObj?.get("ip") as? String)?.trim().orEmpty()
+        val wifiApSsid = (wifiObj?.get("ap_ssid") as? String)?.trim().orEmpty()
+        val wifiLastError = (wifiObj?.get("last_error") as? String)?.trim().orEmpty()
 
         @Suppress("UNCHECKED_CAST")
         val protectObj = (src["protect"] as? Map<String, Any?>)
@@ -172,7 +185,11 @@ object WpmPowerParser {
             protectOcp = protectOcp,
             wifiMode = wifiMode,
             uptimeMs = uptimeMs,
-            lastUpdateMs = nowMs
+            lastUpdateMs = nowMs,
+            wifiState = wifiState,
+            wifiIp = wifiIp,
+            wifiApSsid = wifiApSsid,
+            wifiLastError = wifiLastError
         ).withHistory(prev)
     }
 
@@ -489,8 +506,8 @@ class WpmPowerTransport(
                 cur.copy(
                     baselineVoltageV = if (cur.voltageV > 1f) cur.voltageV else 0f,
                     minVoltageV = cur.voltageV,
-                    peakCurrentA = cur.currentA.coerceAtLeast(0f),
-                    peakPowerW = cur.powerW.coerceAtLeast(0f)
+                    peakCurrentA = abs(cur.currentA),
+                    peakPowerW = abs(cur.powerW)
                 )
             } else {
                 cur.copy(
@@ -670,6 +687,8 @@ class WpmPowerTransport(
             conn.doInput = true
             conn.doOutput = false
             conn.instanceFollowRedirects = false
+            conn.setRequestProperty("Accept", "application/json")
+            conn.setRequestProperty("Accept-Encoding", "identity")
             conn.setRequestProperty("Cache-Control", "no-cache")
             conn.setRequestProperty("Connection", "close")
             val code = conn.responseCode
@@ -755,14 +774,14 @@ class WpmPowerTransport(
 
     companion object {
         private const val DEFAULT_POLL_HZ = 2.0
-        private const val POLL_CONNECT_TIMEOUT_MS = 1800
-        private const val POLL_READ_TIMEOUT_MS = 2500
-        private const val DISCOVER_CONNECT_TIMEOUT_MS = 1200
-        private const val DISCOVER_READ_TIMEOUT_MS = 2200
+        private const val POLL_CONNECT_TIMEOUT_MS = 1500
+        private const val POLL_READ_TIMEOUT_MS = 3500
+        private const val DISCOVER_CONNECT_TIMEOUT_MS = 1500
+        private const val DISCOVER_READ_TIMEOUT_MS = 3500
         private const val DISCOVERY_CONCURRENCY = 2
         private const val DISCOVERY_RETRY_MS = 1800L
-        private const val OFFLINE_ERROR_THRESHOLD = 3
-        private const val AUTO_REDISCOVER_THRESHOLD = 5
+        private const val OFFLINE_ERROR_THRESHOLD = 4
+        private const val AUTO_REDISCOVER_THRESHOLD = 6
         private const val MAX_RESPONSE_CHARS = 16384
     }
 }

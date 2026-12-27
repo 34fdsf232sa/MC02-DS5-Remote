@@ -118,6 +118,7 @@ internal fun GamepadProfile.virtualAxis(source: PhysicalAxisSource): AxisBinding
 data class BalanceUiState(
     val standupGuide: StandupGuideState = StandupGuideState(),
     val measuredZeroPending: Boolean = false,
+    val measuredZeroSucceeded: Boolean = false,
     val measuredZeroMessage: String = "",
     val hipDiagMessage: String = "",
     val hipDiagPending: Boolean = false,
@@ -301,13 +302,13 @@ class BalanceViewModel(application: Application) : AndroidViewModel(application)
         val requestSeq = seq ?: return
         guideConfigRevision++
         closeStandupGuide()
-        _uiState.update { it.copy(measuredZeroPending = true, measuredZeroMessage = "等待垂直标定${if (apply) "写 RAM" else "预览"}应答") }
+        _uiState.update { it.copy(measuredZeroPending = true, measuredZeroSucceeded = false, measuredZeroMessage = "等待垂直标定${if (apply) "写零偏" else "预览"}应答") }
         dispatchRawCommand(BridgeProtocol.encodeAction(requestSeq, BridgeProtocol.ACT_ZERO_HIPS_MEASURED, op))
         viewModelScope.launch {
             delay(6000L)
             if (measuredZeroRequests.pending?.seq == requestSeq) {
                 measuredZeroRequests.cancel()
-                _uiState.update { it.copy(measuredZeroPending = false, measuredZeroMessage = "应答超时，写入结果未知，请重新读取零偏核对") }
+                _uiState.update { it.copy(measuredZeroPending = false, measuredZeroSucceeded = false, measuredZeroMessage = "应答超时，写入结果未知，请重新读取零偏核对") }
             }
         }
     }
@@ -427,7 +428,7 @@ class BalanceViewModel(application: Application) : AndroidViewModel(application)
         connectionGeneration++
         measuredZeroRequests.cancel()
         startRequests.cancel()
-        _uiState.update { it.copy(measuredZeroPending = false, measuredZeroMessage =
+        _uiState.update { it.copy(measuredZeroPending = false, measuredZeroSucceeded = if (it.measuredZeroPending) false else it.measuredZeroSucceeded, measuredZeroMessage =
             if (it.measuredZeroPending) "连接已变化，标定应答归属失效，写入结果未知" else it.measuredZeroMessage) }
         if (!connected && _uiState.value.linkConnected) {
             setVirtualPadOpen(false)
@@ -674,21 +675,23 @@ class BalanceViewModel(application: Application) : AndroidViewModel(application)
         if (ack.cmdId == BridgeProtocol.ACT_ZERO_HIPS_MEASURED) {
             val request = measuredZeroRequests.take(ack, connectionGeneration, SystemClock.elapsedRealtime()) ?: return
             val wrote = isGuideCalibrationWrite(request, ack)
-            _uiState.update { it.copy(measuredZeroPending = false, measuredZeroMessage = when {
-                wrote -> "垂直标定已写入 RAM，重启后需核对零偏"
-                ack.isOk && request.op == 2 -> "垂直标定预览 · 候选偏置 mrad ${ack.resultI16.joinToString()}"
-                ack.isOk -> "应答语义不符，写入状态未验证"
-                else -> {
-                    val reason = when (ack.status) {
-                        BridgeProtocol.ACK_ERR_ARMED -> "垂直标定拒绝 · 需完全失能/非忙"
-                        BridgeProtocol.ACK_ERR_SENSOR_OFFLINE -> "垂直标定拒绝 · 四髋电机未全部在线"
-                        BridgeProtocol.ACK_ERR_NOT_STATIONARY -> "垂直标定拒绝 · 机身或关节晃动超限 (4帧判稳)"
-                        else -> "垂直标定拒绝 status=${ack.status}"
-                    }
-                    if (ack.detailU32 != 0L) "$reason · detail=0x${ack.detailU32.toString(16)}" else reason
+            _uiState.update { it.copy(
+                measuredZeroPending = false,
+                measuredZeroSucceeded = wrote,
+                measuredZeroMessage = when {
+                    wrote && (ack.reservedU32 and BridgeProtocol.ZERO_MEASURED_RES_PERSISTED_OK) != 0L ->
+                        "垂直标定已写入 RAM + Flash Sector 7 持久化（断电保留）· mrad ${ack.resultI16.joinToString()}。请推回双轮收腿至折叠窗口 [0.45, 0.86] 后再进入起身预检。"
+                    wrote && (ack.reservedU32 and BridgeProtocol.ZERO_MEASURED_RES_PERSIST_ERR) != 0L ->
+                        "垂直标定已写入 RAM，但 Sector 7 Flash 写入失败（重启后需重新标定）· mrad ${ack.resultI16.joinToString()}。请推回双轮收腿至 [0.45, 0.86] 后再进入起身预检。"
+                    wrote ->
+                        "垂直标定已写入 RAM（旧固件未持久化）· mrad ${ack.resultI16.joinToString()}。请推回双轮收腿至 [0.45, 0.86] 后再进入起身预检。"
+                    ack.isOk && request.op == 2 -> "垂直标定预览 · 候选偏置 mrad ${ack.resultI16.joinToString()}"
+                    ack.isOk -> "应答语义不符，写入状态未验证"
+                    else -> "垂直标定拒绝 · ${BridgeProtocol.formatMeasuredZeroRejectReason(ack.status, ack.detailU32)}"
                 }
-            }) }
-            if (wrote) openStandupGuide()
+            ) }
+            // Keep operator on calibration panel so they can fold legs into [0.45, 0.86]
+            // before opening StandupGuide (avoids immediate vertical-pose red errors).
             return
         }
         if (ack.cmdId == BridgeProtocol.ACT_READ_HIP_DIAG ||

@@ -33,6 +33,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.mc02.balance.kinematics.ClosedChainLegPose
 import com.mc02.balance.kinematics.WheelLegKinematics
+import com.mc02.balance.protocol.BridgeProtocol
 import com.mc02.balance.protocol.TelemetryFrame
 import com.mc02.balance.ui.theme.Mc02Dimens
 import com.mc02.balance.ui.theme.Mc02Palette
@@ -241,6 +242,94 @@ fun VerticalShinSchematic(
                         softWrap = false
                     )
                 }
+            }
+        }
+
+        // Flat-ground level pre-check synced to MC02 0x14 relaxed gate (up_z >= 0.9945, |up_x|,|up_y| <= 0.090)
+        val freshImu = hasFreshTelemetry && telemetry.isImuOnline && telemetry.attitudeValid && telemetry.upInBody.size >= 3
+        val levelPass = freshImu && BridgeProtocol.isVerticalShinLevelOk(telemetry.upInBody)
+        val upX = if (freshImu) telemetry.upInBody[0] else 0f
+        val upY = if (freshImu) telemetry.upInBody[1] else 0f
+        val upZ = if (freshImu) telemetry.upInBody[2] else 0f
+        val levelColor = when {
+            !freshImu -> p.ink3
+            levelPass -> p.mintInk
+            else -> p.danger
+        }
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .background(p.surfaceRaised)
+                .border(1.dp, if (freshImu && !levelPass) p.danger else p.matrixLine)
+        ) {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .exposedMatrix(cols = 4, rows = 1, lineColor = p.matrixLine, drawOuterBorder = false)
+            ) {
+                MatrixCell(
+                    label = "ROLL",
+                    value = if (freshImu) String.format(Locale.ROOT, "%+.2f°", telemetry.rollDeg) else "--",
+                    valueColor = if (freshImu) p.ink else p.ink3,
+                    valueStyle = Mc02TextStyles.metricCompact,
+                    modifier = Modifier.weight(1f)
+                )
+                MatrixCell(
+                    label = "PITCH",
+                    value = if (freshImu) String.format(Locale.ROOT, "%+.2f°", telemetry.pitchDeg) else "--",
+                    valueColor = if (freshImu) p.ink else p.ink3,
+                    valueStyle = Mc02TextStyles.metricCompact,
+                    modifier = Modifier.weight(1f)
+                )
+                MatrixCell(
+                    label = "UP_Z",
+                    value = if (freshImu) String.format(Locale.ROOT, "%.4f", upZ) else "--",
+                    valueColor = when {
+                        !freshImu -> p.ink3
+                        upZ >= 0.9945f -> p.mintInk
+                        else -> p.danger
+                    },
+                    valueStyle = Mc02TextStyles.metricCompact,
+                    modifier = Modifier.weight(1f)
+                )
+                MatrixCell(
+                    label = "LEVEL",
+                    value = when {
+                        !freshImu -> "WAIT"
+                        levelPass -> "PASS"
+                        else -> "TILT"
+                    },
+                    valueColor = levelColor,
+                    valueStyle = Mc02TextStyles.metricCompact,
+                    modifier = Modifier.weight(1f)
+                )
+            }
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .border(hairline, p.matrixLine)
+                    .padding(horizontal = 8.dp, vertical = 4.dp),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Text(
+                    text = if (freshImu) {
+                        String.format(Locale.ROOT, "up_x %+.4f · up_y %+.4f", upX, upY)
+                    } else {
+                        "等待 IMU 水平反馈"
+                    },
+                    color = levelColor,
+                    style = Mc02TextStyles.microLabel,
+                    maxLines = 1,
+                    softWrap = false
+                )
+                Text(
+                    text = "|up_x|,|up_y|≤0.090 · up_z≥0.9945",
+                    color = p.ink3,
+                    style = Mc02TextStyles.microLabel.copy(fontSize = 8.5.sp, letterSpacing = 0.sp),
+                    maxLines = 1,
+                    softWrap = false
+                )
             }
         }
     }
