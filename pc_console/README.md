@@ -14,7 +14,7 @@
    - 預留擴展區塊（雲台/發射/裁判系統）：上行 `0x06..0x07`、下行 `0x88`/`0x89`、`cmd_id 0x30..0x3F`。
    - 純被動總線監控（不主動發輪詢幀），剔除 `0x02..0x08` 已棄用舊校準指令；`0x12` 已標記退役並於本地攔截（`STM32H723xG_flash.ld` 無 `HZC1` Flash 分區，請改用 `0x14`）；`0x15` 清髖故障按鈕與後端均在目標髖在線且健康（或無新鮮遙測）時安全鎖定，防止 online MIT `0xFB` 中斷小米 1.5 Hz 心跳。
    - 支援策略與橋接快捷控制：`0x01` 急停（全域 `Space` 快捷鍵 3 連發）、`0x09` 模型 (`kChassisOnly`/`kFullVehicle` 均為 145D 5×29D) / MIT / 路徑 bits `0..3`、`0x0A` 力矩縮放、`0x0B` 遙控限幅、`0x0C` 解鎖/上鎖（含 `0x100` IMU 離線 / `0x200` 停機未完成解碼）、`0x0D` 定時試運行（含 `3s`/`6s`/`8s` 檔位與 `detail_u32` 診斷）、`0x0E` M7 推論基準測試、`0x0F` 起身模式 `0..4` (`RlUnifiedHeadless`/`LqrHeadless`/`RlUnifiedFull`/`LqrToRlFull`/`LegacyDirect`) 與雲台保持、`0x10`/`0x11` (v6.3 MCU 保留)、`0x13..0x17` 診斷/垂直標定/P2 只讀預檢、`0x18` 安全配置檔 `p0..p5` 切換（失能態、保留欄位嚴格為 `0x00`、ACK 回報原始硬限位與 `config_version`/`tilt`）、`0x19` 蜂鳴器靜音/查詢/失能試音（Tier 1 `TIM12_CH2` `op=0..3`）、`0x20..0x22` Pico 燈條震動/MAC 白名單、`0x23` (`arg_u8=0xB0`) Pico BOOTSEL 刷機模式、`0x24` Pico 本地鍵位讀取、`0x25` Pico 韌體版本與能力旗標查詢 (`CLI_0x05` / `PROFILE_0x18` / `SWD_STAGE` / `SELF_OTA`)。
-   - 選配 **WPM-PRO-V2 無線功率計主機側只讀遙測**：支援 STA IP (`192.168.4.100..107`) 與 AP (`192.168.4.1`) 平行自動掃描（`--wpm-auto` / `--wpm-url auto`），嚴格零代理（`ProxyHandler({})`）、`timeout <= 1.5s`、`HTTP GET /api/state`，讀取 `voltage_v` / `current_a` / `power_w` / `energy_mwh` / `charge_mah` / `board_temp_c` / `chip_temp_c` / `meter_time_ms` / `output_on` / `protect_bypassed` / `protect:{otp,ovp,uvp,ocp}` / `wifi_mode` / `uptime_ms` 及匯流排壓降 (`sag_pct`)。
+   - 選配 **WPM-PRO-V2 無線功率計主機側只讀遙測**：優先探測 AP (`192.168.4.1`) 再掃描 STA IP (`192.168.4.100..107`)（concurrency=2、自動跳過本機 IP、命中即返回，`--wpm-auto` / `--wpm-url auto`），嚴格零代理（`ProxyHandler({})`）、`timeout <= 2.5s`（預設探測 `2.0s`）、連續 3 次失敗才標記離線、`HTTP GET /api/state`，讀取 `voltage_v` / `current_a` / `power_w` / `energy_mwh` / `charge_mah` / `board_temp_c` / `chip_temp_c` / `meter_time_ms` / `output_on` / `protect_bypassed` / `protect:{otp,ovp,uvp,ocp}` / `wifi_mode`（回退 `mode`）/ `uptime_ms` 及匯流排壓降 (`sag_pct`)。
    - **Round 1 地面自主起立安全檔位 (`p0..p5`)、8 項即時篩查與 `0x85 rl dump` 解析**：於 `05 POLICY` 內建 `p0 (dry6)` .. `p5 (lqr8_safe)` 安全配置預載、`490..510 Hz` / `<1500|<2000 us` / `<14°` / `|q|<0.78(0.80)` / `(-1.14,+1.04)` / `<0.08 sym` / `<50°C` / `<10% WPM sag` 篩查看板，並被動解析 `0x85` 串口流中的 `rl dump` JSON。
 3. **無線串口中心 (`0x85`) 與外部生態橋接**：
    - 即時終端機、ANSI 剝離、UTF-8 跨分片拼接、`seq` 斷片重同步追蹤、關鍵字搜尋與等級高亮、`FDCAN1/2/3` (`TEC/REC/LEC/BO/EP/EW`) 卡片即時解析、純文字日誌匯出。
@@ -60,7 +60,7 @@
      #   connection.autoconnect-priority 100 802-11-wireless.powersave 2 \
      #   ipv4.never-default yes ipv6.method ignore
      ```
-   - 若搭配 Pico SoftAP 上的 WPM-PRO-V2 功率計，可附加 `--wpm-auto` 自動掃描 `192.168.4.100..107` 與 `192.168.4.1`。
+   - 若搭配 WPM-PRO-V2 功率計，可附加 `--wpm-auto` 優先掃描 `192.168.4.1` 再掃描 `192.168.4.100..107`。
 2. **遠端筆電開啟網頁控制台**：
    - 同區域網路（或已連至 NUC 所在網段）直接在筆電瀏覽器開啟：`http://<NUC-IP>:8765`。
    - 或透過安全 SSH 埠轉發（無需開放外部防火牆）：
@@ -125,6 +125,6 @@ python -m mc02_console [選項]
   --vofa-proto justfloat|firewater
   --plotjuggler host:port   啟用 PlotJuggler UDP JSON 推流
   --wpm-url URL             選配 WPM-PRO-V2 HTTP /api/state 位址（或 'auto'）
-  --wpm-auto                自動平行掃描 192.168.4.100..107 與 192.168.4.1
+  --wpm-auto                自動掃描 192.168.4.1 與 192.168.4.100..107 (concurrency=2)
   --wpm-hz 2.0              WPM-PRO 輪詢頻率 Hz (預設 2.0)
 ```

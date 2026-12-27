@@ -302,7 +302,19 @@ class ProtocolAndKeymapTest(unittest.TestCase):
         self.assertEqual(proto.ZERO_FLOOR_OP_CHECK, 0)
         self.assertEqual(proto.ZERO_FLOOR_OP_COMMIT, 1)
         self.assertEqual(proto.ZERO_FLOOR_OP_SHOW, 2)
-        self.assertEqual(proto.FIRMWARE_SYNC_TAG, "v6.3 bus-isolation · aabaf7a · v3b best")
+        self.assertEqual(proto.FIRMWARE_SYNC_TAG, "v6.3 vNext · 289eb3a · v3b best")
+        self.assertEqual(proto.ACK_DETAIL_HIP_ONLINE_HEALTHY, 0x1501)
+        ack_1501 = proto.AckFrame(
+            seq=80,
+            cmd_id=proto.ACT_CLEAR_HIP_ERROR,
+            status=proto.ACK_ERR_UNSUPPORTED,
+            detail_u32=0x1501,
+        ).to_dict()
+        self.assertIn(
+            "target hip is online and healthy; MCU refused MIT 0xFB clear",
+            ack_1501["detail_message"],
+        )
+        self.assertIn("0x1501", ack_1501["detail_message"])
         self.assertIn("FDCAN1", proto.BUS_FDCAN1_SUMMARY)
         self.assertIn("FDCAN2", proto.BUS_FDCAN2_SUMMARY)
 

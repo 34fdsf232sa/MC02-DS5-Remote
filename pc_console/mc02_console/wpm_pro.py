@@ -5,11 +5,12 @@ from __future__ import annotations
 import asyncio
 import json
 import math
+import socket
 import time
 import urllib.error
 import urllib.parse
 import urllib.request
-from typing import Any, Callable, Dict, Optional, Sequence, Tuple
+from typing import Any, Callable, Dict, Optional, Sequence, Set, Tuple
 
 WPM_FLOAT_FIELDS: Tuple[str, ...] = (
     "voltage_v",
@@ -28,8 +29,9 @@ WPM_PROTECT_BITS: Tuple[Tuple[str, int], ...] = (
     ("ocp", 1 << 3),
 )
 
-# WPM-PRO-V2 STA hosts on Pico 2 W SoftAP subnet + fallback AP gateway
+# WPM-PRO-V2 AP gateway first (currently broadcasting ap_provision), then Pico 2 W SoftAP STA hosts
 DEFAULT_WPM_DISCOVERY_HOSTS: Tuple[str, ...] = (
+    "192.168.4.1",
     "192.168.4.100",
     "192.168.4.101",
     "192.168.4.102",
@@ -38,11 +40,13 @@ DEFAULT_WPM_DISCOVERY_HOSTS: Tuple[str, ...] = (
     "192.168.4.105",
     "192.168.4.106",
     "192.168.4.107",
-    "192.168.4.1",
 )
 
 MAX_WPM_RESPONSE_BYTES = 64 * 1024
-MAX_WPM_TIMEOUT_S = 1.5
+MAX_WPM_TIMEOUT_S = 2.5
+DEFAULT_WPM_DISCOVERY_TIMEOUT_S = 2.0
+DEFAULT_WPM_DISCOVERY_CONCURRENCY = 2
+WPM_OFFLINE_ERROR_THRESHOLD = 3
 
 # Strictly bypass any system/environment HTTP proxy for local robot subnet requests
 _NO_PROXY_OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
@@ -129,7 +133,12 @@ def parse_wpm_payload(doc: Any) -> Optional[Dict[str, Any]]:
     sample["protect_bypassed"] = _opt_bool(src.get("protect_bypassed"))
 
     wifi_mode = src.get("wifi_mode")
-    sample["wifi_mode"] = str(wifi_mode).strip() if wifi_mode is not None else None
+    if wifi_mode is None or (isinstance(wifi_mode, str) and not wifi_mode.strip()):
+        wifi_mode = src.get("mode")
+    if wifi_mode is None or (isinstance(wifi_mode, str) and not wifi_mode.strip()):
+        wifi_mode = doc.get("mode")
+    wifi_mode_str = str(wifi_mode).strip() if wifi_mode is not None else ""
+    sample["wifi_mode"] = wifi_mode_str or None
 
     protect_raw = src.get("protect")
     protect_dict: Dict[str, bool] = {}
@@ -150,7 +159,7 @@ def parse_wpm_payload(doc: Any) -> Optional[Dict[str, Any]]:
 
 
 def fetch_wpm_state_sync(url: str, timeout_s: float = MAX_WPM_TIMEOUT_S) -> Dict[str, Any]:
-    """Strictly read-only, zero-proxy HTTP GET to WPM-PRO /api/state (timeout <= 1.5s)."""
+    """Strictly read-only, zero-proxy HTTP GET to WPM-PRO /api/state (timeout <= 2.5s)."""
     safe_timeout = min(MAX_WPM_TIMEOUT_S, max(0.1, float(timeout_s)))
     req = urllib.request.Request(
         url,
@@ -162,30 +171,104 @@ def fetch_wpm_state_sync(url: str, timeout_s: float = MAX_WPM_TIMEOUT_S) -> Dict
     return json.loads(raw.decode("utf-8"))
 
 
+def _detect_local_ips() -> Set[str]:
+    """Best-effort local non-loopback IPv4 addresses without sending packets."""
+    ips: Set[str] = set()
+    try:
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
+            sock.connect(("192.168.4.1", 80))
+            local_ip = sock.getsockname()[0]
+            if local_ip and not local_ip.startswith("127.") and local_ip != "0.0.0.0":
+                ips.add(local_ip)
+    except OSError:
+        pass
+    try:
+        for info in socket.getaddrinfo(socket.gethostname(), None, socket.AF_INET):
+            ip = info[4][0]
+            if ip and not ip.startswith("127.") and ip != "0.0.0.0":
+                ips.add(ip)
+    except OSError:
+        pass
+    return ips
+
+
 async def discover_wpm_pro(
     hosts: Sequence[str] = DEFAULT_WPM_DISCOVERY_HOSTS,
-    timeout_s: float = 0.65,
+    timeout_s: float = DEFAULT_WPM_DISCOVERY_TIMEOUT_S,
+    concurrency: int = DEFAULT_WPM_DISCOVERY_CONCURRENCY,
+    skip_hosts: Optional[Sequence[str]] = None,
 ) -> Optional[Tuple[str, Dict[str, Any]]]:
-    """Probe candidate Pico SoftAP hosts in parallel for WPM-PRO-V2 /api/state."""
+    """Probe candidate Pico SoftAP hosts with bounded concurrency and early return."""
     loop = asyncio.get_running_loop()
     safe_timeout = min(MAX_WPM_TIMEOUT_S, max(0.1, float(timeout_s)))
-    urls = [normalize_wpm_url(h) for h in hosts if (h or "").strip()]
-
-    async def _probe(u: str) -> Optional[Tuple[str, Dict[str, Any]]]:
-        try:
-            doc = await loop.run_in_executor(None, fetch_wpm_state_sync, u, safe_timeout)
-            parsed = parse_wpm_payload(doc)
-            if parsed is not None:
-                return (u, parsed)
-        except Exception:
-            pass
+    skip_set = (
+        _detect_local_ips()
+        if skip_hosts is None
+        else {h.strip() for h in skip_hosts if h and h.strip()}
+    )
+    urls = []
+    seen_urls: Set[str] = set()
+    for h in hosts:
+        if not (h or "").strip():
+            continue
+        u = normalize_wpm_url(h)
+        parsed_u = urllib.parse.urlsplit(u)
+        if parsed_u.hostname in skip_set or parsed_u.netloc in skip_set:
+            continue
+        if u not in seen_urls:
+            seen_urls.add(u)
+            urls.append(u)
+    if not urls:
         return None
 
-    results = await asyncio.gather(*(_probe(u) for u in urls), return_exceptions=False)
-    for item in results:
-        if item is not None:
-            return item
-    return None
+    worker_count = min(max(1, int(concurrency)), len(urls))
+    next_idx = 0
+    found_event = asyncio.Event()
+    winner: Optional[Tuple[str, Dict[str, Any]]] = None
+
+    async def _worker() -> None:
+        nonlocal next_idx, winner
+        while not found_event.is_set():
+            if next_idx >= len(urls):
+                return
+            u = urls[next_idx]
+            next_idx += 1
+            try:
+                doc = await loop.run_in_executor(None, fetch_wpm_state_sync, u, safe_timeout)
+                parsed = parse_wpm_payload(doc)
+                if parsed is not None and not found_event.is_set():
+                    winner = (u, parsed)
+                    found_event.set()
+                    return
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                pass
+
+    def _silence_task(fut: asyncio.Future) -> None:
+        if not fut.cancelled():
+            fut.exception()
+
+    workers = {asyncio.create_task(_worker()) for _ in range(worker_count)}
+    found_task = asyncio.create_task(found_event.wait())
+    for t in workers | {found_task}:
+        t.add_done_callback(_silence_task)
+
+    try:
+        active = set(workers)
+        while active and not found_event.is_set():
+            done, pending = await asyncio.wait(
+                active | {found_task},
+                return_when=asyncio.FIRST_COMPLETED,
+            )
+            if found_task in done or found_event.is_set():
+                return winner
+            active = {t for t in pending if t is not found_task}
+        return winner
+    finally:
+        for t in workers | {found_task}:
+            if not t.done():
+                t.cancel()
 
 
 class WpmProPoller:
@@ -201,6 +284,7 @@ class WpmProPoller:
         self.connected: bool = False
         self.rx_count: int = 0
         self.error_count: int = 0
+        self.consecutive_errors: int = 0
         self.last_error: str = ""
         self.last_ok_mono: Optional[float] = None
         self.sample: Optional[Dict[str, Any]] = None
@@ -269,6 +353,7 @@ class WpmProPoller:
         self.poll_hz = max(0.5, min(10.0, hz_val))
         self.enabled = True
         self.connected = False
+        self.consecutive_errors = 0
         self.last_error = ""
         self.v_peak_v = None
         self.v_min_v = None
@@ -282,7 +367,7 @@ class WpmProPoller:
         self,
         hosts: Sequence[str] = DEFAULT_WPM_DISCOVERY_HOSTS,
         poll_hz: float = 2.0,
-        timeout_s: float = 0.65,
+        timeout_s: float = DEFAULT_WPM_DISCOVERY_TIMEOUT_S,
     ) -> Optional[str]:
         self.discovering = True
         self.last_error = ""
@@ -292,7 +377,7 @@ class WpmProPoller:
         finally:
             self.discovering = False
         if found is None:
-            self.last_error = "未在 192.168.4.100..107 / 192.168.4.1 找到 WPM-PRO (/api/state)"
+            self.last_error = "未在 192.168.4.1 / 192.168.4.100..107 找到 WPM-PRO (/api/state)"
             self._emit_update()
             return None
         url, sample = found
@@ -302,6 +387,7 @@ class WpmProPoller:
         # Preserve discovered initial sample before first loop tick completes
         self.sample = sample
         self.connected = True
+        self.consecutive_errors = 0
         self.rx_count += 1
         self.last_ok_mono = time.monotonic()
         self._update_sag(sample.get("voltage_v"))
@@ -311,6 +397,7 @@ class WpmProPoller:
     async def stop(self) -> None:
         self.enabled = False
         self.connected = False
+        self.consecutive_errors = 0
         self.discovering = False
         if self._task is not None:
             self._task.cancel()
@@ -336,6 +423,7 @@ class WpmProPoller:
                         raise ValueError("JSON 回應缺少 WPM-PRO 電壓/電流/功率欄位")
                     self.sample = parsed
                     self.connected = True
+                    self.consecutive_errors = 0
                     self.rx_count += 1
                     self.last_error = ""
                     self.last_ok_mono = time.monotonic()
@@ -343,8 +431,10 @@ class WpmProPoller:
                 except asyncio.CancelledError:
                     raise
                 except Exception as exc:
-                    self.connected = False
                     self.error_count += 1
+                    self.consecutive_errors += 1
+                    if self.consecutive_errors >= WPM_OFFLINE_ERROR_THRESHOLD:
+                        self.connected = False
                     self.last_error = str(exc)
                 self._emit_update()
 
@@ -369,6 +459,7 @@ class WpmProPoller:
             "stale": stale,
             "rx_count": self.rx_count,
             "error_count": self.error_count,
+            "consecutive_errors": self.consecutive_errors,
             "last_error": self.last_error,
             "v_peak_v": self.v_peak_v,
             "v_min_v": self.v_min_v,

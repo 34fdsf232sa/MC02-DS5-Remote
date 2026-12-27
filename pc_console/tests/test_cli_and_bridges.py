@@ -1,11 +1,15 @@
 import asyncio
+import inspect
 import json
 import socket
 import struct
 import sys
 import tempfile
+import threading
+import time
 import unittest
 from pathlib import Path
+from unittest import mock
 
 PC_CONSOLE_DIR = Path(__file__).resolve().parents[1]
 if str(PC_CONSOLE_DIR) not in sys.path:
@@ -21,6 +25,10 @@ from mc02_console.bridges import (
 )
 from mc02_console.cli_stream import CliStreamProcessor, strip_ansi
 from mc02_console.wpm_pro import (
+    DEFAULT_WPM_DISCOVERY_CONCURRENCY,
+    DEFAULT_WPM_DISCOVERY_HOSTS,
+    DEFAULT_WPM_DISCOVERY_TIMEOUT_S,
+    MAX_WPM_TIMEOUT_S,
     WpmProPoller,
     discover_wpm_pro,
     normalize_wpm_url,
@@ -249,6 +257,215 @@ class CliAndBridgesTest(unittest.TestCase):
             bundled = pc_dir / "assets" / "chassis"
             bundled.mkdir(parents=True)
             self.assertEqual(cli_main.resolve_assets_dir(pc_dir), bundled)
+
+    def test_wpm_pro_vnext_timeout_mode_fallback_discovery_and_3err_threshold(self):
+        # 1. Constants & defaults
+        self.assertEqual(MAX_WPM_TIMEOUT_S, 2.5)
+        self.assertEqual(DEFAULT_WPM_DISCOVERY_TIMEOUT_S, 2.0)
+        self.assertEqual(DEFAULT_WPM_DISCOVERY_CONCURRENCY, 2)
+        self.assertEqual(DEFAULT_WPM_DISCOVERY_HOSTS[0], "192.168.4.1")
+        self.assertEqual(
+            inspect.signature(discover_wpm_pro).parameters["timeout_s"].default,
+            2.0,
+        )
+        self.assertEqual(
+            inspect.signature(WpmProPoller.discover_and_start).parameters["timeout_s"].default,
+            2.0,
+        )
+
+        # 2. mode fallback + wifi_mode precedence + output_on string/int/bool
+        p_top = parse_wpm_payload({"voltage_v": 24.1, "current_a": 1.0, "mode": "ap_provision", "output_on": "1"})
+        self.assertIsNotNone(p_top)
+        self.assertEqual(p_top["wifi_mode"], "ap_provision")
+        self.assertTrue(p_top["output_on"])
+
+        p_outer = parse_wpm_payload({"mode": "ap_provision", "state": {"voltage_v": 24.0, "output_on": "off"}})
+        self.assertIsNotNone(p_outer)
+        self.assertEqual(p_outer["wifi_mode"], "ap_provision")
+        self.assertFalse(p_outer["output_on"])
+
+        p_nested = parse_wpm_payload({"mode": "outer_mode", "state": {"voltage_v": 24.0, "mode": "inner_ap"}})
+        self.assertIsNotNone(p_nested)
+        self.assertEqual(p_nested["wifi_mode"], "inner_ap")
+
+        p_pref = parse_wpm_payload({"voltage_v": 24.0, "wifi_mode": "STA", "mode": "ap_provision"})
+        self.assertIsNotNone(p_pref)
+        self.assertEqual(p_pref["wifi_mode"], "STA")
+
+        async def _run():
+            # 3. Concurrency-2, skip_hosts, early return on first valid hit
+            lock = threading.Lock()
+            in_flight = 0
+            max_in_flight = 0
+            probed_urls = []
+            release_slow = threading.Event()
+
+            def fake_fetch(url: str, timeout_s: float = MAX_WPM_TIMEOUT_S):
+                nonlocal in_flight, max_in_flight
+                with lock:
+                    probed_urls.append(url)
+                    in_flight += 1
+                    if in_flight > max_in_flight:
+                        max_in_flight = in_flight
+                try:
+                    if "10.0.0.1" in url:
+                        return {"voltage_v": 24.5, "current_a": 2.0, "mode": "ap_provision"}
+                    release_slow.wait(timeout=0.6)
+                    raise TimeoutError("simulated slow host")
+                finally:
+                    with lock:
+                        in_flight -= 1
+
+            with mock.patch("mc02_console.wpm_pro.fetch_wpm_state_sync", side_effect=fake_fetch):
+                t0 = time.monotonic()
+                found = await discover_wpm_pro(
+                    hosts=["10.0.0.99", "10.0.0.1", "10.0.0.2", "10.0.0.3", "10.0.0.4"],
+                    skip_hosts=["10.0.0.99"],
+                )
+                elapsed = time.monotonic() - t0
+            release_slow.set()
+            self.assertIsNotNone(found)
+            self.assertEqual(found[0], "http://10.0.0.1/api/state")
+            self.assertEqual(found[1]["wifi_mode"], "ap_provision")
+            self.assertLess(elapsed, 0.35)
+            self.assertLessEqual(max_in_flight, 2)
+            self.assertNotIn("http://10.0.0.99/api/state", probed_urls)
+            self.assertNotIn("http://10.0.0.3/api/state", probed_urls)
+            self.assertNotIn("http://10.0.0.4/api/state", probed_urls)
+
+            # 4. 3 consecutive failures before connected=False
+            fail_mode = {"fail": False}
+
+            async def handle_client(reader: asyncio.StreamReader, writer: asyncio.StreamWriter):
+                try:
+                    await reader.readuntil(b"\r\n\r\n")
+                    if fail_mode["fail"]:
+                        writer.write(b"HTTP/1.1 500 Internal Server Error\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                    else:
+                        body = json.dumps({"voltage_v": 24.4, "current_a": 1.5, "mode": "ap_provision"}).encode("utf-8")
+                        hdr = (
+                            "HTTP/1.1 200 OK\r\n"
+                            "Content-Type: application/json\r\n"
+                            f"Content-Length: {len(body)}\r\n"
+                            "Connection: close\r\n\r\n"
+                        ).encode("ascii")
+                        writer.write(hdr + body)
+                    await writer.drain()
+                finally:
+                    writer.close()
+                    await writer.wait_closed()
+
+            srv = await asyncio.start_server(handle_client, "127.0.0.1", 0)
+            port = srv.sockets[0].getsockname()[1]
+            poller = WpmProPoller()
+            try:
+                ok = await poller.start(f"127.0.0.1:{port}", poll_hz=10.0)
+                self.assertTrue(ok)
+                deadline = asyncio.get_running_loop().time() + 2.0
+                while asyncio.get_running_loop().time() < deadline and poller.rx_count < 2:
+                    await asyncio.sleep(0.02)
+                self.assertTrue(poller.connected)
+                self.assertEqual(poller.consecutive_errors, 0)
+
+                # Stop background loop to step error transitions deterministically via _poll_loop timing
+                # Use direct fetch control via event-driven polling at 10 Hz
+                await poller.stop()
+                step_gate = asyncio.Event()
+                seq_responses = [
+                    {"voltage_v": 24.4, "current_a": 1.5, "mode": "ap_provision"},
+                    RuntimeError("drop 1"),
+                    RuntimeError("drop 2"),
+                    {"voltage_v": 24.3, "current_a": 1.6, "mode": "ap_provision"},
+                    RuntimeError("drop A"),
+                    RuntimeError("drop B"),
+                    RuntimeError("drop C"),
+                ]
+                call_idx = {"i": 0}
+                checkpoints = []
+
+                def scripted_fetch(url: str, timeout_s: float = MAX_WPM_TIMEOUT_S):
+                    i = call_idx["i"]
+                    call_idx["i"] += 1
+                    item = seq_responses[i]
+                    if isinstance(item, Exception):
+                        raise item
+                    return item
+
+                base_rx = poller.rx_count
+                base_err = poller.error_count
+                orig_emit = poller._emit_update
+
+                def capture_emit():
+                    orig_emit()
+                    if poller.enabled:
+                        checkpoints.append(
+                            (
+                                poller.connected,
+                                poller.consecutive_errors,
+                                poller.rx_count - base_rx,
+                                poller.error_count - base_err,
+                            )
+                        )
+                        if len(checkpoints) >= len(seq_responses):
+                            step_gate.set()
+
+                def scripted_fetch_safe(url: str, timeout_s: float = MAX_WPM_TIMEOUT_S):
+                    i = call_idx["i"]
+                    call_idx["i"] += 1
+                    if i >= len(seq_responses):
+                        raise RuntimeError("extra tick after script")
+                    item = seq_responses[i]
+                    if isinstance(item, Exception):
+                        raise item
+                    return item
+
+                poller._emit_update = capture_emit
+                with mock.patch("mc02_console.wpm_pro.fetch_wpm_state_sync", side_effect=scripted_fetch_safe):
+                    await poller.start(f"127.0.0.1:{port}", poll_hz=10.0)
+                    # Drop the initial emit from start()
+                    checkpoints.clear()
+                    await asyncio.wait_for(step_gate.wait(), timeout=2.5)
+                    await poller.stop()
+
+                poller._emit_update = orig_emit
+                # Expect transitions:
+                # 1. OK -> (True, 0, 1, 0)
+                # 2. Err1 -> (True, 1, 1, 1)
+                # 3. Err2 -> (True, 2, 1, 2)
+                # 4. OK -> (True, 0, 2, 2)
+                # 5. ErrA -> (True, 1, 2, 3)
+                # 6. ErrB -> (True, 2, 2, 4)
+                # 7. ErrC -> (False, 3, 2, 5)
+                self.assertEqual(
+                    checkpoints[:7],
+                    [
+                        (True, 0, 1, 0),
+                        (True, 1, 1, 1),
+                        (True, 2, 1, 2),
+                        (True, 0, 2, 2),
+                        (True, 1, 2, 3),
+                        (True, 2, 2, 4),
+                        (False, 3, 2, 5),
+                    ],
+                )
+
+                # Simulate offline state then confirm discover_and_start resets consecutive_errors
+                poller.consecutive_errors = 3
+                poller.connected = False
+                fail_mode["fail"] = False
+                found_url = await poller.discover_and_start(
+                    hosts=[f"127.0.0.1:{port}"], poll_hz=10.0
+                )
+                self.assertIsNotNone(found_url)
+                self.assertTrue(poller.connected)
+                self.assertEqual(poller.consecutive_errors, 0)
+                self.assertEqual(poller.sample["wifi_mode"], "ap_provision")
+            finally:
+                await poller.stop()
+                srv.close()
+                await srv.wait_closed()
+
+        asyncio.run(_run())
 
 
 if __name__ == "__main__":

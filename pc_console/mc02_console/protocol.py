@@ -120,7 +120,7 @@ ZERO_FLOOR_OP_COMMIT = 1
 ZERO_FLOOR_OP_SHOW = 2
 
 # Firmware sync & bus isolation metadata
-FIRMWARE_SYNC_TAG = "v6.3 bus-isolation · aabaf7a · v3b best"
+FIRMWARE_SYNC_TAG = "v6.3 vNext · 289eb3a · v3b best"
 BUS_FDCAN1_SUMMARY = "FDCAN1: 四髖 CyberGear (LF=5, LR=3, RF=4, RR=2) · 獨立匯流排"
 BUS_FDCAN2_SUMMARY = "FDCAN2: 雙輪電調 / 雲台 (與四髖 FDCAN1 硬隔離)"
 
@@ -140,9 +140,10 @@ MODEL_MIT_BIT_PURE_TORQUE = 1 << 1
 MODEL_MIT_BIT_LQR_ROUTE = 1 << 2
 MODEL_MIT_BIT_LEGACY_DIRECT = 1 << 3
 
-# 0x83 ACK detail codes for 0x0C / 0x0D
+# 0x83 ACK detail codes for 0x0C / 0x0D / 0x15
 ACK_DETAIL_IMU_OFFLINE = 0x100
 ACK_DETAIL_STOP_INCOMPLETE = 0x200
+ACK_DETAIL_HIP_ONLINE_HEALTHY = 0x1501
 
 ACT_PICO_RUMBLE_LED_TEST = 0x20
 ACT_PICO_LOCK_DS5_MAC = 0x21
@@ -425,6 +426,12 @@ def ack_detail_message(
         if detail_u32 != 0:
             return f"{mrad}, detail=0x{detail_u32:X}"
         return mrad
+    if (
+        cmd_id == ACT_CLEAR_HIP_ERROR
+        and status == ACK_ERR_UNSUPPORTED
+        and detail_u32 == ACK_DETAIL_HIP_ONLINE_HEALTHY
+    ):
+        return "target hip is online and healthy; MCU refused MIT 0xFB clear (0x1501)"
     if cmd_id in (ACT_READ_HIP_DIAG, ACT_CLEAR_HIP_ERROR, ACT_SET_IDLE_HIP_POLL):
         parts: List[str] = []
         if len(result_i16) >= 4 and any(v != 0 for v in result_i16):

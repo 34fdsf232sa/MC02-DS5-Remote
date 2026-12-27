@@ -559,7 +559,7 @@
       put("wpm-meta", ws.voltage_v != null
         ? `OUT:${ws.output_on === false ? "OFF" : "ON"} | BYPASS:${ws.protect_bypassed ? "YES" : "NO"} | PROT:${tripped.length ? tripped.join("+") : "OK"} | WiFi:${ws.wifi_mode || "--"} | meter:${ws.meter_time_ms ?? "--"}ms`
         : "尚未取得 WPM-PRO 狀態");
-      put("wpm-err", wpm.last_error || (wpm.discovering ? "正在掃描 192.168.4.100..107 & 192.168.4.1..." : (wpm.connected ? "WPM-PRO GET /api/state 正常" : "待命 (零代理 GET /api/state)")));
+      put("wpm-err", wpm.last_error || (wpm.discovering ? "正在掃描 192.168.4.1 / 192.168.4.100..107..." : (wpm.connected ? "WPM-PRO GET /api/state 正常" : "待命 (零代理 GET /api/state)")));
       put("wpm-cnt", `RX ${wpm.rx_count || 0} / ERR ${wpm.error_count || 0}`);
       const wBadge = $("wpm-badge");
       if (wBadge) {
@@ -1167,7 +1167,7 @@
       case "wpm-discover":
         state.wpmHzInput = Number($("inp-wpm-hz")?.value || state.wpmHzInput || 2);
         sendWs({ type: "wpm_discover", hz: state.wpmHzInput });
-        showAckBanner("正在平行掃描 192.168.4.100..107 與 192.168.4.1 (/api/state)...", true);
+        showAckBanner("正在掃描 192.168.4.1 / 192.168.4.100..107 (/api/state)...", true);
         return;
       case "wpm-reset-sag":
         sendWs({ type: "wpm_reset_sag" });

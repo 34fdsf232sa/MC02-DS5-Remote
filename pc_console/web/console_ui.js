@@ -177,13 +177,13 @@
       : "尚未取得 WPM-PRO 狀態";
     const wpmBody = `
       <div class="between">
-        <small>主機側零代理只讀 HTTP GET /api/state (timeout ≤ 1.5s，不經 Pico/MCU)</small>
+        <small>主機側零代理只讀 HTTP GET /api/state (timeout ≤ 2.5s，不經 Pico/MCU)</small>
         <span id="wpm-badge" class="badge ${wpmConnected ? "" : ((wpmEnabled || wpmDiscovering) ? "warn" : "outline")}">${wpmDiscovering ? "SCANNING" : (wpmConnected ? "LIVE" : (wpmEnabled ? (wpm.stale ? "STALE" : "POLLING") : "STOPPED"))}</span>
       </div>
       <div class="row" style="flex-wrap:wrap">
-        <label class="stack" style="flex:2"><small>WPM-PRO URL (/api/state)</small><input type="text" id="inp-wpm-url" placeholder="http://192.168.4.100/api/state (或點擊右側自動掃描)" value="${esc(st.wpmUrlInput || wpm.url || "")}"></label>
+        <label class="stack" style="flex:2"><small>WPM-PRO URL (/api/state)</small><input type="text" id="inp-wpm-url" placeholder="http://192.168.4.1/api/state (或點擊右側自動掃描)" value="${esc(st.wpmUrlInput || wpm.url || "")}"></label>
         <label class="stack" style="flex:0 0 90px"><small>POLL HZ</small><input type="number" id="inp-wpm-hz" min="0.5" max="10" step="0.5" value="${esc(st.wpmHzInput || wpm.poll_hz || 2)}"></label>
-        <button type="button" data-act="wpm-discover" style="flex:0 0 185px;align-self:end" ${wpmDiscovering ? "disabled" : ""}>${wpmDiscovering ? "掃描中..." : "自動掃描 192.168.4.100..107"}</button>
+        <button type="button" data-act="wpm-discover" style="flex:0 0 210px;align-self:end" ${wpmDiscovering ? "disabled" : ""}>${wpmDiscovering ? "掃描中..." : "自動掃描 192.168.4.1 / .100..107"}</button>
         <button type="button" data-act="wpm-toggle" class="${wpmEnabled ? "danger" : "primary"}" style="flex:0 0 140px;align-self:end">${wpmEnabled ? "停止輪詢" : "啟動輪詢"}</button>
         <button type="button" data-act="wpm-reset-sag" style="flex:0 0 115px;align-self:end">重置壓降基準</button>
       </div>
@@ -197,7 +197,7 @@
         <div><label>Board / Chip °C</label><output id="wpm-temps">${esc(tempsTxt)}</output></div>
       </div>
       <div class="well"><small id="wpm-meta" class="mono">${esc(metaTxt)}</small></div>
-      <div class="between"><small id="wpm-err">${esc(wpm.last_error || "待命 (零代理 GET /api/state，STA 192.168.4.100..107 / AP 192.168.4.1)")}</small><small id="wpm-cnt">RX ${wpm.rx_count || 0} / ERR ${wpm.error_count || 0}</small></div>
+      <div class="between"><small id="wpm-err">${esc(wpm.last_error || "待命 (零代理 GET /api/state，AP 192.168.4.1 / STA 192.168.4.100..107)")}</small><small id="wpm-cnt">RX ${wpm.rx_count || 0} / ERR ${wpm.error_count || 0}</small></div>
     `;
 
     return bandHtml(1, "無線鏈路與手柄橋接", "TRANSPORT // UDP-14550 // SERIAL // SIM")
@@ -341,7 +341,7 @@
     const tlm = st.tlm || {};
     const disarmed = !tlm.is_armed && !tlm.is_hw_enabled && !tlm.is_ds5_deadman;
     const specs = st.v63Specs || {};
-    const syncTag = specs.firmware_sync_tag || "v6.3 bus-isolation · aabaf7a · v3b best";
+    const syncTag = specs.firmware_sync_tag || "v6.3 vNext · 289eb3a · v3b best";
     const bus1 = specs.bus_fdcan1_summary || "FDCAN1: 四髖 CyberGear (LF=5, LR=3, RF=4, RR=2) · 獨立匯流排";
     const bus2 = specs.bus_fdcan2_summary || "FDCAN2: 雙輪電調 / 雲台 (與四髖 FDCAN1 硬隔離)";
     const guideBadge = g.loaded
@@ -814,7 +814,7 @@
     const disarmedNow = !tlm.is_armed && !tlm.is_hw_enabled && !tlm.is_ds5_deadman;
     const v63QuickBody = `
       <div class="v63-sync-strip">
-        <span class="badge knock">${esc(specs.firmware_sync_tag || "v6.3 bus-isolation · aabaf7a · v3b best")}</span>
+        <span class="badge knock">${esc(specs.firmware_sync_tag || "v6.3 vNext · 289eb3a · v3b best")}</span>
         <div class="bus-iso-chip"><strong>FDCAN1</strong><span>${esc(specs.bus_fdcan1_summary || "FDCAN1: 四髖 CyberGear (LF=5, LR=3, RF=4, RR=2)")}</span></div>
         <div class="bus-iso-chip"><strong>FDCAN2</strong><span>${esc(specs.bus_fdcan2_summary || "FDCAN2: 雙輪電調 / 雲台 (硬隔離)")}</span></div>
       </div>
