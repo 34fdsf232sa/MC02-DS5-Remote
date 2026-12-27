@@ -18,6 +18,7 @@ if str(PC_CONSOLE_DIR) not in sys.path:
 from mc02_console import keymap as km
 from mc02_console import protocol as proto
 from mc02_console.app import Mc02ConsoleApp
+from mc02_console.transports import sock_recvfrom_compat
 
 
 class _MiniWsClient:
@@ -122,7 +123,7 @@ class E2eUdpWsTest(unittest.TestCase):
             async def mock_pico_loop():
                 nonlocal client_addr, estop_count, mock_cli_seq
                 while True:
-                    data, addr = await loop.sock_recvfrom(pico_sock, 1024)
+                    data, addr = await sock_recvfrom_compat(loop, pico_sock, 1024)
                     if len(data) >= 3 and data[0] == proto.SOF0 and data[1] == proto.SOF1:
                         mtype = data[2]
                         if mtype == proto.MSG_APP_HELLO:
@@ -264,7 +265,7 @@ class E2eUdpWsTest(unittest.TestCase):
             async def mock_v63_loop():
                 nonlocal standup_mode, model_kind, mit_mode, mock_cli_seq
                 while True:
-                    data, addr = await loop.sock_recvfrom(pico_sock, 1024)
+                    data, addr = await sock_recvfrom_compat(loop, pico_sock, 1024)
                     if len(data) < 3 or data[0] != proto.SOF0 or data[1] != proto.SOF1:
                         continue
                     mtype = data[2]
@@ -464,7 +465,7 @@ class E2eUdpWsTest(unittest.TestCase):
             async def mock_vnext_loop():
                 nonlocal cli_seq
                 while True:
-                    data, addr = await loop.sock_recvfrom(pico_sock, 1024)
+                    data, addr = await sock_recvfrom_compat(loop, pico_sock, 1024)
                     if len(data) < 3 or data[0] != proto.SOF0 or data[1] != proto.SOF1:
                         continue
                     mtype = data[2]
@@ -618,6 +619,167 @@ class E2eUdpWsTest(unittest.TestCase):
                     await app.stop()
 
         asyncio.run(_run())
+
+    def test_sock_recvfrom_compat_py310_fallback_and_cancel(self):
+        # 1. Real SelectorEventLoop proxy hiding sock_recvfrom (Python 3.10 _UnixSelectorEventLoop)
+        sel_loop = asyncio.SelectorEventLoop()
+        try:
+            class _Py310LoopProxy:
+                def __init__(self, inner):
+                    self._inner = inner
+                    self.added = []
+                    self.removed = []
+
+                def create_future(self):
+                    return self._inner.create_future()
+
+                def add_reader(self, fd, cb, *args):
+                    self.added.append(fd)
+                    return self._inner.add_reader(fd, cb, *args)
+
+                def remove_reader(self, fd):
+                    self.removed.append(fd)
+                    return self._inner.remove_reader(fd)
+
+            proxy = _Py310LoopProxy(sel_loop)
+            self.assertFalse(hasattr(proxy, "sock_recvfrom"))
+
+            async def _run_selector():
+                rx_sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+                tx_sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+                rx_sock.bind(("127.0.0.1", 0))
+                rx_sock.setblocking(False)
+                rx_port = rx_sock.getsockname()[1]
+                rx_fd = rx_sock.fileno()
+                try:
+                    recv_task = sel_loop.create_task(sock_recvfrom_compat(proxy, rx_sock, 1024))
+                    await asyncio.sleep(0.02)
+                    tx_sock.sendto(b"PY310_OK", ("127.0.0.1", rx_port))
+                    data, sender = await asyncio.wait_for(recv_task, timeout=2.0)
+                    self.assertEqual(data, b"PY310_OK")
+                    self.assertEqual(sender[0], "127.0.0.1")
+                    self.assertIn(rx_fd, proxy.added)
+                    self.assertIn(rx_fd, proxy.removed)
+
+                    # Cancellation with no traffic must remove reader cleanly
+                    added_before = len(proxy.added)
+                    removed_before = len(proxy.removed)
+                    cancel_task = sel_loop.create_task(sock_recvfrom_compat(proxy, rx_sock, 1024))
+                    await asyncio.sleep(0.02)
+                    cancel_task.cancel()
+                    with self.assertRaises(asyncio.CancelledError):
+                        await cancel_task
+                    self.assertEqual(len(proxy.added), added_before + 1)
+                    self.assertGreaterEqual(len(proxy.removed), removed_before + 1)
+                    self.assertEqual(proxy.removed[-1], rx_fd)
+                finally:
+                    tx_sock.close()
+                    rx_sock.close()
+
+            sel_loop.run_until_complete(_run_selector())
+        finally:
+            sel_loop.close()
+
+        # 2. Deterministic fake selector loop: BlockingIOError retry + error propagation
+        async def _run_fake_selector():
+            real_loop = asyncio.get_running_loop()
+
+            class _FakeSelectorLoop:
+                def __init__(self):
+                    self.readers = {}
+                    self.removed = []
+
+                def create_future(self):
+                    return real_loop.create_future()
+
+                def add_reader(self, fd, cb):
+                    self.readers[fd] = cb
+
+                def remove_reader(self, fd):
+                    self.removed.append(fd)
+                    self.readers.pop(fd, None)
+
+            class _FakeSock:
+                def __init__(self, outcomes):
+                    self._outcomes = list(outcomes)
+
+                def fileno(self):
+                    return 42
+
+                def recvfrom(self, _bufsize):
+                    item = self._outcomes.pop(0)
+                    if isinstance(item, Exception):
+                        raise item
+                    return item
+
+            fake_loop = _FakeSelectorLoop()
+            retry_sock = _FakeSock(
+                [BlockingIOError(), BlockingIOError(), (b"RETRY_OK", ("127.0.0.1", 14550))]
+            )
+            task = asyncio.create_task(sock_recvfrom_compat(fake_loop, retry_sock, 1024))
+            await asyncio.sleep(0)
+            self.assertIn(42, fake_loop.readers)
+            # Spurious wakeup raises BlockingIOError -> reader stays registered and task stays pending
+            fake_loop.readers[42]()
+            self.assertIn(42, fake_loop.readers)
+            self.assertFalse(task.done())
+            # Next wakeup succeeds -> returns payload and removes reader
+            fake_loop.readers[42]()
+            res = await task
+            self.assertEqual(res, (b"RETRY_OK", ("127.0.0.1", 14550)))
+            self.assertNotIn(42, fake_loop.readers)
+            self.assertIn(42, fake_loop.removed)
+
+            err_loop = _FakeSelectorLoop()
+            err_sock = _FakeSock([BlockingIOError(), ConnectionResetError("boom")])
+            err_task = asyncio.create_task(sock_recvfrom_compat(err_loop, err_sock, 1024))
+            await asyncio.sleep(0)
+            self.assertIn(42, err_loop.readers)
+            err_loop.readers[42]()
+            with self.assertRaises(ConnectionResetError):
+                await err_task
+            self.assertNotIn(42, err_loop.readers)
+            self.assertIn(42, err_loop.removed)
+
+        asyncio.run(_run_fake_selector())
+
+        # 3. Missing add_reader fallback (e.g. Windows ProactorEventLoop on Python <3.11)
+        async def _run_no_add_reader():
+            real_loop = asyncio.get_running_loop()
+
+            class _NoReaderLoop:
+                def create_future(self):
+                    return real_loop.create_future()
+
+                def add_reader(self, _fd, _cb):
+                    raise NotImplementedError("add_reader not supported")
+
+                def remove_reader(self, _fd):
+                    raise NotImplementedError("remove_reader not supported")
+
+            rx_sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+            tx_sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+            rx_sock.bind(("127.0.0.1", 0))
+            rx_sock.setblocking(False)
+            rx_port = rx_sock.getsockname()[1]
+            try:
+                recv_task = asyncio.create_task(sock_recvfrom_compat(_NoReaderLoop(), rx_sock, 1024))
+                await asyncio.sleep(0.02)
+                tx_sock.sendto(b"POLL_OK", ("127.0.0.1", rx_port))
+                data, sender = await asyncio.wait_for(recv_task, timeout=2.0)
+                self.assertEqual(data, b"POLL_OK")
+                self.assertEqual(sender[0], "127.0.0.1")
+
+                cancel_task = asyncio.create_task(sock_recvfrom_compat(_NoReaderLoop(), rx_sock, 1024))
+                await asyncio.sleep(0.02)
+                cancel_task.cancel()
+                with self.assertRaises(asyncio.CancelledError):
+                    await cancel_task
+            finally:
+                tx_sock.close()
+                rx_sock.close()
+
+        asyncio.run(_run_no_add_reader())
 
 
 if __name__ == "__main__":

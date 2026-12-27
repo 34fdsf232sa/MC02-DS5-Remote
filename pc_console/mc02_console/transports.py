@@ -3,12 +3,13 @@
 from __future__ import annotations
 
 import asyncio
+import errno
 import glob
 import os
 import socket
 import threading
 import time
-from typing import Callable, Dict, List, Optional, Tuple
+from typing import Any, Callable, Dict, List, Optional, Tuple
 
 from . import protocol as proto
 from .demo_sim import DemoSimulator
@@ -22,6 +23,68 @@ except ImportError:
 
 def is_pyserial_available() -> bool:
     return serial is not None
+
+
+async def sock_recvfrom_compat(
+    loop: asyncio.AbstractEventLoop,
+    sock: socket.socket,
+    bufsize: int,
+) -> Tuple[bytes, Any]:
+    """Receive a UDP datagram across Python 3.8-3.14 (SelectorEventLoop <3.11 lacks sock_recvfrom)."""
+    native = getattr(loop, "sock_recvfrom", None)
+    if callable(native):
+        return await native(sock, bufsize)
+
+    try:
+        return sock.recvfrom(bufsize)
+    except (BlockingIOError, InterruptedError):
+        pass
+
+    fd = sock.fileno()
+    if fd < 0:
+        raise OSError(errno.EBADF, "Bad file descriptor")
+
+    fut: asyncio.Future = loop.create_future()
+
+    def _on_readable() -> None:
+        if fut.done():
+            return
+        try:
+            result = sock.recvfrom(bufsize)
+        except (BlockingIOError, InterruptedError):
+            return
+        except Exception as exc:
+            try:
+                loop.remove_reader(fd)
+            except Exception:
+                pass
+            if not fut.done():
+                fut.set_exception(exc)
+            return
+        try:
+            loop.remove_reader(fd)
+        except Exception:
+            pass
+        if not fut.done():
+            fut.set_result(result)
+
+    try:
+        loop.add_reader(fd, _on_readable)
+    except (NotImplementedError, AttributeError):
+        fut.cancel()
+        while True:
+            try:
+                return sock.recvfrom(bufsize)
+            except (BlockingIOError, InterruptedError):
+                await asyncio.sleep(0.005)
+
+    try:
+        return await fut
+    finally:
+        try:
+            loop.remove_reader(fd)
+        except Exception:
+            pass
 
 
 def list_serial_ports() -> List[Dict[str, str]]:
@@ -130,7 +193,7 @@ class UdpPicoTransport(BaseTransport):
         loop = asyncio.get_running_loop()
         while self._running and self._sock is not None:
             try:
-                data, sender = await loop.sock_recvfrom(self._sock, 2048)
+                data, sender = await sock_recvfrom_compat(loop, self._sock, 2048)
                 if not self._running:
                     break
                 if data:
