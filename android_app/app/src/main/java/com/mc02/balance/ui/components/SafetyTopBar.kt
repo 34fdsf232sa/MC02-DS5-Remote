@@ -52,7 +52,7 @@ import com.mc02.balance.transport.LinkMode
 import com.mc02.balance.ui.theme.Mc02Dimens
 import com.mc02.balance.ui.theme.Mc02TextStyles
 import com.mc02.balance.ui.theme.Mc02Theme
-import com.mc02.balance.viewmodel.BalanceUiState
+import com.mc02.balance.viewmodel.SafetyGateUiState
 import kotlinx.coroutines.delay
 
 /**
@@ -63,7 +63,7 @@ import kotlinx.coroutines.delay
  */
 @Composable
 fun SafetyTopBar(
-    state: BalanceUiState,
+    gate: SafetyGateUiState,
     onEmergencyStop: () -> Unit,
     onOpenVirtualPad: () -> Unit,
     onDismissAck: () -> Unit = {},
@@ -71,31 +71,30 @@ fun SafetyTopBar(
 ) {
     val p = Mc02Theme.palette
     val hairline = Mc02Dimens.hairlineDp()
-    val t = state.telemetry
-    val hasFault = t.rlMode == 3 || t.rlFault != 0
+    val hasFault = gate.rlMode == 3 || gate.rlFault != 0
 
     val linkDotColor = when {
-        !state.linkConnected -> p.ink3
-        state.isTelemetryStale -> p.amber
-        state.linkMode == LinkMode.WIFI_UDP -> p.mint
-        state.linkMode == LinkMode.BLE_GATT -> p.magenta
-        state.linkMode == LinkMode.DEMO_SIM -> p.amber
+        !gate.linkConnected -> p.ink3
+        gate.isTelemetryStale -> p.amber
+        gate.linkMode == LinkMode.WIFI_UDP -> p.mint
+        gate.linkMode == LinkMode.BLE_GATT -> p.magenta
+        gate.linkMode == LinkMode.DEMO_SIM -> p.amber
         else -> p.ink3
     }
     val linkLabel = when {
-        !state.linkConnected -> "离线"
-        state.linkMode == LinkMode.WIFI_UDP -> if (state.isTelemetryStale) "UDP 中断" else "UDP ${state.telemetryHz}Hz"
-        state.linkMode == LinkMode.BLE_GATT -> if (state.isTelemetryStale) "BLE 中断" else "BLE ${state.telemetryHz}Hz"
-        state.linkMode == LinkMode.DEMO_SIM -> "SIM ${state.telemetryHz}Hz"
+        !gate.linkConnected -> "离线"
+        gate.linkMode == LinkMode.WIFI_UDP -> if (gate.isTelemetryStale) "UDP 中断" else "UDP ${gate.telemetryHz}Hz"
+        gate.linkMode == LinkMode.BLE_GATT -> if (gate.isTelemetryStale) "BLE 中断" else "BLE ${gate.telemetryHz}Hz"
+        gate.linkMode == LinkMode.DEMO_SIM -> "SIM ${gate.telemetryHz}Hz"
         else -> "离线"
     }
 
     val stateKind = when {
         hasFault -> StateKind.FAULT
-        state.activeStandupPhase == StandupPhase.RECOVERY -> StateKind.RECOVERY
-        t.isArmed && t.rlMode == 2 -> StateKind.ACTIVE
-        t.isArmed && t.rlMode == 1 -> StateKind.SOFT
-        t.isArmed -> StateKind.ARMED
+        gate.activeStandupPhase == StandupPhase.RECOVERY -> StateKind.RECOVERY
+        gate.isArmed && gate.rlMode == 2 -> StateKind.ACTIVE
+        gate.isArmed && gate.rlMode == 1 -> StateKind.SOFT
+        gate.isArmed -> StateKind.ARMED
         else -> StateKind.LOCKED
     }
     val (stateLabel, stateDotColor, stateTextColor) = when (stateKind) {
@@ -140,7 +139,7 @@ fun SafetyTopBar(
                     )
                     Text(
                         text = linkLabel,
-                        color = if (state.linkConnected) p.ink else p.ink3,
+                        color = if (gate.linkConnected) p.ink else p.ink3,
                         style = Mc02TextStyles.metricCompact.copy(fontSize = 11.5.sp),
                         maxLines = 1,
                         softWrap = false
@@ -188,23 +187,23 @@ fun SafetyTopBar(
         }
 
         HeartbeatTickStrip(
-            rxCount = state.rxTelemetryCount,
-            isLive = state.linkConnected,
-            isStale = state.isTelemetryStale
+            rxCount = gate.rxPulseBucket,
+            isLive = gate.linkConnected,
+            isStale = gate.isTelemetryStale
         )
 
-        if (t.rlFault != 0) {
+        if (gate.rlFault != 0) {
             FaultStrip(
-                faultCode = t.rlFault,
-                faultMessage = BridgeProtocol.rlFaultName(t.rlFault)
+                faultCode = gate.rlFault,
+                faultMessage = BridgeProtocol.rlFaultName(gate.rlFault)
             )
         }
 
-        if (state.ackBannerVisible && state.lastAckBanner.isNotBlank()) {
+        if (gate.ackBannerVisible && gate.lastAckBanner.isNotBlank()) {
             AckStrip(
-                success = state.lastAckSuccess,
-                timestamp = state.lastAckTimestamp,
-                message = state.lastAckBanner,
+                success = gate.lastAckSuccess,
+                timestamp = gate.lastAckTimestamp,
+                message = gate.lastAckBanner,
                 onDismiss = onDismissAck
             )
         }

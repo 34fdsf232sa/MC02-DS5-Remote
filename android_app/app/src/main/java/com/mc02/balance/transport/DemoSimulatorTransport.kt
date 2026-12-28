@@ -759,6 +759,28 @@ class DemoSimulatorTransport(
                     activeKeymapHash.toLong()
                 )
             }
+            BridgeProtocol.ACT_CALIBRATE_IMU -> {
+                if (armed || recoveryActive || timedRunEndMs > System.currentTimeMillis()) {
+                    return AckFrame(seq, cmdId, BridgeProtocol.ACK_ERR_ARMED, IntArray(4), 0L)
+                }
+                AckFrame(seq, cmdId, BridgeProtocol.ACK_OK, intArrayOf(0, 0, 981, 1), 0L)
+            }
+            BridgeProtocol.ACT_SET_HIP_COMP -> {
+                val tailZero = (14..25).all { raw[it].toInt() == 0 }
+                if (argU8 !in 0..3 || !tailZero) {
+                    return AckFrame(seq, cmdId, BridgeProtocol.ACK_ERR_INVALID_ARG, IntArray(4), 0L)
+                }
+                val isQuery = argI16.all { it == 0 }
+                if (!isQuery && (armed || recoveryActive || timedRunEndMs > System.currentTimeMillis())) {
+                    return AckFrame(seq, cmdId, BridgeProtocol.ACK_ERR_ARMED, IntArray(4), 0L)
+                }
+                val resp = if (argU8 == 2) {
+                    intArrayOf(180, 180, 320, 2800)
+                } else {
+                    intArrayOf(100, 100, 0, 2800)
+                }
+                AckFrame(seq, cmdId, BridgeProtocol.ACK_OK, resp, configVersion, argU8.toLong())
+            }
             BridgeProtocol.ACT_CLEAR_HIP_ERROR -> {
                 val tailZero = (6..25).all { raw[it].toInt() == 0 }
                 if (armed || recoveryActive || timedRunEndMs > System.currentTimeMillis()) {

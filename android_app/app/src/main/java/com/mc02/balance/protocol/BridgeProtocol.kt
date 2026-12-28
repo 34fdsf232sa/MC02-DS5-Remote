@@ -56,7 +56,6 @@ object BridgeProtocol {
     const val ACT_EMERGENCY_STOP = 0x01
     @Deprecated("Deprecated reserved command ID (0x02); calibration removed in v3")
     const val ACT_PING_SENSORS = 0x02
-    @Deprecated("Deprecated reserved command ID (0x03); calibration removed in v3")
     const val ACT_CALIBRATE_IMU = 0x03
     @Deprecated("Deprecated reserved command ID (0x04); calibration removed in v3")
     const val ACT_SET_IMU_AXIS_MAP = 0x04
@@ -86,6 +85,8 @@ object BridgeProtocol {
     const val STAND_PREFLIGHT_V1_P2 = 0x5102
     const val ACT_SET_SAFE_PROFILE = 0x18
     const val ACT_SET_BUZZER_CFG = 0x19
+    const val ACT_BENCH_HIP_SWEEP = 0x1E
+    const val ACT_SET_HIP_COMP = 0x1F
 
     const val BUZZER_OP_QUERY = 0
     const val BUZZER_OP_UNMUTE = 1
@@ -93,7 +94,7 @@ object BridgeProtocol {
     const val BUZZER_OP_TEST = 3
 
     // Firmware & CAN bus isolation sync metadata (MC02-Infantry feat/rl-v6.3-deploy)
-    const val FIRMWARE_SYNC_TAG = "v6.3 vNext · 289eb3a · v3b best"
+    const val FIRMWARE_SYNC_TAG = "v6.3 vNext · fd6bf50 · v3b best"
     const val BUS_FDCAN1_SUMMARY = "FDCAN1 · 4×Mi Hips (ID2..5 / 0x006)"
     const val BUS_FDCAN2_SUMMARY = "FDCAN2 · 2×M3508 (0x202/0x204) + M2006 ID5 (0x205/0x1FF)"
 
@@ -326,6 +327,38 @@ object BridgeProtocol {
     fun encodePicoGetVersion(seq: Int): ByteArray =
         encodeAction(seq, ACT_PICO_GET_VERSION, 0)
 
+    fun encodeCalibrateImu(seq: Int): ByteArray =
+        encodeAction(seq, ACT_CALIBRATE_IMU, 0)
+
+    fun encodeQueryHipComp(seq: Int, hipIndex: Int): ByteArray {
+        require(hipIndex in 0..3) { "Hip index must be 0..3" }
+        return encodeAppCommand(
+            seq = seq,
+            cmdId = ACT_SET_HIP_COMP,
+            argU8 = hipIndex,
+            argI16 = IntArray(4),
+            argF32 = FloatArray(3)
+        )
+    }
+
+    fun tiltDegFromUpZ(upZ: Float): Float {
+        if (!upZ.isFinite()) return Float.NaN
+        val clamped = upZ.coerceIn(-1f, 1f)
+        return Math.toDegrees(kotlin.math.acos(clamped.toDouble())).toFloat()
+    }
+
+    fun isTiltWithinProfile(
+        upZ: Float,
+        profile: GroundSafeProfile,
+        overrideStartTiltDeg: Float? = null
+    ): Boolean {
+        if (!upZ.isFinite()) return false
+        val limitDeg = overrideStartTiltDeg ?: profile.startTiltDeg
+        val tiltDeg = tiltDegFromUpZ(upZ)
+        return tiltDeg.isFinite() && tiltDeg <= limitDeg + 0.05f &&
+            (overrideStartTiltDeg != null || upZ >= profile.startMinUpZ)
+    }
+
     fun formatPicoCapabilities(caps: Long): String {
         val tags = buildList {
             if (caps and PICO_CAP_CLI_0X05 != 0L) add("CLI")
@@ -492,6 +525,17 @@ object BridgeProtocol {
         }
         if (status != ACK_OK) return when (cmdId) {
             ACT_ZERO_HIPS_MEASURED -> "垂直标定拒绝 · ${formatMeasuredZeroRejectReason(status, detailU32)}"
+            ACT_CALIBRATE_IMU -> when (status) {
+                ACK_ERR_ARMED -> "底盘未完全失能，拒绝执行 IMU 校准"
+                ACK_ERR_SENSOR_OFFLINE -> "BMI088 IMU 离线，无法校准"
+                ACK_ERR_NOT_STATIONARY -> "IMU 校准失败：检测到晃动，请保持完全静止后重试"
+                else -> ackStatusMessage(status, detailU32)
+            }
+            ACT_SET_HIP_COMP -> when (status) {
+                ACK_ERR_ARMED -> "底盘未完全失能，拒绝修改髋关节补偿"
+                ACK_ERR_INVALID_ARG -> "髋关节补偿参数非法（index 0..3，保留字节需全零）"
+                else -> ackStatusMessage(status, detailU32)
+            }
             ACT_READ_HIP_DIAG -> when (status) {
                 ACK_ERR_INVALID_ARG -> "诊断索引或附加参数非法（索引须为 0..60，其余参数全零）"
                 ACK_ERR_UNSUPPORTED -> "控制器忙，无法获取诊断快照"
@@ -515,6 +559,25 @@ object BridgeProtocol {
             else -> ackStatusMessage(status, detailU32)
         }
         return when (cmdId) {
+            ACT_CALIBRATE_IMU -> if (resultI16.size >= 4) {
+                val ax = resultI16[0] / 100f
+                val ay = resultI16[1] / 100f
+                val az = resultI16[2] / 100f
+                "IMU 校准完成 · acc=[%.2f, %.2f, %.2f] m/s²".format(java.util.Locale.ROOT, ax, ay, az)
+            } else {
+                "IMU 静止水平校准完成"
+            }
+            ACT_SET_HIP_COMP -> if (resultI16.size >= 4) {
+                val hipIdx = reservedU32.toInt().coerceIn(0, 3)
+                val hipName = HIP_NAMES.getOrNull(hipIdx)?.substringBefore(' ') ?: "HIP#$hipIdx"
+                "补偿 $hipName: kp=${resultI16[0]}%% ff=${resultI16[1]}%% c=%.2fNm max=%.2fNm (cfg=v$detailU32)".format(
+                    java.util.Locale.ROOT,
+                    resultI16[2] / 100f,
+                    resultI16[3] / 100f
+                )
+            } else {
+                "已读取髋关节补偿 (cfg=v$detailU32)"
+            }
             ACT_ZERO_HIPS_MEASURED -> when {
                 (reservedU32 and ZERO_MEASURED_RES_PERSISTED_OK) != 0L ->
                     "垂直标定已写入 RAM 并持久化至 Sector 7 Flash · mrad ${resultI16.joinToString()}"
@@ -602,6 +665,8 @@ object BridgeProtocol {
         ACT_STAND_PREFLIGHT -> "P2 只读起身预检"
         ACT_SET_SAFE_PROFILE -> "切换安全档位 [0x18]"
         ACT_SET_BUZZER_CFG -> "蜂鸣器故障提示音配置 [0x19]"
+        ACT_BENCH_HIP_SWEEP -> "台架单髋扫掠 [0x1E]"
+        ACT_SET_HIP_COMP -> "髋关节补偿参数 [0x1F]"
         ACT_PICO_GET_VERSION -> "查询 Pico 2 W 版本 [0x25]"
         else -> "指令 0x${cmdId.toString(16).uppercase()}"
     }
@@ -920,23 +985,28 @@ enum class ChassisMode(val id: Int, val label: String) {
 }
 
 enum class GroundSafeProfile(
+    val index: Int,
     val code: String,
     val nameTag: String,
+    val chineseName: String,
+    val routeShort: String,
     val standupMode: StandupMode,
     val torqueScalePct: Int,
     val durationMs: Int,
     val hipCapNm: Float,
     val wheelCapNm: Float,
+    val startMinUpZ: Float,
+    val runMinUpZ: Float,
     val startTiltDeg: Float,
     val runTiltDeg: Float,
     val summary: String
 ) {
-    P0_DRY6("p0", "dry6", StandupMode.RL_UNIFIED_HEADLESS, 0, 6000, 0.0f, 0.0f, 15.0f, 30.0f, "6s 零力矩空跑/传感器干测"),
-    P1_PROBE6("p1", "probe6", StandupMode.RL_UNIFIED_HEADLESS, 35, 6000, 10.0f, 1.5f, 15.0f, 30.0f, "6s 低增益首轮动探针 (0.35×)"),
-    P2_STAND6_SAFE("p2", "stand6_safe", StandupMode.RL_UNIFIED_HEADLESS, 100, 6000, 12.5f, 3.0f, 20.0f, 37.0f, "6s 地面温和自起立 (Round 1 首选)"),
-    P3_STAND8_STD("p3", "stand8_std", StandupMode.RL_UNIFIED_HEADLESS, 100, 8000, 15.5f, 3.8f, 25.0f, 40.0f, "8s 标准自起立 + 平稳站姿维持"),
-    P4_STAND8_FULL("p4", "stand8_full", StandupMode.RL_UNIFIED_HEADLESS, 100, 8000, 18.0f, 4.1633f, 30.0f, 45.0f, "8s 全额定力矩开放行走上限"),
-    P5_LQR8_SAFE("p5", "lqr8_safe", StandupMode.LQR_HEADLESS, 100, 8000, 15.0f, 3.5f, 20.0f, 40.0f, "8s LQR+VMC Route 2 保守起身融合");
+    P0_DRY6(0, "p0", "dry6", "零力矩干测", "RL", StandupMode.RL_UNIFIED_HEADLESS, 0, 6000, 0.0f, 0.0f, 0.966f, 0.866f, 15.0f, 30.0f, "6s 零力矩空跑/传感器干测"),
+    P1_PROBE6(1, "p1", "probe6", "低增益探针", "RL", StandupMode.RL_UNIFIED_HEADLESS, 35, 6000, 10.0f, 1.5f, 0.966f, 0.866f, 15.0f, 30.0f, "6s 低增益首轮动探针 (0.35×)"),
+    P2_STAND6_SAFE(2, "p2", "stand6_safe", "安全自起立", "RL", StandupMode.RL_UNIFIED_HEADLESS, 100, 6000, 12.5f, 3.0f, 0.940f, 0.800f, 20.0f, 36.9f, "6s 地面温和自起立 (Round 1 首选)"),
+    P3_STAND8_STD(3, "p3", "stand8_std", "标准自起立", "RL", StandupMode.RL_UNIFIED_HEADLESS, 100, 8000, 15.5f, 3.8f, 0.906f, 0.766f, 25.0f, 40.0f, "8s 标准自起立 + 平稳站姿维持"),
+    P4_STAND8_FULL(4, "p4", "stand8_full", "全力矩行走", "RL", StandupMode.RL_UNIFIED_HEADLESS, 100, 8000, 18.0f, 4.1633f, 0.866f, 0.707f, 30.0f, 45.0f, "8s 全额定力矩开放行走上限"),
+    P5_LQR8_SAFE(5, "p5", "lqr8_safe", "LQR→RL 融合", "LQR→RL", StandupMode.LQR_HEADLESS, 100, 8000, 15.0f, 3.5f, 0.940f, 0.766f, 20.0f, 40.0f, "8s LQR+VMC Route 2 保守起身融合");
 
     companion object {
         fun fromCode(code: String): GroundSafeProfile? =

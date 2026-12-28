@@ -13,23 +13,23 @@ import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableIntStateOf
-import androidx.compose.runtime.saveable.rememberSaveable
-import androidx.compose.runtime.setValue
+import androidx.compose.runtime.remember
 import androidx.compose.ui.platform.LocalContext
-import com.mc02.balance.ui.components.VirtualGamepadOverlay
+import com.mc02.balance.ui.components.CalibrationWizardDialog
 import com.mc02.balance.ui.components.StandupGuideDialog
+import com.mc02.balance.ui.components.VirtualGamepadOverlay
 import com.mc02.balance.ui.screens.GamepadMappingScreen
 import com.mc02.balance.ui.screens.LinkAndDs5Screen
-import com.mc02.balance.ui.screens.RecordingsScreen
 import com.mc02.balance.ui.screens.OscilloscopeScreen
 import com.mc02.balance.ui.screens.Pose3dAndLegsScreen
+import com.mc02.balance.ui.screens.RecordingsScreen
 import com.mc02.balance.ui.screens.RlConsoleScreen
 import com.mc02.balance.ui.shell.Mc02AdaptiveScaffold
-import com.mc02.balance.ui.shell.NAV_TABS
 import com.mc02.balance.ui.theme.Mc02BalanceTheme
 import com.mc02.balance.ui.theme.Mc02ThemeMode
 import com.mc02.balance.viewmodel.BalanceViewModel
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.map
 
 class MainActivity : ComponentActivity() {
     private val viewModel: BalanceViewModel by viewModels()
@@ -42,7 +42,9 @@ class MainActivity : ComponentActivity() {
         )
         setContent {
             val themeMode by viewModel.themeMode.collectAsState()
-            val state by viewModel.uiState.collectAsState()
+            val linkConnected by remember(viewModel) {
+                viewModel.safetyGateState.map { it.linkConnected }.distinctUntilChanged()
+            }.collectAsState(initial = false)
 
             LaunchedEffect(themeMode) {
                 if (themeMode == Mc02ThemeMode.VOID) {
@@ -64,7 +66,7 @@ class MainActivity : ComponentActivity() {
                 }
             }
 
-            KeepScreenOnEffect(keepOn = state.linkConnected)
+            KeepScreenOnEffect(keepOn = linkConnected)
 
             Mc02BalanceTheme(mode = themeMode) {
                 Mc02CompanionApp(viewModel = viewModel, themeMode = themeMode)
@@ -91,35 +93,68 @@ private fun KeepScreenOnEffect(keepOn: Boolean) {
 
 @Composable
 private fun Mc02CompanionApp(viewModel: BalanceViewModel, themeMode: Mc02ThemeMode) {
-    val state by viewModel.uiState.collectAsState()
-    var currentTab by rememberSaveable { mutableIntStateOf(0) }
-    val safeTab = currentTab.coerceIn(0, NAV_TABS.lastIndex)
+    // Strictly collect ONLY pure navigation state here — 50 Hz telemetry never recomposes the nav tree or closes modals.
+    val nav by viewModel.navState.collectAsState()
 
-    if (state.virtualPadOpen) {
-        VirtualGamepadOverlay(state, viewModel, themeMode = themeMode)
+    if (nav.virtualPadOpen) {
+        val padState by viewModel.uiState.collectAsState()
+        VirtualGamepadOverlay(padState, viewModel, themeMode = themeMode)
     }
-    StandupGuideDialog(state, viewModel)
+    if (nav.standupGuideOpen) {
+        val guideState by viewModel.uiState.collectAsState()
+        StandupGuideDialog(guideState, viewModel)
+    }
+    if (nav.calibrationWizardOpen) {
+        CalibrationWizardDialog(viewModel = viewModel)
+    }
 
     Mc02AdaptiveScaffold(
-        state = state,
-        currentTab = safeTab,
-        onSelectTab = { currentTab = it.coerceIn(0, NAV_TABS.lastIndex) },
+        safetyGateFlow = viewModel.safetyGateState,
+        currentTab = nav.currentTab,
+        onSelectTab = viewModel::selectTab,
         onEmergencyStop = viewModel::triggerEmergencyStop,
         onOpenVirtualPad = { viewModel.setVirtualPadOpen(true) },
         onDismissAck = viewModel::dismissAckBanner
     ) {
-        when (safeTab) {
-            0 -> LinkAndDs5Screen(state = state, viewModel = viewModel)
-            1 -> GamepadMappingScreen(state = state, viewModel = viewModel)
-            2 -> Pose3dAndLegsScreen(state = state)
-            // Scope gets only its 25 Hz slice: unchanged list instance => skipped on 50 Hz telemetry-only frames
-            3 -> OscilloscopeScreen(
-                scopeSamples = state.scopeSamples,
-                scopePaused = state.scopePaused,
-                viewModel = viewModel
-            )
-            4 -> RlConsoleScreen(state = state, viewModel = viewModel)
-            5 -> RecordingsScreen(log = viewModel.diagnostics, state = state, viewModel = viewModel)
+        when (nav.currentTab) {
+            0 -> {
+                val linkState by viewModel.uiState.collectAsState()
+                LinkAndDs5Screen(state = linkState, viewModel = viewModel)
+            }
+            1 -> {
+                val mapState by viewModel.uiState.collectAsState()
+                GamepadMappingScreen(state = mapState, viewModel = viewModel)
+            }
+            2 -> {
+                val baseState by viewModel.uiState.collectAsState()
+                val pose by viewModel.livePoseState.collectAsState()
+                Pose3dAndLegsScreen(
+                    state = baseState.copy(
+                        linkConnected = pose.linkConnected,
+                        linkMode = pose.linkMode,
+                        lastTelemetryEpochMs = pose.lastTelemetryEpochMs,
+                        isTelemetryStale = pose.isTelemetryStale,
+                        telemetry = pose.telemetry,
+                        telemetryExt = pose.telemetryExt,
+                        hasTelemetryExt = pose.hasTelemetryExt,
+                        leftLegPose = pose.leftLegPose,
+                        rightLegPose = pose.rightLegPose
+                    )
+                )
+            }
+            3 -> {
+                val scope by viewModel.scopeState.collectAsState()
+                OscilloscopeScreen(
+                    scopeSamples = scope.scopeSamples,
+                    scopePaused = scope.scopePaused,
+                    viewModel = viewModel
+                )
+            }
+            4 -> RlConsoleScreen(viewModel = viewModel)
+            5 -> {
+                val recState by viewModel.uiState.collectAsState()
+                RecordingsScreen(log = viewModel.diagnostics, state = recState, viewModel = viewModel)
+            }
         }
     }
 }

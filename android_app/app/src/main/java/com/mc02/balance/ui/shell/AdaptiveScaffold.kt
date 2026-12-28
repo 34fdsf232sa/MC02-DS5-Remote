@@ -15,13 +15,16 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.material3.Scaffold
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.runtime.collectAsState
+import androidx.compose.runtime.getValue
 import androidx.compose.runtime.staticCompositionLocalOf
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.unit.dp
 import com.mc02.balance.ui.components.SafetyTopBar
 import com.mc02.balance.ui.theme.Mc02Theme
-import com.mc02.balance.viewmodel.BalanceUiState
+import com.mc02.balance.viewmodel.SafetyGateUiState
+import kotlinx.coroutines.flow.StateFlow
 
 enum class Mc02WidthClass {
     COMPACT,  // < 600.dp (portrait phone)
@@ -38,7 +41,7 @@ val LocalMc02WidthClass = staticCompositionLocalOf { Mc02WidthClass.COMPACT }
  */
 @Composable
 fun Mc02AdaptiveScaffold(
-    state: BalanceUiState,
+    safetyGateFlow: StateFlow<SafetyGateUiState>,
     currentTab: Int,
     onSelectTab: (Int) -> Unit,
     onEmergencyStop: () -> Unit,
@@ -66,8 +69,9 @@ fun Mc02AdaptiveScaffold(
                     containerColor = p.bg,
                     contentWindowInsets = WindowInsets(0, 0, 0, 0),
                     topBar = {
+                        val gate by safetyGateFlow.collectAsState()
                         SafetyTopBar(
-                            state = state,
+                            gate = gate,
                             onEmergencyStop = onEmergencyStop,
                             onDismissAck = onDismissAck,
                             onOpenVirtualPad = onOpenVirtualPad,
@@ -100,8 +104,9 @@ fun Mc02AdaptiveScaffold(
                         .background(p.bg)
                         .imePadding()
                 ) {
+                    val gate by safetyGateFlow.collectAsState()
                     SafetyTopBar(
-                        state = state,
+                        gate = gate,
                         onEmergencyStop = onEmergencyStop,
                         onDismissAck = onDismissAck,
                         onOpenVirtualPad = onOpenVirtualPad,
