@@ -157,13 +157,7 @@ fun LinkAndDs5Screen(
         ModuleIndexBand(
             index = "01",
             title = "链路与手柄",
-            tag = "LINK // CALIBRATION // DS5"
-        )
-
-        CalibrationQuickEntryCard(
-            state = state,
-            onOpenWizard = { viewModel.openCalibrationWizard() },
-            onGoToStrategy = { viewModel.selectTab(4) }
+            tag = "LINK // DS5 HUD // UDP 14550"
         )
 
         if (!state.bridgeStatus.isBtConnected) {
@@ -270,101 +264,6 @@ fun LinkAndDs5Screen(
         }
 
         Spacer(modifier = Modifier.height(Mc02Dimens.PanelGap))
-    }
-}
-
-@Composable
-private fun CalibrationQuickEntryCard(
-    state: BalanceUiState,
-    onOpenWizard: () -> Unit,
-    onGoToStrategy: () -> Unit
-) {
-    val p = Mc02Theme.palette
-    val t = state.telemetry
-    val fresh = state.hasFreshTelemetry
-    val freshImu = fresh && t.isImuOnline && t.attitudeValid && t.upInBody.size >= 3
-    val levelOk = freshImu && BridgeProtocol.isVerticalShinLevelOk(t.upInBody)
-    val upZ = t.upInBody.getOrElse(2) { Float.NaN }
-    val tiltDeg = if (freshImu) BridgeProtocol.tiltDegFromUpZ(upZ) else Float.NaN
-
-    Panel(
-        index = 0,
-        title = "校准向导 · 户外测试前核验",
-        tag = "0x14 // 0x03 // P2·P3·P4",
-        subtitle = "集中完成小腿垂直标定（Sector 7 持久化）、IMU 校准与 5 秒方向验证，并实时查看 P2/P3/P4 倾角裕度。",
-        accentShardColor = when (state.measuredZeroPersistState) {
-            1 -> p.mint
-            2 -> p.danger
-            else -> p.cobalt
-        }
-    ) {
-        Row(
-            modifier = Modifier
-                .fillMaxWidth()
-                .background(p.surfaceRaised)
-                .exposedMatrix(cols = 3, rows = 1, lineColor = p.matrixLine, drawOuterBorder = true)
-        ) {
-            MatrixCell(
-                label = "四髋 / 持久化",
-                value = when {
-                    state.measuredZeroPersistState == 1 -> "FLASH OK"
-                    state.measuredZeroPersistState == 2 -> "FLASH ERR"
-                    fresh && t.areHipsOnline -> "4/4 在线"
-                    else -> "WAIT"
-                },
-                valueColor = when {
-                    state.measuredZeroPersistState == 1 -> p.mintInk
-                    state.measuredZeroPersistState == 2 -> p.danger
-                    fresh && t.areHipsOnline -> p.ink
-                    else -> p.ink3
-                },
-                valueStyle = Mc02TextStyles.metricCompact,
-                modifier = Modifier.weight(1f)
-            )
-            MatrixCell(
-                label = "平地水平",
-                value = when {
-                    !freshImu -> "WAIT"
-                    levelOk -> "PASS"
-                    else -> "TILT"
-                },
-                valueColor = when {
-                    !freshImu -> p.ink3
-                    levelOk -> p.mintInk
-                    else -> p.danger
-                },
-                valueStyle = Mc02TextStyles.metricCompact,
-                modifier = Modifier.weight(1f)
-            )
-            MatrixCell(
-                label = "倾角 / 门限",
-                value = if (freshImu && tiltDeg.isFinite()) {
-                    "%.1f°/%d°".format(tiltDeg, state.selectedGroundProfile.startTiltDeg.toInt())
-                } else {
-                    "--"
-                },
-                valueColor = when {
-                    !freshImu || !tiltDeg.isFinite() -> p.ink3
-                    BridgeProtocol.isTiltWithinProfile(upZ, state.selectedGroundProfile) -> p.mintInk
-                    else -> p.amberInk
-                },
-                valueStyle = Mc02TextStyles.metricCompact,
-                modifier = Modifier.weight(1f)
-            )
-        }
-        PrimaryKey(
-            text = "打开校准向导 · 0x14 垂直标定 / 0x03 IMU / 姿态检查",
-            ledColor = p.cobalt,
-            onClick = onOpenWizard,
-            modifier = Modifier.fillMaxWidth()
-        )
-        SecondaryKey(
-            text = "前往 05 策略页选择 P0..P5 启动",
-            sublabel = "0x18 选档 · 0x0D 定时运行 · 0x0C 解锁",
-            onClick = onGoToStrategy,
-            minHeight = 42.dp,
-            modifier = Modifier.fillMaxWidth()
-        )
     }
 }
 

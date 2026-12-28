@@ -34,8 +34,7 @@ data class StandupGuideState(
 object StandupGuideFlow {
     fun observe(
         guide: StandupGuideState, realLink: Boolean, fresh: Boolean,
-        count: Long, generation: Long, config: String, t: TelemetryFrame, nowMs: Long = 0L,
-        minStartUpZ: Float = 0.94f
+        count: Long, generation: Long, config: String, t: TelemetryFrame, nowMs: Long = 0L
     ): StandupGuideState {
         if (guide.stage == GuideStage.CLOSED) return guide
         val changed = guide.confirmedAtMs != null && (
@@ -44,7 +43,7 @@ object StandupGuideFlow {
                 t.qHipRad.indices.any { !t.qHipRad[it].isFinite() || abs(t.qHipRad[it]-guide.confirmedHips[it]) > 0.02f } ||
                 t.upInBody.size != guide.confirmedUp.size ||
                 t.upInBody.indices.any { !t.upInBody[it].isFinite() || abs(t.upInBody[it]-guide.confirmedUp[it]) > 0.01f })
-        val physicalChecks = StandupGuideChecks.evaluate(realLink, fresh, true, t, minStartUpZ)
+        val physicalChecks = StandupGuideChecks.evaluate(realLink, fresh, true, t)
         val physicalInvalid = physicalChecks.any { it.passed == false }
         val invalid = physicalInvalid || !realLink || !fresh || changed || !t.attitudeValid || !t.isImuOnline ||
             !t.areHipsOnline || t.rlMode != 0 || t.rlFault != 0 || t.isArmed || t.isHwEnabled || t.isDs5Deadman
@@ -60,7 +59,7 @@ object StandupGuideFlow {
             if (valid) next.preflight!!.detail + "，配置版本 " + next.preflightConfigVersion
             else next.preflight?.takeIf { !it.passed }?.detail ?: "等待确认后的 0x17 预检，有效期从请求发出起 500 ms",
             firmware = true)
-        val checks = StandupGuideChecks.evaluate(realLink, fresh, post, t, minStartUpZ) + firmware
+        val checks = StandupGuideChecks.evaluate(realLink, fresh, post, t) + firmware
         return next.copy(
             stage = if (next.stage == GuideStage.MENU && !checks.all { it.passed == true }) GuideStage.VERIFY else next.stage,
             checks = checks,
@@ -106,7 +105,7 @@ object StandupGuideFlow {
 object StandupGuideChecks {
     val referenceHips = floatArrayOf(-0.36950f, 0.55903f, -0.36951f, 0.56029f)
 
-    fun geometry(q: FloatArray, upZ: Float, minStartUpZ: Float = 0.94f): List<GuideCheck> {
+    fun geometry(q: FloatArray, upZ: Float): List<GuideCheck> {
         if (q.size != 4 || q.any { !it.isFinite() } || !upZ.isFinite()) {
             return listOf(GuideCheck("关节与姿态数值", false, "数据缺失或非有限值"))
         }
@@ -114,24 +113,18 @@ object StandupGuideChecks {
         val fold = FloatArray(2) { 0.325f - (q[it * 2] - q[it * 2 + 1]) / 2f }
         val crouched = fold.all { it in 0.45f..0.86f }
         val standing = fold.all { it in -0.08f..0.10f }
-        val tiltDetail = if (minStartUpZ == 0.94f) {
-            "up_z ≥ 0.94"
-        } else {
-            "up_z ≥ %.3f".format(java.util.Locale.ROOT, minStartUpZ)
-        }
         return listOf(
             GuideCheck("每髋角", q.all { abs(it) < 0.80f }, "四髋绝对值 < 0.80 rad"),
             GuideCheck("左右髋差", (0..1).all { q[it*2] - q[it*2+1] > -1.16f && q[it*2] - q[it*2+1] < 1.06f }, "各侧 −1.16 < 前髋−后髋 < +1.06 rad"),
             GuideCheck("双侧摆角", swing.all { abs(it) <= 0.12f }, "摆角绝对值 ≤ 0.12 rad"),
             GuideCheck("左右对称", abs(q[0]-q[2]) <= 0.08f && abs(q[1]-q[3]) <= 0.08f, "前、后对应髋角差各 ≤ 0.08 rad"),
             GuideCheck("折叠窗口", crouched || standing, "两侧同时收腿 [0.45,0.86] 或同时近站立 [−0.08,0.10]"),
-            GuideCheck("启动倾角", upZ >= minStartUpZ, tiltDetail)
+            GuideCheck("启动倾角", upZ >= 0.94f, "up_z ≥ 0.94")
         )
     }
 
     fun evaluate(
-        realLink: Boolean, fresh: Boolean, postConfirmFrame: Boolean, t: TelemetryFrame,
-        minStartUpZ: Float = 0.94f
+        realLink: Boolean, fresh: Boolean, postConfirmFrame: Boolean, t: TelemetryFrame
     ): List<GuideCheck> {
         val observed = listOf(
         GuideCheck("实车连接", realLink, "仅实时 Wi-Fi / BLE 实车数据"),
@@ -143,7 +136,7 @@ object StandupGuideChecks {
             t.gyroRadS.sumOf { it.toDouble()*it } <= 0.40*0.40 &&
             t.dqWheelRadS.size == 2 && t.dqWheelRadS.all { it.isFinite() && abs(it) <= 3.00f },
             "陀螺范数 ≤ 0.40 rad/s、轮速绝对值 ≤ 3.00 rad/s；髋速与采样连续性见下方固件预检")
-    ) + geometry(t.qHipRad, t.upInBody.getOrElse(2) { Float.NaN }, minStartUpZ)
+    ) + geometry(t.qHipRad, t.upInBody.getOrElse(2) { Float.NaN })
 
         if (realLink && fresh && t.attitudeValid && t.isImuOnline && t.areHipsOnline) return observed
         return observed.mapIndexed { index, check ->

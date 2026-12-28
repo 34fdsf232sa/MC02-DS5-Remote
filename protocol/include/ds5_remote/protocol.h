@@ -71,7 +71,7 @@ enum {
 enum {
   DS5_ACT_EMERGENCY_STOP = 0x01,       // 紧急停机并解锁归零（任意状态下立即生效）
   DS5_ACT_PING_SENSORS = 0x02,         // [DEPRECATED / RESERVED] 旧版零增益轮询四路小米关节编码器
-  DS5_ACT_CALIBRATE_IMU = 0x03,        // 静止采样校准 BMI088 陀螺零偏并初始化重力水平面（MC02 fd6bf504 已启用）
+  DS5_ACT_CALIBRATE_IMU = 0x03,        // [DEPRECATED / RESERVED] 旧版静止采样校准 BMI088 陀螺零偏
   DS5_ACT_SET_IMU_AXIS_MAP = 0x04,     // [DEPRECATED / RESERVED] 旧版更新 IMU 轴映射
   DS5_ACT_ZERO_HIPS_NOMINAL = 0x05,    // [DEPRECATED / RESERVED] 旧版捕获四髋名义零点偏移
   DS5_ACT_ZERO_HIPS_PRESET = 0x06,     // [DEPRECATED / RESERVED] 旧版恢复预设/原始零点
@@ -106,18 +106,10 @@ enum {
   //      detail_u32=config_version_, reserved_u32=(uint16_t)start_tilt_cdeg | ((uint32_t)(uint16_t)run_tilt_cdeg << 16)。
   DS5_ACT_SET_SAFE_PROFILE = 0x18,
 
-  // 0x19: 车端 TIM12_CH2 蜂鸣器故障提示音配置。0x1A..0x1D 预留给底盘。
+  // 0x19: 车端 TIM12_CH2 蜂鸣器故障提示音配置。0x1A..0x1F 预留给底盘。
   // Request: arg_u8=0 query / 1 unmute / 2 mute+stop / 3 disarmed test tone_id (arg_i16[0]=0..15; 其余字节全 0)。
   // ACK: result_i16=[muted(0/1), playing(0/1), last_tone_id, tier(1=NPWM,2=ADPCM)], detail=0, reserved=0。
   DS5_ACT_SET_BUZZER_CFG = 0x19,
-
-  // 0x1E: Bench-only (MC02_BENCH_MODE=ON) single-hip sweep.
-  DS5_ACT_BENCH_HIP_SWEEP = 0x1E,
-
-  // 0x1F: Per-hip compensation query/setter (disarmed-only writes; MC02 fd6bf504).
-  // Request: arg_u8=hip(0..3), arg_i16=[kp_scale_pct(50..300), ff_scale_pct(50..300), coulomb_cNm(0..600), max_tau_cNm(0..2800)], f32=0; query if all i16==0.
-  // ACK: result_i16=[kp_scale_pct, ff_scale_pct, coulomb_cNm, max_tau_cNm], detail_u32=config_version, reserved_u32=hip_index.
-  DS5_ACT_SET_HIP_COMP = 0x1F,
 
   // Pico 2 W 本地处理的桥接管理命令 (0x20..0x2F)
   DS5_ACT_PICO_RUMBLE_LED_TEST = 0x20, // arg_i16 = [r, g, b, rumble]，测试当前配对手柄灯条与震动

@@ -28,7 +28,6 @@ import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
-import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableIntStateOf
@@ -51,7 +50,6 @@ import androidx.compose.ui.unit.sp
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
 import com.mc02.balance.protocol.BridgeProtocol
-import com.mc02.balance.protocol.GroundSafeProfile
 import com.mc02.balance.protocol.StandupMode
 import com.mc02.balance.protocol.StandupPhase
 import com.mc02.balance.ui.canvas.DwtBudgetGauge
@@ -79,39 +77,79 @@ import com.mc02.balance.ui.theme.Mc02TextStyles
 import com.mc02.balance.ui.theme.Mc02Theme
 import com.mc02.balance.viewmodel.BalanceUiState
 import com.mc02.balance.viewmodel.BalanceViewModel
-import com.mc02.balance.viewmodel.RlSubSheet
-import com.mc02.balance.viewmodel.SafetyGateUiState
 import java.util.Locale
 import kotlin.math.abs
 import kotlin.math.max
 import kotlin.math.roundToInt
 
+private enum class RlSubSheet {
+    NONE,
+    TUNING,
+    DIAGNOSTICS
+}
+
 /**
- * Consolidated Swiss/Braun Strategy & Launch console:
- * - Decoupled from 50 Hz telemetry: screen root collects only pure [navState] and coarse [safetyGateState].
- * - Level 1 exposes the unmistakable P0..P5 [0x18] selector right above direct [0x0D]/[0x0C] launch controls,
- *   profile-matched tilt readiness (never hard-blocking P3/P4/P5 with P2-only 20°), collapsible [0x0B] limits,
- *   leaf-collected 4-metric health strip, and 2 disclosure rows backed by [navState.rlSubSheet].
+ * Consolidated Swiss/Braun Policy & Standup console:
+ * Level 1 exposes only real, non-conflicting daily controls (Standup Guide CTA, Arm/Disarm,
+ * 2-way 0x0F route switch, 0x0A torque gain, 4-metric health strip, and 2 disclosure rows).
+ * Level 2 consolidates calibration/tuning/timed-runs into TUNING and diagnostics/guards/DWT
+ * into DIAGNOSTICS, preserving every active firmware safety workflow without dead stubs.
  */
 @Composable
 fun RlConsoleScreen(
+    state: BalanceUiState,
     viewModel: BalanceViewModel
 ) {
     val p = Mc02Theme.palette
     val hairline = Mc02Dimens.hairlineDp()
-    val hairlinePx = with(LocalDensity.current) { hairline.toPx() }
+    val t = state.telemetry
+    val fresh = state.hasFreshTelemetry
 
-    val nav by viewModel.navState.collectAsState()
-    val gate by viewModel.safetyGateState.collectAsState()
-
-    val selectedProfile = gate.selectedGroundProfile
-    val activeMode = gate.activeStandupMode
-    var selectedTimedSec by rememberSaveable { mutableIntStateOf(selectedProfile.durationMs / 1000) }
+    var activeSheet by rememberSaveable { mutableStateOf(RlSubSheet.NONE) }
     var teleopExpanded by rememberSaveable { mutableStateOf(false) }
+    var torqueSliderPct by remember { mutableFloatStateOf(t.torqueScalePct.toFloat()) }
+    var vxLimit by remember { mutableFloatStateOf(state.teleopMaxVx) }
+    var wzLimit by remember { mutableFloatStateOf(state.teleopMaxWz) }
+    var dzLimit by remember { mutableFloatStateOf(state.teleopMaxDz) }
 
-    LaunchedEffect(selectedProfile) {
-        selectedTimedSec = (selectedProfile.durationMs / 1000).coerceIn(2, 8)
+    LaunchedEffect(t.torqueScalePct) {
+        torqueSliderPct = t.torqueScalePct.toFloat()
     }
+    LaunchedEffect(state.teleopMaxVx, state.teleopMaxWz, state.teleopMaxDz) {
+        vxLimit = state.teleopMaxVx
+        wzLimit = state.teleopMaxWz
+        dzLimit = state.teleopMaxDz
+    }
+
+    val torqueUiPct = torqueSliderPct.roundToInt()
+    val torqueUnsynced = abs(torqueUiPct - t.torqueScalePct) > 1
+    val teleopDirty = abs(vxLimit - state.teleopMaxVx) > 0.01f ||
+        abs(wzLimit - state.teleopMaxWz) > 0.01f ||
+        abs(dzLimit - state.teleopMaxDz) > 0.001f
+
+    val activeMode = state.activeStandupMode
+    val cliProfileLabel = state.mc02CliStatus?.profile?.ifBlank { "USB待查" } ?: "USB待查"
+    val routeReadOnlyLabel = when (activeMode) {
+        StandupMode.RL_UNIFIED_HEADLESS -> "P2 · RL一体"
+        StandupMode.LQR_HEADLESS -> "P5 · LQR→RL"
+        else -> activeMode.label
+    }
+    val deviatedFromP2 = fresh && (
+        activeMode != StandupMode.RL_UNIFIED_HEADLESS ||
+            t.torqueScalePct != 100 ||
+            state.mc02CliStatus?.profile?.equals("custom", ignoreCase = true) == true
+        )
+
+    val maxTiltDeg = max(abs(t.rollDeg), abs(t.pitchDeg))
+    val onlineCount = listOf(
+        t.isImuOnline,
+        t.isHipMotorOnline(0),
+        t.isHipMotorOnline(1),
+        t.isHipMotorOnline(2),
+        t.isHipMotorOnline(3),
+        t.isWheelMotorOnline(0),
+        t.isWheelMotorOnline(1)
+    ).count { it }
 
     Column(
         modifier = Modifier
@@ -122,11 +160,51 @@ fun RlConsoleScreen(
     ) {
         ModuleIndexBand(
             index = "05",
-            title = "策略与启动",
-            tag = "${selectedProfile.code.uppercase()} // ${selectedProfile.routeShort}"
+            title = "策略与起身",
+            tag = activeMode.label
         )
 
-        // Block 1: Prominent P0..P5 Profile Selector [0x18]
+        // Block 1: Core actions (Standup Guide CTA + Arm / Disarm)
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .background(p.surface)
+                .padding(horizontal = 16.dp, vertical = 14.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
+            PrimaryKey(
+                text = "打开起身准备引导",
+                onClick = viewModel::openStandupGuide,
+                modifier = Modifier.fillMaxWidth()
+            )
+            if (t.isArmed) {
+                DangerKey(
+                    text = "运行待命中 — 点击立即锁定停机",
+                    sublabel = "ARMED · 点击失能",
+                    onClick = { viewModel.setArmTeleop(false) },
+                    modifier = Modifier.fillMaxWidth()
+                )
+            } else {
+                HoldToConfirmKey(
+                    text = "解锁遥控待命",
+                    sublabel = if (state.feedbackWait.isEmpty()) {
+                        "长按 1.2s · 按住 L1 激活"
+                    } else {
+                        "等待 ${state.feedbackWait.joinToString("、")}"
+                    },
+                    enabled = true,
+                    durationMs = 1200,
+                    fillColor = p.amber,
+                    fillInkColor = Color.Black,
+                    onConfirm = { viewModel.setArmTeleop(true) },
+                    modifier = Modifier.fillMaxWidth()
+                )
+            }
+        }
+
+        val hairlinePx = with(LocalDensity.current) { hairline.toPx() }
+
+        // Block 2A: Current MCU policy & profile (read-only — never triggers custom override)
         Column(
             modifier = Modifier
                 .fillMaxWidth()
@@ -139,252 +217,228 @@ fun RlConsoleScreen(
                 horizontalArrangement = Arrangement.SpaceBetween,
                 verticalAlignment = Alignment.CenterVertically
             ) {
-                Text("选择启动档位 [0x18]", color = p.ink, style = Mc02TextStyles.titlePanel)
+                Text("当前车端策略（只读）", color = p.ink3, style = Mc02TextStyles.microLabel)
                 Text(
-                    text = if (gate.isArmed) "运行中 · 先停机再切档" else "v3b best · PureTorque",
-                    color = if (gate.isArmed) p.amberInk else p.ink3,
+                    text = "v3b best · PureTorque",
+                    color = p.ink2,
                     style = Mc02TextStyles.codeTag,
                     maxLines = 1,
-                    overflow = TextOverflow.Ellipsis
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.padding(start = 8.dp)
                 )
             }
 
-            // 2-column × 3-row unmistakable P0..P5 grid
-            val rows = GroundSafeProfile.entries.chunked(2)
-            Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                rows.forEach { pair ->
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.spacedBy(6.dp)
-                    ) {
-                        pair.forEach { prof ->
-                            val isSelected = selectedProfile == prof
-                            val isConfirmed = gate.confirmedProfileIdx == prof.index
-                            val borderColor = when {
-                                isConfirmed -> p.mint
-                                isSelected -> p.cobalt
-                                else -> p.matrixLine
-                            }
-                            val bgColor = when {
-                                isConfirmed -> p.surfaceRaised
-                                isSelected -> p.surfaceRaised
-                                else -> p.surface
-                            }
-                            val canSwitch = !gate.isArmed && gate.linkConnected
-                            Column(
-                                modifier = Modifier
-                                    .weight(1f)
-                                    .background(bgColor)
-                                    .border(if (isSelected || isConfirmed) 1.5.dp else 1.dp, borderColor)
-                                    .clickable(enabled = canSwitch) {
-                                        selectedTimedSec = (prof.durationMs / 1000).coerceIn(2, 8)
-                                        viewModel.setSafeProfile(prof.index)
-                                    }
-                                    .padding(horizontal = 9.dp, vertical = 8.dp),
-                                verticalArrangement = Arrangement.spacedBy(3.dp)
-                            ) {
-                                Row(
-                                    modifier = Modifier.fillMaxWidth(),
-                                    horizontalArrangement = Arrangement.SpaceBetween,
-                                    verticalAlignment = Alignment.CenterVertically
-                                ) {
-                                    Text(
-                                        text = "${prof.code.uppercase()} ${prof.chineseName}",
-                                        color = if (canSwitch || isSelected || isConfirmed) p.ink else p.ink3,
-                                        style = Mc02TextStyles.labelUi.copy(
-                                            fontSize = 11.5.sp,
-                                            fontWeight = FontWeight.Bold
-                                        ),
-                                        maxLines = 1,
-                                        overflow = TextOverflow.Ellipsis,
-                                        modifier = Modifier.weight(1f)
-                                    )
-                                    Text(
-                                        text = prof.routeShort,
-                                        color = if (prof.standupMode == StandupMode.LQR_HEADLESS) p.amberInk else p.cobaltInk,
-                                        style = Mc02TextStyles.microLabel.copy(fontSize = 9.sp),
-                                        maxLines = 1,
-                                        softWrap = false,
-                                        modifier = Modifier.padding(start = 4.dp)
-                                    )
-                                }
-                                Row(
-                                    modifier = Modifier.fillMaxWidth(),
-                                    horizontalArrangement = Arrangement.SpaceBetween,
-                                    verticalAlignment = Alignment.CenterVertically
-                                ) {
-                                    Text(
-                                        text = "${prof.nameTag} · ${prof.torqueScalePct}%",
-                                        color = p.ink3,
-                                        style = Mc02TextStyles.microLabel.copy(fontSize = 9.sp),
-                                        maxLines = 1,
-                                        overflow = TextOverflow.Ellipsis,
-                                        modifier = Modifier.weight(1f)
-                                    )
-                                    if (isConfirmed) {
-                                        Text(
-                                            text = "✓ 已确认",
-                                            color = p.mintInk,
-                                            style = Mc02TextStyles.microLabel.copy(
-                                                fontSize = 9.sp,
-                                                fontWeight = FontWeight.Bold
-                                            ),
-                                            maxLines = 1,
-                                            softWrap = false
-                                        )
-                                    }
-                                }
-                                Text(
-                                    text = String.format(
-                                        Locale.ROOT,
-                                        "H%.1f/W%.1fNm · %.0f°/%.1f°",
-                                        prof.hipCapNm,
-                                        prof.wheelCapNm,
-                                        prof.startTiltDeg,
-                                        prof.runTiltDeg
-                                    ),
-                                    color = p.ink2,
-                                    style = Mc02TextStyles.codeTag.copy(fontSize = 9.5.sp),
-                                    maxLines = 1,
-                                    softWrap = false
-                                )
-                            }
-                        }
-                    }
-                }
-            }
-
-            // Confirmed 0x18 ACK summary + profile-matched tilt gate (leaf-collected)
-            Column(
+            Row(
                 modifier = Modifier
                     .fillMaxWidth()
                     .background(p.surfaceRaised)
-                    .border(hairline, if (gate.confirmedProfileIdx != null) p.mint else p.matrixLine)
-                    .padding(horizontal = 10.dp, vertical = 8.dp),
-                verticalArrangement = Arrangement.spacedBy(4.dp)
+                    .exposedMatrix(cols = 3, rows = 1, lineColor = p.matrixLine, drawOuterBorder = true, strokePx = hairlinePx)
             ) {
-                val confirmedLabel = gate.confirmedProfileIdx?.let { idx ->
-                    val prof = GroundSafeProfile.entries.getOrNull(idx)
-                    val ver = gate.confirmedConfigVersion?.let { "cfg=v$it" } ?: ""
-                    String.format(
-                        Locale.ROOT,
-                        "0x18 已确认: %s (%s) · %s · H%.2f/W%.2fNm · %.2f°/%.2f°",
-                        prof?.code?.uppercase() ?: "P$idx",
-                        prof?.nameTag ?: "--",
-                        ver,
-                        gate.effectiveHipCapNm,
-                        gate.effectiveWheelCapNm,
-                        gate.effectiveStartTiltDeg,
-                        gate.effectiveRunTiltDeg
-                    )
-                } ?: "尚未收到 0x18 确认（当前预览 ${selectedProfile.code.uppercase()} ${selectedProfile.nameTag}，点击档位切换）"
+                MatrixCell(
+                    label = "起身路线",
+                    value = if (fresh) routeReadOnlyLabel else "--",
+                    valueColor = when {
+                        !fresh -> p.ink3
+                        activeMode == StandupMode.RL_UNIFIED_HEADLESS -> p.mintInk
+                        else -> p.amberInk
+                    },
+                    valueStyle = Mc02TextStyles.metricCompact,
+                    modifier = Modifier.weight(1f)
+                )
+                MatrixCell(
+                    label = "CLI 档位",
+                    value = cliProfileLabel,
+                    valueColor = when {
+                        cliProfileLabel.equals("p2", ignoreCase = true) -> p.mintInk
+                        cliProfileLabel.equals("custom", ignoreCase = true) -> p.amberInk
+                        else -> p.ink2
+                    },
+                    valueStyle = Mc02TextStyles.metricCompact,
+                    modifier = Modifier.weight(1f)
+                )
+                MatrixCell(
+                    label = "力矩增益",
+                    value = if (fresh) "${t.torqueScalePct}%" else "--",
+                    valueColor = when {
+                        !fresh -> p.ink3
+                        t.torqueScalePct == 100 -> p.ink
+                        else -> p.amberInk
+                    },
+                    valueStyle = Mc02TextStyles.metricCompact,
+                    modifier = Modifier.weight(1f)
+                )
+            }
+
+            if (deviatedFromP2) {
                 Text(
-                    text = confirmedLabel,
-                    color = if (gate.confirmedProfileIdx != null) p.mintInk else p.ink2,
+                    text = "偏离 P2 (100% · RL一体) 时 0x17 预检将被拒绝；可点击下方 P2 [0x18] 恢复",
+                    color = p.amberInk,
                     style = Mc02TextStyles.codeTag
                 )
-                ProfileTiltReadinessLeaf(viewModel = viewModel, gate = gate)
-                if (gate.activeSafeProfileAck.isNotEmpty()) {
-                    Text(
-                        text = gate.activeSafeProfileAck,
-                        color = p.ink3,
-                        style = Mc02TextStyles.microLabel
-                    )
-                }
+            }
+
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(6.dp)
+            ) {
+                SecondaryKey(
+                    text = "P2 地面安全 [0x18]",
+                    enabled = state.isDisarmedForFloorZero,
+                    onClick = { viewModel.setSafeProfile(2) },
+                    minHeight = 40.dp,
+                    modifier = Modifier.weight(1f)
+                )
+                SecondaryKey(
+                    text = "P5 LQR 融合 [0x18]",
+                    enabled = state.isDisarmedForFloorZero,
+                    onClick = { viewModel.setSafeProfile(5) },
+                    minHeight = 40.dp,
+                    modifier = Modifier.weight(1f)
+                )
+            }
+            if (state.activeSafeProfileAck.isNotEmpty()) {
+                Text(
+                    text = state.activeSafeProfileAck,
+                    color = p.ink2,
+                    style = Mc02TextStyles.codeTag
+                )
             }
         }
 
-        // Block 2: Launch controls right beside / directly below P0..P5 selector
+        // Block 2B: Safe teleop limits (0x0B preserves active_profile_idx_ == 2 & 0x17)
         Column(
             modifier = Modifier
                 .fillMaxWidth()
                 .background(p.surface)
-                .padding(horizontal = 16.dp, vertical = 14.dp),
-            verticalArrangement = Arrangement.spacedBy(8.dp)
+                .padding(horizontal = 16.dp, vertical = 12.dp),
+            verticalArrangement = Arrangement.spacedBy(10.dp)
         ) {
-            Text(
-                text = "启动控制 · ${selectedProfile.code.uppercase()} ${selectedProfile.chineseName}",
-                color = p.ink3,
-                style = Mc02TextStyles.microLabel
+            AccordionToggleHeader(
+                title = "遥控限幅 [0x0B]",
+                expanded = teleopExpanded,
+                trailing = "VX %.2f · WZ %.2f · DZ %.3f".format(state.teleopMaxVx, state.teleopMaxWz, state.teleopMaxDz),
+                borderColor = if (teleopDirty) p.amber else null,
+                onToggle = { teleopExpanded = !teleopExpanded }
             )
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(6.dp)
-            ) {
-                listOf(2 to "2s 吊架", 4 to "4s 吊架", 6 to "6s 地面", 8 to "8s 地面").forEach { (sec, label) ->
-                    SegmentedKeyChip(
-                        label = label,
-                        selected = selectedTimedSec == sec,
-                        onClick = { selectedTimedSec = sec },
-                        minHeight = 40.dp,
-                        modifier = Modifier.weight(1f)
+            if (teleopExpanded) {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .background(p.surfaceRaised)
+                        .border(hairline, p.matrixLine)
+                ) {
+                    TeleopLimitStrip(
+                        paramCode = "MAX_VX",
+                        label = "满杆前进线速度",
+                        rangeTag = "0.20 —— 2.20 m/s",
+                        formattedValue = "%.2f m/s".format(vxLimit),
+                        value = vxLimit,
+                        appliedValue = state.teleopMaxVx,
+                        range = 0.2f..2.2f,
+                        scaleLabels = listOf("0.20", "0.70", "1.20", "1.70", "2.20"),
+                        labelColor = p.ink,
+                        faderAccent = p.ink,
+                        onChange = { vxLimit = it }
+                    )
+                    HorizontalDivider(thickness = hairline, color = p.matrixLine)
+                    TeleopLimitStrip(
+                        paramCode = "MAX_WZ",
+                        label = "满杆偏航角速度",
+                        rangeTag = "0.50 —— 4.50 rad/s",
+                        formattedValue = "%.2f rad/s".format(wzLimit),
+                        value = wzLimit,
+                        appliedValue = state.teleopMaxWz,
+                        range = 0.5f..4.5f,
+                        scaleLabels = listOf("0.50", "1.50", "2.50", "3.50", "4.50"),
+                        labelColor = p.ink,
+                        faderAccent = p.ink,
+                        onChange = { wzLimit = it }
+                    )
+                    HorizontalDivider(thickness = hairline, color = p.matrixLine)
+                    TeleopLimitStrip(
+                        paramCode = "MAX_DZ",
+                        label = "扳机腿高调节幅度",
+                        rangeTag = "0.000 —— 0.055 m",
+                        formattedValue = "%.3f m".format(dzLimit),
+                        value = dzLimit,
+                        appliedValue = state.teleopMaxDz,
+                        range = 0.0f..0.055f,
+                        scaleLabels = listOf("0.000", "0.011", "0.022", "0.033", "0.044", "0.055"),
+                        labelColor = p.ink,
+                        faderAccent = p.ink,
+                        onChange = { dzLimit = it }
                     )
                 }
-            }
-            val isTethered = selectedTimedSec <= 4
-            HoldToConfirmKey(
-                text = "启动 ${selectedProfile.code.uppercase()} 定时运行 ${selectedTimedSec}s [0x0D]",
-                sublabel = "长按 1.2s · 按当前档位门限 (≤${gate.effectiveStartTiltDeg.toInt()}°) 直接下发",
-                durationMs = 1200,
-                fillColor = if (isTethered) p.knockout else p.amber,
-                fillInkColor = if (isTethered) p.onKnockout else Color.Black,
-                enabled = gate.linkConnected && !gate.isArmed,
-                onConfirm = { viewModel.launchTimedRunDirect(selectedTimedSec * 1000) },
-                modifier = Modifier.fillMaxWidth()
-            )
-            if (gate.isArmed) {
-                DangerKey(
-                    text = "运行待命中 — 点击立即锁定停机 [0x0C=0]",
-                    sublabel = "ARMED · 点击失能",
-                    onClick = { viewModel.armTeleopDirect(false) },
+                PrimaryKey(
+                    text = if (teleopDirty) "下发 DS5 遥控限幅 [0x0B] · 待同步" else "下发 DS5 遥控限幅 [0x0B]",
+                    ledColor = if (teleopDirty) p.amber else null,
+                    onClick = { viewModel.applyTeleopLimits(vxLimit, wzLimit, dzLimit) },
                     modifier = Modifier.fillMaxWidth()
                 )
-            } else {
-                HoldToConfirmKey(
-                    text = "解锁 ${selectedProfile.code.uppercase()} 遥控待命 [0x0C]",
-                    sublabel = if (gate.feedbackWaitSummary.isEmpty()) {
-                        "长按 1.2s · 按住 L1 激活"
-                    } else {
-                        "等待 ${gate.feedbackWaitSummary}"
-                    },
-                    enabled = gate.linkConnected,
-                    durationMs = 1200,
-                    fillColor = p.cobalt,
-                    fillInkColor = Color.White,
-                    onConfirm = { viewModel.armTeleopDirect(true) },
-                    modifier = Modifier.fillMaxWidth()
-                )
-            }
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(6.dp)
-            ) {
-                SecondaryKey(
-                    text = "P2 3D 摆腿与 0x17 预检",
-                    onClick = viewModel::openStandupGuide,
-                    minHeight = 42.dp,
-                    modifier = Modifier.weight(1f)
-                )
-                SecondaryKey(
-                    text = "校准向导 (0x14/0x03)",
-                    onClick = { viewModel.openCalibrationWizard() },
-                    minHeight = 42.dp,
-                    modifier = Modifier.weight(1f)
+                Text(
+                    text = "0x0B 不破坏 P2 档位护栏，可安全调节",
+                    color = p.ink3,
+                    style = Mc02TextStyles.microLabel
                 )
             }
         }
 
-        // Block 3: Collapsible safe teleop limits [0x0B] (leaf-collected)
-        TeleopAccordionLeaf(
-            viewModel = viewModel,
-            expanded = teleopExpanded,
-            onToggle = { teleopExpanded = !teleopExpanded }
-        )
+        // Block 3: At-a-Glance Health Strip (4 metrics)
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .background(p.surface)
+                .exposedMatrix(cols = 4, rows = 1, lineColor = p.matrixLine, drawOuterBorder = false, strokePx = hairlinePx)
+        ) {
+            MatrixCell(
+                label = "内环",
+                value = if (fresh) "${t.loopHz}Hz" else "--",
+                valueColor = when {
+                    !fresh -> p.ink3
+                    t.loopHz in 490..510 -> p.ink
+                    else -> p.amberInk
+                },
+                valueStyle = Mc02TextStyles.metricCompact,
+                modifier = Modifier.weight(1f)
+            )
+            MatrixCell(
+                label = "倾角",
+                value = if (fresh) "%.1f°".format(maxTiltDeg) else "--",
+                valueColor = when {
+                    !fresh -> p.ink3
+                    maxTiltDeg < 14f -> p.ink
+                    maxTiltDeg < 30f -> p.amberInk
+                    else -> p.danger
+                },
+                valueStyle = Mc02TextStyles.metricCompact,
+                modifier = Modifier.weight(1f)
+            )
+            MatrixCell(
+                label = "最高温",
+                value = if (fresh) "${t.maxMotorTempC}°C" else "--",
+                valueColor = when {
+                    !fresh -> p.ink3
+                    t.maxMotorTempC < 50 -> p.ink
+                    t.maxMotorTempC < 70 -> p.amberInk
+                    else -> p.danger
+                },
+                valueStyle = Mc02TextStyles.metricCompact,
+                modifier = Modifier.weight(1f)
+            )
+            MatrixCell(
+                label = "节点",
+                value = if (fresh) "$onlineCount/7" else "--",
+                valueColor = when {
+                    !fresh -> p.ink3
+                    onlineCount == 7 -> p.mintInk
+                    else -> p.amberInk
+                },
+                valueStyle = Mc02TextStyles.metricCompact,
+                modifier = Modifier.weight(1f)
+            )
+        }
 
-        // Block 4: At-a-Glance Health Strip (4 metrics, leaf-collected at 8 Hz)
-        HealthStripLeaf(viewModel = viewModel, hairlinePx = hairlinePx)
-
-        // Block 5: 2 consolidated Level-2 sheet entries backed by navState (never reset by 50 Hz telemetry)
+        // Block 4: 2 consolidated Level-2 sheet entries
         Column(
             modifier = Modifier
                 .fillMaxWidth()
@@ -393,14 +447,14 @@ fun RlConsoleScreen(
             HorizontalDivider(thickness = hairline, color = p.matrixLine)
             RlDisclosureRow(
                 title = "标定、试运行与台架覆盖",
-                subtitle = "0x14 垂直标定 · 0x0D 定时运行 · 高危台架覆盖 0x0F/0x0A · 0x19 蜂鸣器",
-                onClick = { viewModel.openRlSubSheet(RlSubSheet.TUNING) }
+                subtitle = "0x14 垂直标定 · 0x0D 定时运行 · 高危台架覆盖 0x0F/0x0A",
+                onClick = { activeSheet = RlSubSheet.TUNING }
             )
             HorizontalDivider(thickness = hairline, color = p.matrixLine)
             RlDisclosureRow(
                 title = "诊断、过筛守卫与总线",
-                subtitle = "0x13/0x16 髋诊断 · 0x1F 补偿(只读) · 0x15 清错 · 0x0E DWT",
-                onClick = { viewModel.openRlSubSheet(RlSubSheet.DIAGNOSTICS) }
+                subtitle = "0x13/0x16 髋诊断 · 0x15 清错 · Round 1 · 0x0E DWT",
+                onClick = { activeSheet = RlSubSheet.DIAGNOSTICS }
             )
             HorizontalDivider(thickness = hairline, color = p.matrixLine)
         }
@@ -408,37 +462,29 @@ fun RlConsoleScreen(
         Spacer(modifier = Modifier.height(16.dp))
     }
 
-    // ---- Level-2 Consolidated Modal Sheets (backed by navState.rlSubSheet) ----
-    when (nav.rlSubSheet) {
+    // ---- Level-2 Consolidated Modal Sheets ----
+    when (activeSheet) {
         RlSubSheet.NONE -> Unit
 
         RlSubSheet.TUNING -> {
             RlSubSheetDialog(
                 title = "标定、试运行与台架覆盖",
                 tag = "0x14 // 0x0D // BENCH 0x0F·0x0A",
-                onDismiss = viewModel::closeRlSubSheet
+                onDismiss = { activeSheet = RlSubSheet.NONE }
             ) {
-                val sheetState by viewModel.uiState.collectAsState()
-                var torqueSliderPct by remember { mutableFloatStateOf(sheetState.telemetry.torqueScalePct.toFloat()) }
-                LaunchedEffect(sheetState.telemetry.torqueScalePct) {
-                    torqueSliderPct = sheetState.telemetry.torqueScalePct.toFloat()
-                }
-                val torqueUiPct = torqueSliderPct.roundToInt()
-                val torqueUnsynced = abs(torqueUiPct - sheetState.telemetry.torqueScalePct) > 1
-
                 VerticalCalibrationPanel(
-                    state = sheetState,
+                    state = state,
                     viewModel = viewModel,
                     onOpenStandupGuide = {
-                        viewModel.closeRlSubSheet()
+                        activeSheet = RlSubSheet.NONE
                         viewModel.openStandupGuide()
                     }
                 )
                 TimedRunPanel(
-                    onStartTimedRun = { durationMs -> viewModel.launchTimedRunDirect(durationMs) }
+                    onStartTimedRun = { durationMs -> viewModel.startTetheredTimedRun(durationMs) }
                 )
                 BenchOverrideAccordion(
-                    state = sheetState,
+                    state = state,
                     torqueSliderPct = torqueSliderPct,
                     torqueUiPct = torqueUiPct,
                     torqueUnsynced = torqueUnsynced,
@@ -449,237 +495,21 @@ fun RlConsoleScreen(
                     },
                     viewModel = viewModel
                 )
-                BuzzerConfigAccordion(state = sheetState, viewModel = viewModel)
+                BuzzerConfigAccordion(state = state, viewModel = viewModel)
             }
         }
 
         RlSubSheet.DIAGNOSTICS -> {
             RlSubSheetDialog(
                 title = "诊断、过筛守卫与总线",
-                tag = "0x13..0x1F // ROUND 1 // 0x0E",
-                onDismiss = viewModel::closeRlSubSheet
+                tag = "0x13..0x16 // ROUND 1 // 0x0E",
+                onDismiss = { activeSheet = RlSubSheet.NONE }
             ) {
-                val sheetState by viewModel.uiState.collectAsState()
-                HipAndCanDiagnosticsPanel(state = sheetState, viewModel = viewModel, columns = 2)
-                Round1AndLivePolicyPanel(state = sheetState, columns = 2)
-                DwtBenchmarkPanel(state = sheetState, viewModel = viewModel)
+                HipAndCanDiagnosticsPanel(state = state, viewModel = viewModel, columns = 2)
+                Round1AndLivePolicyPanel(state = state, columns = 2)
+                DwtBenchmarkPanel(state = state, viewModel = viewModel)
             }
         }
-    }
-}
-
-@Composable
-private fun ProfileTiltReadinessLeaf(
-    viewModel: BalanceViewModel,
-    gate: SafetyGateUiState
-) {
-    val p = Mc02Theme.palette
-    val state by viewModel.uiState.collectAsState()
-    val t = state.telemetry
-    val fresh = state.hasFreshTelemetry && t.attitudeValid && t.isImuOnline
-    val upZ = t.upInBody.getOrElse(2) { Float.NaN }
-    val tiltDeg = if (fresh) BridgeProtocol.tiltDegFromUpZ(upZ) else Float.NaN
-    val gateOk = fresh && BridgeProtocol.isTiltWithinProfile(
-        upZ = upZ,
-        profile = gate.activeProfile,
-        overrideStartTiltDeg = gate.confirmedStartTiltDeg
-    )
-    Text(
-        text = if (fresh && tiltDeg.isFinite()) {
-            String.format(
-                Locale.ROOT,
-                "当前倾角 %.1f° (up_z=%.3f) · %s 门限 ≤%.1f° · %s",
-                tiltDeg,
-                upZ,
-                gate.activeProfile.code.uppercase(),
-                gate.effectiveStartTiltDeg,
-                if (gateOk) "PASS" else "超限"
-            )
-        } else {
-            "倾角门限：等待 IMU 姿态反馈（${gate.activeProfile.code.uppercase()} ≤${gate.effectiveStartTiltDeg.toInt()}°）"
-        },
-        color = when {
-            !fresh || !tiltDeg.isFinite() -> p.ink3
-            gateOk -> p.mintInk
-            else -> p.danger
-        },
-        style = Mc02TextStyles.codeTag
-    )
-}
-
-@Composable
-private fun TeleopAccordionLeaf(
-    viewModel: BalanceViewModel,
-    expanded: Boolean,
-    onToggle: () -> Unit
-) {
-    val p = Mc02Theme.palette
-    val hairline = Mc02Dimens.hairlineDp()
-    val state by viewModel.uiState.collectAsState()
-    var vxLimit by remember { mutableFloatStateOf(state.teleopMaxVx) }
-    var wzLimit by remember { mutableFloatStateOf(state.teleopMaxWz) }
-    var dzLimit by remember { mutableFloatStateOf(state.teleopMaxDz) }
-
-    LaunchedEffect(state.teleopMaxVx, state.teleopMaxWz, state.teleopMaxDz) {
-        vxLimit = state.teleopMaxVx
-        wzLimit = state.teleopMaxWz
-        dzLimit = state.teleopMaxDz
-    }
-
-    val teleopDirty = abs(vxLimit - state.teleopMaxVx) > 0.01f ||
-        abs(wzLimit - state.teleopMaxWz) > 0.01f ||
-        abs(dzLimit - state.teleopMaxDz) > 0.001f
-
-    Column(
-        modifier = Modifier
-            .fillMaxWidth()
-            .background(p.surface)
-            .padding(horizontal = 16.dp, vertical = 12.dp),
-        verticalArrangement = Arrangement.spacedBy(10.dp)
-    ) {
-        AccordionToggleHeader(
-            title = "遥控限幅 [0x0B]",
-            expanded = expanded,
-            trailing = "VX %.2f · WZ %.2f · DZ %.3f".format(state.teleopMaxVx, state.teleopMaxWz, state.teleopMaxDz),
-            borderColor = if (teleopDirty) p.amber else null,
-            onToggle = onToggle
-        )
-        if (expanded) {
-            Column(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .background(p.surfaceRaised)
-                    .border(hairline, p.matrixLine)
-            ) {
-                TeleopLimitStrip(
-                    paramCode = "MAX_VX",
-                    label = "满杆前进线速度",
-                    rangeTag = "0.20 —— 2.20 m/s",
-                    formattedValue = "%.2f m/s".format(vxLimit),
-                    value = vxLimit,
-                    appliedValue = state.teleopMaxVx,
-                    range = 0.2f..2.2f,
-                    scaleLabels = listOf("0.20", "0.70", "1.20", "1.70", "2.20"),
-                    labelColor = p.ink,
-                    faderAccent = p.ink,
-                    onChange = { vxLimit = it }
-                )
-                HorizontalDivider(thickness = hairline, color = p.matrixLine)
-                TeleopLimitStrip(
-                    paramCode = "MAX_WZ",
-                    label = "满杆偏航角速度",
-                    rangeTag = "0.50 —— 4.50 rad/s",
-                    formattedValue = "%.2f rad/s".format(wzLimit),
-                    value = wzLimit,
-                    appliedValue = state.teleopMaxWz,
-                    range = 0.5f..4.5f,
-                    scaleLabels = listOf("0.50", "1.50", "2.50", "3.50", "4.50"),
-                    labelColor = p.ink,
-                    faderAccent = p.ink,
-                    onChange = { wzLimit = it }
-                )
-                HorizontalDivider(thickness = hairline, color = p.matrixLine)
-                TeleopLimitStrip(
-                    paramCode = "MAX_DZ",
-                    label = "扳机腿高调节幅度",
-                    rangeTag = "0.000 —— 0.055 m",
-                    formattedValue = "%.3f m".format(dzLimit),
-                    value = dzLimit,
-                    appliedValue = state.teleopMaxDz,
-                    range = 0.0f..0.055f,
-                    scaleLabels = listOf("0.000", "0.011", "0.022", "0.033", "0.044", "0.055"),
-                    labelColor = p.ink,
-                    faderAccent = p.ink,
-                    onChange = { dzLimit = it }
-                )
-            }
-            PrimaryKey(
-                text = if (teleopDirty) "下发 DS5 遥控限幅 [0x0B] · 待同步" else "下发 DS5 遥控限幅 [0x0B]",
-                ledColor = if (teleopDirty) p.amber else null,
-                onClick = { viewModel.applyTeleopLimits(vxLimit, wzLimit, dzLimit) },
-                modifier = Modifier.fillMaxWidth()
-            )
-            Text(
-                text = "0x0B 不破坏当前安全档位护栏，可安全调节",
-                color = p.ink3,
-                style = Mc02TextStyles.microLabel
-            )
-        }
-    }
-}
-
-@Composable
-private fun HealthStripLeaf(
-    viewModel: BalanceViewModel,
-    hairlinePx: Float
-) {
-    val p = Mc02Theme.palette
-    val state by viewModel.uiState.collectAsState()
-    val t = state.telemetry
-    val fresh = state.hasFreshTelemetry
-    val maxTiltDeg = max(abs(t.rollDeg), abs(t.pitchDeg))
-    val onlineCount = listOf(
-        t.isImuOnline,
-        t.isHipMotorOnline(0),
-        t.isHipMotorOnline(1),
-        t.isHipMotorOnline(2),
-        t.isHipMotorOnline(3),
-        t.isWheelMotorOnline(0),
-        t.isWheelMotorOnline(1)
-    ).count { it }
-
-    Row(
-        modifier = Modifier
-            .fillMaxWidth()
-            .background(p.surface)
-            .exposedMatrix(cols = 4, rows = 1, lineColor = p.matrixLine, drawOuterBorder = false, strokePx = hairlinePx)
-    ) {
-        MatrixCell(
-            label = "内环",
-            value = if (fresh) "${t.loopHz}Hz" else "--",
-            valueColor = when {
-                !fresh -> p.ink3
-                t.loopHz in 490..510 -> p.ink
-                else -> p.amberInk
-            },
-            valueStyle = Mc02TextStyles.metricCompact,
-            modifier = Modifier.weight(1f)
-        )
-        MatrixCell(
-            label = "倾角",
-            value = if (fresh) "%.1f°".format(maxTiltDeg) else "--",
-            valueColor = when {
-                !fresh -> p.ink3
-                maxTiltDeg < 14f -> p.ink
-                maxTiltDeg < 30f -> p.amberInk
-                else -> p.danger
-            },
-            valueStyle = Mc02TextStyles.metricCompact,
-            modifier = Modifier.weight(1f)
-        )
-        MatrixCell(
-            label = "最高温",
-            value = if (fresh) "${t.maxMotorTempC}°C" else "--",
-            valueColor = when {
-                !fresh -> p.ink3
-                t.maxMotorTempC < 50 -> p.ink
-                t.maxMotorTempC < 70 -> p.amberInk
-                else -> p.danger
-            },
-            valueStyle = Mc02TextStyles.metricCompact,
-            modifier = Modifier.weight(1f)
-        )
-        MatrixCell(
-            label = "节点",
-            value = if (fresh) "$onlineCount/7" else "--",
-            valueColor = when {
-                !fresh -> p.ink3
-                onlineCount == 7 -> p.mintInk
-                else -> p.amberInk
-            },
-            valueStyle = Mc02TextStyles.metricCompact,
-            modifier = Modifier.weight(1f)
-        )
     }
 }
 
@@ -1317,40 +1147,6 @@ private fun HipAndCanDiagnosticsPanel(
                 color = if (state.hipDiagMessage.isBlank()) p.ink3 else diagMessageColor,
                 style = Mc02TextStyles.codeTag
             )
-        }
-
-        HorizontalDivider(thickness = hairline, color = p.matrixLine)
-
-        // Compact disarmed-only read-only 0x1F hip compensation status line
-        Column(
-            modifier = Modifier
-                .fillMaxWidth()
-                .background(p.surfaceRaised)
-                .border(hairline, p.matrixLine)
-                .padding(horizontal = 10.dp, vertical = 8.dp),
-            verticalArrangement = Arrangement.spacedBy(5.dp)
-        ) {
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.SpaceBetween,
-                verticalAlignment = Alignment.CenterVertically
-            ) {
-                Text("0x1F 髋关节补偿 (只读)", color = p.ink, style = Mc02TextStyles.labelUi.copy(fontSize = 11.5.sp))
-                SecondaryKey(
-                    text = "读取四髋 [0x1F]",
-                    enabled = state.isDisarmedForFloorZero,
-                    onClick = viewModel::queryAllHipComp,
-                    minHeight = 34.dp
-                )
-            }
-            arrayOf("LF", "LR", "RF", "RR").forEachIndexed { idx, tag ->
-                val txt = state.hipCompStatus.getOrNull(idx).orEmpty().ifBlank { "未读取" }
-                Text(
-                    text = "$tag: $txt",
-                    color = if (txt == "未读取") p.ink3 else p.ink2,
-                    style = Mc02TextStyles.codeTag.copy(fontSize = 10.sp)
-                )
-            }
         }
 
         HorizontalDivider(thickness = hairline, color = p.matrixLine)

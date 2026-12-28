@@ -592,7 +592,7 @@ class BridgeProtocolAndKinematicsTest {
         assertEquals(0x14, BridgeProtocol.ACT_ZERO_HIPS_MEASURED)
         assertEquals(0x15, BridgeProtocol.ACT_CLEAR_HIP_ERROR)
         assertEquals(0x16, BridgeProtocol.ACT_SET_IDLE_HIP_POLL)
-        assertEquals("v6.3 vNext · fd6bf50 · v3b best", BridgeProtocol.FIRMWARE_SYNC_TAG)
+        assertEquals("v6.3 vNext · 289eb3a · v3b best", BridgeProtocol.FIRMWARE_SYNC_TAG)
         assertEquals("FDCAN1 · 4×Mi Hips (ID2..5 / 0x006)", BridgeProtocol.BUS_FDCAN1_SUMMARY)
         assertEquals(
             "FDCAN2 · 2×M3508 (0x202/0x204) + M2006 ID5 (0x205/0x1FF)",

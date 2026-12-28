@@ -119,11 +119,7 @@ data class BalanceUiState(
     val standupGuide: StandupGuideState = StandupGuideState(),
     val measuredZeroPending: Boolean = false,
     val measuredZeroSucceeded: Boolean = false,
-    val measuredZeroPersistState: Int? = null,
     val measuredZeroMessage: String = "",
-    val imuCalPending: Boolean = false,
-    val imuCalMessage: String = "",
-    val hipCompStatus: List<String> = List(4) { "" },
     val hipDiagMessage: String = "",
     val hipDiagPending: Boolean = false,
     val virtualPadOpen: Boolean = false,
@@ -165,12 +161,6 @@ data class BalanceUiState(
     val wpmStatusMessage: String = "未连接（支持 WPM-PRO 只读 HTTP GET /api/state）",
     val mc02CliStatus: Mc02CliStatus? = null,
     val selectedGroundProfile: GroundSafeProfile = GroundSafeProfile.P2_STAND6_SAFE,
-    val confirmedProfileIdx: Int? = null,
-    val confirmedConfigVersion: Long? = null,
-    val confirmedHipCapNm: Float? = null,
-    val confirmedWheelCapNm: Float? = null,
-    val confirmedStartTiltDeg: Float? = null,
-    val confirmedRunTiltDeg: Float? = null,
     val picoVersionLabel: String = "",
     val picoCapabilities: Long = 0L,
     val buzzerMuted: Boolean? = null,
@@ -211,14 +201,12 @@ class BalanceViewModel(application: Application) : AndroidViewModel(application)
             "${state.activeStandupMode}/${state.selectedGroundProfile}/${state.telemetry.imuAxisCode}"
 
     @Synchronized private fun refreshStandupGuide() {
-        val currentStage = _uiState.value.standupGuide.stage
-        if (currentStage == GuideStage.CLOSED) return
         _uiState.update { state -> state.copy(standupGuide = StandupGuideFlow.observe(
             state.standupGuide,
             state.linkMode == LinkMode.WIFI_UDP || state.linkMode == LinkMode.BLE_GATT,
-            BusMonitor.fresh(state.linkConnected, latestRxMs ?: state.lastTelemetryRxMs, SystemClock.elapsedRealtime()),
-            latestRxCount.coerceAtLeast(state.rxTelemetryCount), connectionGeneration, guideConfig(state),
-            latestRawTelemetry ?: state.telemetry, SystemClock.elapsedRealtime()
+            BusMonitor.fresh(state.linkConnected, state.lastTelemetryRxMs, SystemClock.elapsedRealtime()),
+            state.rxTelemetryCount, connectionGeneration, guideConfig(state), state.telemetry,
+            SystemClock.elapsedRealtime()
         )) }
         val state = _uiState.value
         val guide = state.standupGuide
@@ -264,31 +252,14 @@ class BalanceViewModel(application: Application) : AndroidViewModel(application)
 
     @Synchronized fun openStandupGuide() {
         setVirtualPadOpen(false)
-        navController.setStandupGuideOpen(true)
         _uiState.update { it.copy(standupGuide = StandupGuideState(stage = GuideStage.PLACEMENT)) }
         refreshStandupGuide()
     }
 
     @Synchronized fun closeStandupGuide() {
         clearPreflightState()
-        navController.setStandupGuideOpen(false)
         _uiState.update { it.copy(standupGuide = StandupGuideState()) }
     }
-
-    fun selectTab(tab: Int) = navController.selectTab(tab)
-
-    fun openRlSubSheet(sheet: RlSubSheet) = navController.openRlSubSheet(sheet)
-
-    fun closeRlSubSheet() = navController.closeRlSubSheet()
-
-    fun openCalibrationWizard(step: CalibrationStep = CalibrationStep.VERTICAL_SHIN_0X14) {
-        setVirtualPadOpen(false)
-        navController.openCalibrationWizard(step)
-    }
-
-    fun selectCalibrationStep(step: CalibrationStep) = navController.selectCalibrationStep(step)
-
-    fun closeCalibrationWizard() = navController.closeCalibrationWizard()
 
     @Synchronized fun setGuideConfirmation(supported: Boolean, peopleClear: Boolean, tipProtected: Boolean) {
         _uiState.update { it.copy(standupGuide = it.standupGuide.copy(
@@ -354,32 +325,6 @@ class BalanceViewModel(application: Application) : AndroidViewModel(application)
     private val _uiState = MutableStateFlow(BalanceUiState())
     val uiState: StateFlow<BalanceUiState> = _uiState.asStateFlow()
 
-    private val navController = NavigationController(maxTabIndex = 5)
-    val navState: StateFlow<NavUiState> = navController.state
-
-    private val _safetyGateState = MutableStateFlow(SafetyGateUiState())
-    val safetyGateState: StateFlow<SafetyGateUiState> = _safetyGateState.asStateFlow()
-
-    private val _livePoseState = MutableStateFlow(LivePoseState())
-    val livePoseState: StateFlow<LivePoseState> = _livePoseState.asStateFlow()
-
-    private val _scopeState = MutableStateFlow(ScopeUiState())
-    val scopeState: StateFlow<ScopeUiState> = _scopeState.asStateFlow()
-
-    private val displayThrottler = TelemetryDisplayThrottler(minDisplayIntervalMs = 125L, minPulseIntervalMs = 250L)
-    private var latestRawTelemetry: TelemetryFrame? = null
-    private var latestRawExt: TelemetryExtFrame? = null
-    private var latestRxMs: Long? = null
-    private var latestRxCount: Long = 0L
-    private var latestEpochMs: Long = 0L
-    private var latestLeftPose: ClosedChainLegPose = WheelLegKinematics.solveLeft(0.425f, -0.225f)
-    private var latestRightPose: ClosedChainLegPose = WheelLegKinematics.solveRight(0.425f, -0.225f)
-    private var rxPulseBucket: Long = 0L
-
-    private fun publishSafetyGate(state: BalanceUiState = _uiState.value) {
-        _safetyGateState.value = SafetyGateUiState.fromUiState(state, rxPulseBucket)
-    }
-
     val diagnostics = DiagnosticLog(application.noBackupFilesDir)
     val keymapRepository = KeymapRepository(application)
     val keymapProfiles: StateFlow<List<GamepadProfile>> = keymapRepository.profiles
@@ -400,8 +345,6 @@ class BalanceViewModel(application: Application) : AndroidViewModel(application)
     private var pendingHipDiagCmdId: Int? = null
     private var pendingHipDiagGeneration: Long = -1L
     private var hipDiagTimeout: Job? = null
-    private var pendingImuCalSeq: Int? = null
-    private var imuCalTimeout: Job? = null
     private val rxWindowCount = AtomicInteger(0)
     private val scopeLock = Any()
     private val scopeRing = ArrayDeque<ScopeSample>(MAX_SCOPE_SAMPLES)
@@ -444,18 +387,11 @@ class BalanceViewModel(application: Application) : AndroidViewModel(application)
             refreshStandupGuide()
             return
         }
-        val fresh = BusMonitor.fresh(true, latestRxMs ?: s.lastTelemetryRxMs, android.os.SystemClock.elapsedRealtime())
-        if (!fresh) diagnostics.feedback(BusMonitor.waitingFor(false, latestRawTelemetry ?: s.telemetry))
+        val fresh = BusMonitor.fresh(true, s.lastTelemetryRxMs, android.os.SystemClock.elapsedRealtime())
+        if (!fresh) diagnostics.feedback(BusMonitor.waitingFor(false, s.telemetry))
         val hz = if (updateHz) rxWindowCount.getAndSet(0) else s.telemetryHz
-        val nextStale = !fresh
-        if (s.isTelemetryStale != nextStale || s.telemetryHz != hz) {
-            _uiState.update { it.copy(isTelemetryStale = nextStale, telemetryHz = hz) }
-            _livePoseState.update { it.copy(isTelemetryStale = nextStale) }
-            publishSafetyGate()
-        }
-        if (s.standupGuide.stage != GuideStage.CLOSED) {
-            refreshStandupGuide()
-        }
+        _uiState.update { it.copy(isTelemetryStale = !fresh, telemetryHz = hz) }
+        refreshStandupGuide()
     }
 
     private fun loadSavedThemeMode(): Mc02ThemeMode {
@@ -499,12 +435,6 @@ class BalanceViewModel(application: Application) : AndroidViewModel(application)
             clearDispatchQueue()
             pendingFloorZeroSeq?.let { finishFloorZeroUnknown(it, "link closed") }
             clearPendingHipDiag("连接已断开，髋诊断请求已取消")
-            imuCalTimeout?.cancel()
-            pendingImuCalSeq = null
-            displayThrottler.reset()
-            latestRawTelemetry = null
-            latestRawExt = null
-            latestRxMs = null
         }
         diagnostics.connection(_uiState.value.linkMode.name, connected)
         _uiState.update {
@@ -513,31 +443,18 @@ class BalanceViewModel(application: Application) : AndroidViewModel(application)
                 linkConnected = connected,
                 linkMessage = message,
                 isTelemetryStale = if (!connected) false else it.isTelemetryStale,
-                imuCalPending = if (!connected) false else it.imuCalPending,
                 floorZero = if (!connected && it.floorZero.checkPassed) FloorZeroState() else it.floorZero
             )
         }
-        _livePoseState.update {
-            it.copy(
-                linkConnected = connected,
-                linkMode = _uiState.value.linkMode,
-                isTelemetryStale = if (!connected) false else it.isTelemetryStale
-            )
-        }
-        publishSafetyGate()
-        if (_uiState.value.standupGuide.stage != GuideStage.CLOSED) {
-            refreshStandupGuide()
-        }
+        refreshStandupGuide()
     }
 
     @Synchronized override fun onDownlinkFrame(frame: ParsedDownlinkFrame) {
         diagnostics.receive(frame)
-        var shouldRefreshGuide = _uiState.value.standupGuide.stage != GuideStage.CLOSED
         when (frame) {
-            is TerminalChunk -> shouldRefreshGuide = false
+            is TerminalChunk -> Unit
             is TelemetryFrame -> {
-                val prevRaw = latestRawTelemetry
-                if (latestRxMs != null && prevRaw != null && frame.uptimeMs < prevRaw.uptimeMs) {
+                if (_uiState.value.lastTelemetryRxMs != null && frame.uptimeMs < _uiState.value.telemetry.uptimeMs) {
                     connectionGeneration++
                     clearPreflightState()
                     measuredZeroRequests.cancel()
@@ -550,26 +467,6 @@ class BalanceViewModel(application: Application) : AndroidViewModel(application)
                 val rightPose = WheelLegKinematics.solveRight(frame.qHipRad[2], frame.qHipRad[3])
                 diagnostics.updateKinematics(leftPose, rightPose)
 
-                latestRawTelemetry = frame
-                latestRxMs = rxMs
-                latestRxCount += 1L
-                latestEpochMs = nowMs
-                latestLeftPose = leftPose
-                latestRightPose = rightPose
-
-                // Update 50 Hz pose leaf stream directly (never triggers Nav/Dock/Strategy recomposition)
-                _livePoseState.value = LivePoseState(
-                    linkConnected = true,
-                    linkMode = _uiState.value.linkMode,
-                    lastTelemetryEpochMs = nowMs,
-                    isTelemetryStale = false,
-                    telemetry = frame,
-                    telemetryExt = latestRawExt ?: _uiState.value.telemetryExt,
-                    hasTelemetryExt = _uiState.value.hasTelemetryExt || latestRawExt != null,
-                    leftLegPose = leftPose,
-                    rightLegPose = rightPose
-                )
-
                 // Append to oscilloscope buffer at 25 Hz (every 2nd 50 Hz packet) -> ~10 s window
                 var updatedScope: List<ScopeSample>? = null
                 if (!_uiState.value.scopePaused) {
@@ -577,7 +474,7 @@ class BalanceViewModel(application: Application) : AndroidViewModel(application)
                     if ((scopeDecimator and 1) == 0) {
                         val tSec = (nowMs - scopeStartMs) * 0.001f
                         val stateSnap = _uiState.value
-                        val ext = latestRawExt ?: stateSnap.telemetryExt
+                        val ext = stateSnap.telemetryExt
                         val wpm = stateSnap.wpmPower
                         val sample = ScopeSample(
                             timeSec = tSec,
@@ -613,49 +510,28 @@ class BalanceViewModel(application: Application) : AndroidViewModel(application)
                             scopeRing.addLast(sample)
                             updatedScope = scopeRing.toList()
                         }
-                        _scopeState.value = ScopeUiState(
-                            scopeSamples = updatedScope!!,
-                            scopePaused = stateSnap.scopePaused
-                        )
                     }
                 }
 
-                // Throttle broad uiState emissions to ~8 Hz steady-state while forwarding safety transitions at 0 ms
-                val coarseChanged = displayThrottler.hasCoarseGateTransition(prevRaw, frame) ||
-                    !_uiState.value.linkConnected ||
-                    _uiState.value.isTelemetryStale
-                val emitDisplay = displayThrottler.shouldEmitDisplay(rxMs, force = coarseChanged)
-                val emitPulse = displayThrottler.shouldEmitPulse(rxMs, force = coarseChanged)
-                if (emitPulse) {
-                    rxPulseBucket++
+                _uiState.update { prev ->
+                    prev.copy(
+                        linkConnected = true,
+                        rxTelemetryCount = prev.rxTelemetryCount + 1L,
+                        lastTelemetryRxMs = rxMs,
+                        lastTelemetryEpochMs = nowMs,
+                        isTelemetryStale = false,
+                        telemetry = frame,
+                        floorZero = if (prev.floorZero.checkPassed &&
+                            (frame.isArmed || frame.isHwEnabled || frame.isDs5Deadman)
+                        ) FloorZeroState() else prev.floorZero,
+                        leftLegPose = leftPose,
+                        rightLegPose = rightPose,
+                        scopeSamples = updatedScope ?: prev.scopeSamples
+                    )
                 }
-                if (emitDisplay) {
-                    _uiState.update { prev ->
-                        prev.copy(
-                            linkConnected = true,
-                            rxTelemetryCount = latestRxCount,
-                            lastTelemetryRxMs = rxMs,
-                            lastTelemetryEpochMs = nowMs,
-                            isTelemetryStale = false,
-                            telemetry = frame,
-                            floorZero = if (prev.floorZero.checkPassed &&
-                                (frame.isArmed || frame.isHwEnabled || frame.isDs5Deadman)
-                            ) FloorZeroState() else prev.floorZero,
-                            leftLegPose = leftPose,
-                            rightLegPose = rightPose,
-                            scopeSamples = updatedScope ?: prev.scopeSamples
-                        )
-                    }
-                }
-                if (coarseChanged || emitPulse) {
-                    publishSafetyGate()
-                }
-                shouldRefreshGuide = shouldRefreshGuide && emitDisplay
             }
 
             is TelemetryExtFrame -> {
-                val prevExt = latestRawExt
-                latestRawExt = frame
                 var demoWpmToApply: WpmPowerTelemetry? = null
                 if (_uiState.value.linkMode == LinkMode.DEMO_SIM && !_uiState.value.wpmPollingActive) {
                     demoWpmDecimator++
@@ -705,32 +581,19 @@ class BalanceViewModel(application: Application) : AndroidViewModel(application)
                         demoWpmToApply = simWpm
                     }
                 }
-                val extDiscreteChanged = prevExt == null ||
-                    !_uiState.value.hasTelemetryExt ||
-                    prevExt.standupMode != frame.standupMode ||
-                    prevExt.standupPhase != frame.standupPhase ||
-                    prevExt.chassisMode != frame.chassisMode ||
-                    prevExt.activeKeymapHash != frame.activeKeymapHash ||
-                    prevExt.isGimbalHoldActive != frame.isGimbalHoldActive ||
-                    demoWpmToApply != null
-                _livePoseState.update { it.copy(telemetryExt = frame, hasTelemetryExt = true) }
-                if (extDiscreteChanged) {
-                    _uiState.update { prev ->
-                        prev.copy(
-                            linkConnected = true,
-                            telemetryExt = frame,
-                            hasTelemetryExt = true,
-                            selectedStandupMode = StandupMode.fromId(frame.standupMode),
-                            selectedChassisMode = ChassisMode.fromId(frame.chassisMode),
-                            gimbalHoldEnabled = frame.isGimbalHoldActive,
-                            lastPicoKeymapHash = frame.activeKeymapHash,
-                            wpmPower = demoWpmToApply ?: prev.wpmPower,
-                            wpmStatusMessage = if (demoWpmToApply != null) "离线仿真 WPM 5 Hz (仅演示)" else prev.wpmStatusMessage
-                        )
-                    }
-                    publishSafetyGate()
+                _uiState.update { prev ->
+                    prev.copy(
+                        linkConnected = true,
+                        telemetryExt = frame,
+                        hasTelemetryExt = true,
+                        selectedStandupMode = StandupMode.fromId(frame.standupMode),
+                        selectedChassisMode = ChassisMode.fromId(frame.chassisMode),
+                        gimbalHoldEnabled = frame.isGimbalHoldActive,
+                        lastPicoKeymapHash = frame.activeKeymapHash,
+                        wpmPower = demoWpmToApply ?: prev.wpmPower,
+                        wpmStatusMessage = if (demoWpmToApply != null) "离线仿真 WPM 5 Hz (仅演示)" else prev.wpmStatusMessage
+                    )
                 }
-                shouldRefreshGuide = shouldRefreshGuide && extDiscreteChanged
             }
 
             is BridgeStatusFrame -> {
@@ -740,7 +603,6 @@ class BalanceViewModel(application: Application) : AndroidViewModel(application)
                         bridgeStatus = frame
                     )
                 }
-                shouldRefreshGuide = false
             }
 
             is KeymapWirePayload -> {
@@ -768,15 +630,11 @@ class BalanceViewModel(application: Application) : AndroidViewModel(application)
                         )
                     }
                 }
-                publishSafetyGate()
-                shouldRefreshGuide = false
             }
 
             is AckFrame -> handleAckFrame(frame)
         }
-        if (shouldRefreshGuide) {
-            refreshStandupGuide()
-        }
+        refreshStandupGuide()
     }
 
     private fun handleAckFrame(ack: AckFrame) {
@@ -814,62 +672,12 @@ class BalanceViewModel(application: Application) : AndroidViewModel(application)
             }
             return
         }
-        if (ack.cmdId == BridgeProtocol.ACT_CALIBRATE_IMU) {
-            if (pendingImuCalSeq == null || ack.seq == pendingImuCalSeq) {
-                imuCalTimeout?.cancel()
-                pendingImuCalSeq = null
-                val msg = ack.statusMessage
-                _uiState.update {
-                    it.copy(
-                        imuCalPending = false,
-                        imuCalMessage = msg,
-                        lastAckBanner = "[0x03 IMU 校准] $msg",
-                        lastAckSuccess = ack.isOk,
-                        lastAckTimestamp = nowHms(),
-                        ackBannerVisible = true
-                    )
-                }
-                publishSafetyGate()
-            }
-            return
-        }
-        if (ack.cmdId == BridgeProtocol.ACT_SET_HIP_COMP) {
-            val statusMsg = ack.statusMessage
-            _uiState.update { prev ->
-                val updatedList = prev.hipCompStatus.toMutableList()
-                if (ack.isOk && ack.resultI16.size >= 4) {
-                    val hipIdx = ack.reservedU32.toInt().coerceIn(0, 3)
-                    updatedList[hipIdx] = "kp=%d%% ff=%d%% c=%.2fNm max=%.2fNm".format(
-                        java.util.Locale.ROOT,
-                        ack.resultI16[0],
-                        ack.resultI16[1],
-                        ack.resultI16[2] / 100f,
-                        ack.resultI16[3] / 100f
-                    )
-                }
-                prev.copy(
-                    hipCompStatus = updatedList,
-                    lastAckBanner = "[0x1F 髋补偿] $statusMsg",
-                    lastAckSuccess = ack.isOk,
-                    lastAckTimestamp = nowHms(),
-                    ackBannerVisible = true
-                )
-            }
-            publishSafetyGate()
-            return
-        }
         if (ack.cmdId == BridgeProtocol.ACT_ZERO_HIPS_MEASURED) {
             val request = measuredZeroRequests.take(ack, connectionGeneration, SystemClock.elapsedRealtime()) ?: return
             val wrote = isGuideCalibrationWrite(request, ack)
-            val persistState = if (wrote) when {
-                (ack.reservedU32 and BridgeProtocol.ZERO_MEASURED_RES_PERSISTED_OK) != 0L -> 1
-                (ack.reservedU32 and BridgeProtocol.ZERO_MEASURED_RES_PERSIST_ERR) != 0L -> 2
-                else -> 0
-            } else null
             _uiState.update { it.copy(
                 measuredZeroPending = false,
                 measuredZeroSucceeded = wrote,
-                measuredZeroPersistState = persistState ?: it.measuredZeroPersistState,
                 measuredZeroMessage = when {
                     wrote && (ack.reservedU32 and BridgeProtocol.ZERO_MEASURED_RES_PERSISTED_OK) != 0L ->
                         "垂直标定已写入 RAM + Flash Sector 7 持久化（断电保留）· mrad ${ack.resultI16.joinToString()}。请推回双轮收腿至折叠窗口 [0.45, 0.86] 后再进入起身预检。"
@@ -983,24 +791,6 @@ class BalanceViewModel(application: Application) : AndroidViewModel(application)
             } else {
                 prev.selectedGroundProfile
             }
-            val nextConfirmedIdx = if (ack.isOk && ack.cmdId == BridgeProtocol.ACT_SET_SAFE_PROFILE) {
-                ack.resultI16[0]
-            } else prev.confirmedProfileIdx
-            val nextConfirmedVer = if (ack.isOk && ack.cmdId == BridgeProtocol.ACT_SET_SAFE_PROFILE) {
-                ack.detailU32
-            } else prev.confirmedConfigVersion
-            val nextConfirmedHip = if (ack.isOk && ack.cmdId == BridgeProtocol.ACT_SET_SAFE_PROFILE && ack.resultI16.size >= 4) {
-                ack.resultI16[2] / 100f
-            } else prev.confirmedHipCapNm
-            val nextConfirmedWheel = if (ack.isOk && ack.cmdId == BridgeProtocol.ACT_SET_SAFE_PROFILE && ack.resultI16.size >= 4) {
-                ack.resultI16[3] / 100f
-            } else prev.confirmedWheelCapNm
-            val nextConfirmedStartDeg = if (ack.isOk && ack.cmdId == BridgeProtocol.ACT_SET_SAFE_PROFILE) {
-                (ack.reservedU32 and 0xFFFFL) / 100f
-            } else prev.confirmedStartTiltDeg
-            val nextConfirmedRunDeg = if (ack.isOk && ack.cmdId == BridgeProtocol.ACT_SET_SAFE_PROFILE) {
-                ((ack.reservedU32 ushr 16) and 0xFFFFL) / 100f
-            } else prev.confirmedRunTiltDeg
             val nextProfileAck = if (ack.cmdId == BridgeProtocol.ACT_SET_SAFE_PROFILE) {
                 statusMsg
             } else {
@@ -1036,12 +826,6 @@ class BalanceViewModel(application: Application) : AndroidViewModel(application)
                 floorZero = floorZero ?: prev.floorZero,
                 selectedStandupMode = syncedStandup,
                 selectedGroundProfile = syncedProfile,
-                confirmedProfileIdx = nextConfirmedIdx,
-                confirmedConfigVersion = nextConfirmedVer,
-                confirmedHipCapNm = nextConfirmedHip,
-                confirmedWheelCapNm = nextConfirmedWheel,
-                confirmedStartTiltDeg = nextConfirmedStartDeg,
-                confirmedRunTiltDeg = nextConfirmedRunDeg,
                 activeSafeProfileAck = nextProfileAck,
                 buzzerMuted = nextBuzzerMuted,
                 buzzerTier = nextBuzzerTier,
@@ -1049,7 +833,6 @@ class BalanceViewModel(application: Application) : AndroidViewModel(application)
                 picoCapabilities = nextPicoCaps
             )
         }
-        publishSafetyGate()
     }
 
     private fun nowHms(): String {
@@ -1063,7 +846,6 @@ class BalanceViewModel(application: Application) : AndroidViewModel(application)
 
     fun dismissAckBanner() {
         _uiState.update { it.copy(ackBannerVisible = false) }
-        publishSafetyGate()
     }
 
     // ---- Link Lifecycle ----
@@ -1148,12 +930,6 @@ class BalanceViewModel(application: Application) : AndroidViewModel(application)
         clearDispatchQueue()
         pendingFloorZeroSeq?.let { finishFloorZeroUnknown(it, "link closed") }
         clearPendingHipDiag("连接已切换，髋诊断请求已取消")
-        imuCalTimeout?.cancel()
-        pendingImuCalSeq = null
-        displayThrottler.reset()
-        latestRawTelemetry = null
-        latestRawExt = null
-        latestRxMs = null
         val wasDemoWpm = _uiState.value.linkMode == LinkMode.DEMO_SIM && !_uiState.value.wpmPollingActive
         _uiState.update {
             it.copy(
@@ -1162,13 +938,6 @@ class BalanceViewModel(application: Application) : AndroidViewModel(application)
                 floorZero = if (it.floorZero.unknownOutcome) it.floorZero else FloorZeroState(),
                 selectedStandupMode = StandupMode.RL_UNIFIED_HEADLESS,
                 lastTelemetryRxMs = null,
-                confirmedProfileIdx = null,
-                confirmedConfigVersion = null,
-                confirmedHipCapNm = null,
-                confirmedWheelCapNm = null,
-                confirmedStartTiltDeg = null,
-                confirmedRunTiltDeg = null,
-                imuCalPending = false,
                 picoVersionLabel = "",
                 picoCapabilities = 0L,
                 buzzerMuted = null,
@@ -1178,8 +947,6 @@ class BalanceViewModel(application: Application) : AndroidViewModel(application)
                 wpmStatusMessage = if (wasDemoWpm) "未连接（支持 WPM-PRO 只读 HTTP GET /api/state）" else it.wpmStatusMessage
             )
         }
-        _livePoseState.value = LivePoseState()
-        publishSafetyGate()
         if (wasDemoWpm) {
             if (demoWpmState.online) {
                 diagnostics.receiveWpmPower(WpmPowerTelemetry(online = false, host = demoWpmState.host))
@@ -1282,7 +1049,6 @@ class BalanceViewModel(application: Application) : AndroidViewModel(application)
 
     @Synchronized fun setVirtualPadOpen(open: Boolean) {
         if (!open) setVirtualPadActive(false)
-        navController.setVirtualPadOpen(open)
         _uiState.update { it.copy(virtualPadOpen = open) }
     }
 
@@ -1448,7 +1214,6 @@ class BalanceViewModel(application: Application) : AndroidViewModel(application)
      */
     @Synchronized fun triggerEmergencyStop() {
         closeStandupGuide()
-        navController.onEmergencyStop()
         startRequests.cancel()
         measuredZeroRequests.cancel()
         // Never replay a queued pre-stop command after the stop burst.
@@ -1774,76 +1539,8 @@ class BalanceViewModel(application: Application) : AndroidViewModel(application)
         if (profileIdx !in 0..5) return
         guideConfigRevision++
         closeStandupGuide()
-        val chosen = GroundSafeProfile.entries[profileIdx]
-        _uiState.update { it.copy(selectedGroundProfile = chosen) }
-        publishSafetyGate()
         val wire = BridgeProtocol.encodeSetSafeProfile(cmdSeq.getAndIncrement(), profileIdx)
         dispatchRawCommand(wire)
-    }
-
-    @Synchronized fun launchTimedRunDirect(durationMs: Int, vx: Float = 0f, wz: Float = 0f, dz: Float = 0f) {
-        val raw = BridgeProtocol.encodeAppCommand(
-            seq = cmdSeq.getAndIncrement(),
-            cmdId = BridgeProtocol.ACT_TIMED_RUN,
-            argI16 = intArrayOf(durationMs.coerceIn(500, 15000), 0, 0, 0),
-            argF32 = floatArrayOf(vx, wz, dz)
-        )
-        startRequests.begin(
-            raw[3].toInt() and 0xFF,
-            BridgeProtocol.ACT_TIMED_RUN,
-            0,
-            connectionGeneration,
-            SystemClock.elapsedRealtime()
-        )
-        diagnostics.request(raw, _uiState.value.linkMode.name)
-        transmit(raw, preflightBypass = true)
-    }
-
-    @Synchronized fun armTeleopDirect(arm: Boolean) {
-        val raw = BridgeProtocol.encodeAppCommand(
-            seq = cmdSeq.getAndIncrement(),
-            cmdId = BridgeProtocol.ACT_ARM_TELEOP,
-            argU8 = if (arm) 1 else 0
-        )
-        if (arm) {
-            startRequests.begin(
-                raw[3].toInt() and 0xFF,
-                BridgeProtocol.ACT_ARM_TELEOP,
-                1,
-                connectionGeneration,
-                SystemClock.elapsedRealtime()
-            )
-            diagnostics.request(raw, _uiState.value.linkMode.name)
-            transmit(raw, preflightBypass = true)
-        } else {
-            dispatchRawCommand(raw)
-        }
-    }
-
-    @Synchronized fun calibrateImuStatic() {
-        val state = _uiState.value
-        if (!state.isDisarmedForFloorZero || state.imuCalPending) return
-        val seq = cmdSeq.getAndIncrement() and 0xFF
-        imuCalTimeout?.cancel()
-        pendingImuCalSeq = seq
-        _uiState.update { it.copy(imuCalPending = true, imuCalMessage = "等待 IMU 静止水平校准应答 [0x03]...") }
-        dispatchRawCommand(BridgeProtocol.encodeCalibrateImu(seq))
-        imuCalTimeout = viewModelScope.launch {
-            delay(8000L)
-            synchronized(this@BalanceViewModel) {
-                if (pendingImuCalSeq == seq) {
-                    pendingImuCalSeq = null
-                    _uiState.update { it.copy(imuCalPending = false, imuCalMessage = "IMU 校准应答超时，请保持静止后重试") }
-                }
-            }
-        }
-    }
-
-    @Synchronized fun queryAllHipComp() {
-        if (!_uiState.value.isDisarmedForFloorZero) return
-        for (hipIdx in 0..3) {
-            dispatchRawCommand(BridgeProtocol.encodeQueryHipComp(cmdSeq.getAndIncrement(), hipIdx))
-        }
     }
 
     fun queryBuzzerConfig() =
@@ -1876,11 +1573,7 @@ class BalanceViewModel(application: Application) : AndroidViewModel(application)
     // ---- Oscilloscope Controls ----
 
     fun toggleScopePaused() {
-        _uiState.update {
-            val next = !it.scopePaused
-            _scopeState.update { s -> s.copy(scopePaused = next) }
-            it.copy(scopePaused = next)
-        }
+        _uiState.update { it.copy(scopePaused = !it.scopePaused) }
     }
 
     fun resetScope() {
@@ -1888,7 +1581,6 @@ class BalanceViewModel(application: Application) : AndroidViewModel(application)
             scopeRing.clear()
             scopeStartMs = System.currentTimeMillis()
         }
-        _scopeState.update { it.copy(scopeSamples = emptyList()) }
         _uiState.update { it.copy(scopeSamples = emptyList()) }
     }
 
