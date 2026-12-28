@@ -15,13 +15,16 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.material3.Scaffold
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.runtime.collectAsState
+import androidx.compose.runtime.getValue
 import androidx.compose.runtime.staticCompositionLocalOf
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.unit.dp
 import com.mc02.balance.ui.components.SafetyTopBar
 import com.mc02.balance.ui.theme.Mc02Theme
-import com.mc02.balance.viewmodel.BalanceUiState
+import com.mc02.balance.viewmodel.SafetyTopBarUiState
+import kotlinx.coroutines.flow.StateFlow
 
 enum class Mc02WidthClass {
     COMPACT,  // < 600.dp (portrait phone)
@@ -33,12 +36,13 @@ val LocalMc02WidthClass = staticCompositionLocalOf { Mc02WidthClass.COMPACT }
 
 /**
  * Responsive MATRIX // VOID shell using [BoxWithConstraints] (zero extra window-size-class deps):
- * - COMPACT: 2-row 96.dp [SafetyTopBar] + bottom [IndexedDock] (hidden when IME visible).
- * - MEDIUM / EXPANDED: 1-row 48.dp [SafetyTopBar] + left [IndexedNavRail] (hidden when IME visible).
+ * - COMPACT: 1-row [SafetyTopBar] + bottom [IndexedDock] (hidden when IME visible).
+ * - MEDIUM / EXPANDED: compact [SafetyTopBar] + left [IndexedNavRail] (hidden when IME visible).
+ * Top bar collects [topBarStateFlow] at leaf scope so [IndexedDock] never recomposes on telemetry.
  */
 @Composable
 fun Mc02AdaptiveScaffold(
-    state: BalanceUiState,
+    topBarStateFlow: StateFlow<SafetyTopBarUiState>,
     currentTab: Int,
     onSelectTab: (Int) -> Unit,
     onEmergencyStop: () -> Unit,
@@ -66,8 +70,9 @@ fun Mc02AdaptiveScaffold(
                     containerColor = p.bg,
                     contentWindowInsets = WindowInsets(0, 0, 0, 0),
                     topBar = {
+                        val topBarState by topBarStateFlow.collectAsState()
                         SafetyTopBar(
-                            state = state,
+                            state = topBarState,
                             onEmergencyStop = onEmergencyStop,
                             onDismissAck = onDismissAck,
                             onOpenVirtualPad = onOpenVirtualPad,
@@ -100,8 +105,9 @@ fun Mc02AdaptiveScaffold(
                         .background(p.bg)
                         .imePadding()
                 ) {
+                    val topBarState by topBarStateFlow.collectAsState()
                     SafetyTopBar(
-                        state = state,
+                        state = topBarState,
                         onEmergencyStop = onEmergencyStop,
                         onDismissAck = onDismissAck,
                         onOpenVirtualPad = onOpenVirtualPad,

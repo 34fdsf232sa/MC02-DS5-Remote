@@ -84,7 +84,7 @@ fun IndexedDock(
         Row(
             modifier = Modifier
                 .fillMaxWidth()
-                .height(60.dp),
+                .height(62.dp),
             verticalAlignment = Alignment.CenterVertically
         ) {
             tabs.forEachIndexed { idx, tab ->
@@ -94,6 +94,7 @@ fun IndexedDock(
                     modifier = Modifier
                         .weight(1f)
                         .fillMaxHeight()
+                        .background(if (isSelected) p.surfaceRaised else Color.Transparent)
                         .semantics {
                             role = Role.Tab
                             selected = isSelected
@@ -111,8 +112,8 @@ fun IndexedDock(
                 ) {
                     Box(
                         modifier = Modifier
-                            .fillMaxWidth(0.55f)
-                            .height(2.dp)
+                            .fillMaxWidth(0.68f)
+                            .height(2.5.dp)
                             .background(if (isSelected) p.ink else Color.Transparent)
                     )
                     Column(
@@ -131,7 +132,7 @@ fun IndexedDock(
                             text = tab.label,
                             color = if (isSelected) p.ink else p.ink2,
                             style = Mc02TextStyles.labelUi.copy(
-                                fontSize = 11.sp,
+                                fontSize = 11.5.sp,
                                 fontWeight = if (isSelected) FontWeight.Bold else FontWeight.Normal
                             ),
                             maxLines = 1,

@@ -106,10 +106,14 @@ enum {
   //      detail_u32=config_version_, reserved_u32=(uint16_t)start_tilt_cdeg | ((uint32_t)(uint16_t)run_tilt_cdeg << 16)。
   DS5_ACT_SET_SAFE_PROFILE = 0x18,
 
-  // 0x19: 车端 TIM12_CH2 蜂鸣器故障提示音配置。0x1A..0x1F 预留给底盘。
+  // 0x19: 车端 TIM12_CH2 蜂鸣器故障提示音配置。0x1A..0x1D 预留给底盘。
   // Request: arg_u8=0 query / 1 unmute / 2 mute+stop / 3 disarmed test tone_id (arg_i16[0]=0..15; 其余字节全 0)。
   // ACK: result_i16=[muted(0/1), playing(0/1), last_tone_id, tier(1=NPWM,2=ADPCM)], detail=0, reserved=0。
   DS5_ACT_SET_BUZZER_CFG = 0x19,
+  DS5_ACT_BENCH_SWEEP = 0x1E,          // 台架单髋扫频/激励（MC02_BENCH_MODE / 失能限定）
+  // 0x1F: 髋关节解耦补偿查询/配置（失能限定）。arg_u8=hip_idx(0..3), arg_i16=[0,0,0,0] 表示只读查询。
+  // ACK: result_i16=[kp_scale_pct, ff_scale_pct, coulomb_cNm, max_tau_cNm] (Wave 2 RF={180,115,370,2800})。
+  DS5_ACT_SET_HIP_COMP = 0x1F,
 
   // Pico 2 W 本地处理的桥接管理命令 (0x20..0x2F)
   DS5_ACT_PICO_RUMBLE_LED_TEST = 0x20, // arg_i16 = [r, g, b, rumble]，测试当前配对手柄灯条与震动

@@ -55,7 +55,7 @@ class DemoSimulatorTransport(
     @Volatile
     private var pureTorqueMit = false
     @Volatile
-    private var torqueScale = 0.60f
+    private var torqueScale = 1.00f
     @Volatile
     private var leftEsc = 2
     @Volatile
@@ -618,8 +618,14 @@ class DemoSimulatorTransport(
                 timedRunEndMs = 0L
                 AckFrame(seq, cmdId, BridgeProtocol.ACK_OK, IntArray(4), 0L)
             }
+            BridgeProtocol.ACT_CALIBRATE_IMU -> {
+                if (armed || recoveryActive || timedRunEndMs > System.currentTimeMillis()) {
+                    AckFrame(seq, cmdId, BridgeProtocol.ACK_ERR_ARMED, IntArray(4), 0L)
+                } else {
+                    AckFrame(seq, cmdId, BridgeProtocol.ACK_OK, IntArray(4), 0L)
+                }
+            }
             BridgeProtocol.ACT_PING_SENSORS,
-            BridgeProtocol.ACT_CALIBRATE_IMU,
             BridgeProtocol.ACT_SET_IMU_AXIS_MAP,
             BridgeProtocol.ACT_ZERO_HIPS_NOMINAL,
             BridgeProtocol.ACT_ZERO_HIPS_PRESET,
@@ -833,6 +839,17 @@ class DemoSimulatorTransport(
                     detailU32 = 0L,
                     reservedU32 = 0L
                 )
+            }
+            BridgeProtocol.ACT_SET_HIP_COMP -> {
+                if (armed || recoveryActive || timedRunEndMs > System.currentTimeMillis()) {
+                    return AckFrame(seq, cmdId, BridgeProtocol.ACK_ERR_ARMED, IntArray(4), 0L)
+                }
+                if (argU8 !in 0..3) {
+                    return AckFrame(seq, cmdId, BridgeProtocol.ACK_ERR_INVALID_ARG, IntArray(4), 0L)
+                }
+                // Wave 2 defaults: RF(2)={180, 115, 370, 2800}, LF/LR/RR={100, 100, 0, 1800}
+                val res = if (argU8 == 2) intArrayOf(180, 115, 370, 2800) else intArrayOf(100, 100, 0, 1800)
+                AckFrame(seq, cmdId, BridgeProtocol.ACK_OK, res, argU8.toLong(), 0L)
             }
             BridgeProtocol.ACT_PICO_GET_VERSION -> {
                 val allZero = (5..25).all { raw[it].toInt() == 0 }

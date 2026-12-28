@@ -176,12 +176,24 @@ class GuideRequestTracker {
 fun startAckOutcome(ack: AckFrame): String {
     if (ack.cmdId != BridgeProtocol.ACT_ARM_TELEOP && ack.cmdId != BridgeProtocol.ACT_TIMED_RUN) return ""
     if (ack.isOk) return "命令已应答，站稳状态仍待固件实时验证"
-    if (ack.status == 4) return when (ack.resultI16.getOrNull(0)) {
-        4 -> "启动拒绝 · TILT_EXCEEDED，调整机身倾角"
-        10 -> "启动拒绝 · START_FOLD，调整双侧折叠量"
-        else -> "启动拒绝 · 原因码 ${ack.resultI16.getOrNull(0)}"
+    if (ack.status == 4) {
+        val code = ack.resultI16.getOrNull(0) ?: 0
+        return when (code) {
+            4 -> "启动拒绝 · TILT_EXCEEDED，调整机身倾角"
+            5 -> "启动拒绝 · 髋角超限 (须 |q|<0.80 rad 且前后差 -1.16..+1.06)"
+            7 -> "启动拒绝 · 起身超时 (StandupTimeout)"
+            9 -> "启动拒绝 · 摆角超限 (StartSwing)"
+            10 -> "启动拒绝 · START_FOLD，调整双侧折叠量"
+            11 -> "启动拒绝 · 左右腿不对称 (StartAsymmetry)"
+            12 -> "启动拒绝 · 车身未静止 (StartMotion)"
+            13 -> "启动拒绝 · 缺少三轮新鲜有效 MIT 反馈 (StartFeedback)"
+            14 -> "启动拒绝 · 髋关节帧被拒收 (HipFrameRejected)"
+            15 -> "启动拒绝 · 控制采样间隙超限 (ControlGap)"
+            16 -> "启动拒绝 · 急停锁存未清除 (EmergencyStop)"
+            else -> "启动拒绝 · 原因码 $code"
+        }
     }
-    return "启动拒绝 · status=${ack.status}"
+    return "启动拒绝 · ${BridgeProtocol.ackStatusMessage(ack.status, ack.detailU32)} (status=${ack.status})"
 }
 
 /** Only an owned RAM-write acknowledgement can open post-calibration guidance. */

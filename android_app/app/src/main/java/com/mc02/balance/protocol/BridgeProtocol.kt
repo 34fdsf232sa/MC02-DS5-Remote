@@ -56,7 +56,6 @@ object BridgeProtocol {
     const val ACT_EMERGENCY_STOP = 0x01
     @Deprecated("Deprecated reserved command ID (0x02); calibration removed in v3")
     const val ACT_PING_SENSORS = 0x02
-    @Deprecated("Deprecated reserved command ID (0x03); calibration removed in v3")
     const val ACT_CALIBRATE_IMU = 0x03
     @Deprecated("Deprecated reserved command ID (0x04); calibration removed in v3")
     const val ACT_SET_IMU_AXIS_MAP = 0x04
@@ -86,16 +85,30 @@ object BridgeProtocol {
     const val STAND_PREFLIGHT_V1_P2 = 0x5102
     const val ACT_SET_SAFE_PROFILE = 0x18
     const val ACT_SET_BUZZER_CFG = 0x19
+    const val ACT_BENCH_SWEEP = 0x1E
+    const val ACT_SET_HIP_COMP = 0x1F
 
     const val BUZZER_OP_QUERY = 0
     const val BUZZER_OP_UNMUTE = 1
     const val BUZZER_OP_MUTE = 2
     const val BUZZER_OP_TEST = 3
 
-    // Firmware & CAN bus isolation sync metadata (MC02-Infantry feat/rl-v6.3-deploy)
-    const val FIRMWARE_SYNC_TAG = "v6.3 vNext · 289eb3a · v3b best"
+    // Wave 2 Stage-0 Auto-PreCrouch entry gate (tilt <= 35 deg)
+    const val STAGE0_ENTRY_MIN_UP_Z = 0.819f
+    const val STAGE0_ENTRY_MAX_TILT_DEG = 35.0f
+
+    // Firmware & CAN bus isolation sync metadata (MC02-Infantry feat/rl-v6.3-deploy Wave 2)
+    const val FIRMWARE_SYNC_TAG = "v6.3 Wave 2 · Stage-0 · v3b best"
     const val BUS_FDCAN1_SUMMARY = "FDCAN1 · 4×Mi Hips (ID2..5 / 0x006)"
     const val BUS_FDCAN2_SUMMARY = "FDCAN2 · 2×M3508 (0x202/0x204) + M2006 ID5 (0x205/0x1FF)"
+
+    val WAVE2_OPERATING_NOTICES: List<Pair<String, String>> = listOf(
+        "01 平地免垫启动" to "P2/P3/P4/P5 已启用 Stage-0 自动预蹲（入口倾角 ≤35° / up_z≥0.819，无需车尾垫块或手扶收腿）；仅需四髋在硬限位内（|q|<0.80 rad，前后差 -1.16..+1.06 rad）并置于高摩擦防滑橡胶垫（μ≥0.8），切勿在光滑瓷砖直接起身。",
+        "02 零位与 IMU 标定" to "0x14 垂直小腿标定已自动写入 Flash Sector 7 掉电保存，仅拆装腿部或零位漂移时重标；换场地或姿态异常时执行 0x03 静置标定，并核对静态符号（+X 压头 pitch>0 且 up_x<0，+X 推轮 dq_wheel>0）。",
+        "03 档位递进顺序" to "首次上垫建议按 P0（零力矩自检）→ P3（标准 15.5/3.8 Nm，25°/40°）→ P4（全功率 18.0/4.16 Nm，30°/45°）递进；P5 为 LQR→RL 备选路线；P1 为 35% 探针档（无自动预蹲，需 ≤15°）。",
+        "04 RF 补偿与温升护栏" to "固件内置 RF 解耦补偿（180/115/370/2800）与 LF↔RF 双侧同步（MOS≥58°C 或转子≥68°C 停同步，MOS≥65°C 或转子≥75°C 硬停机）；连续测试留意温度，勿下压 LF 限幅，在线健康髋严禁发 0x15 清错。",
+        "05 急停优先" to "任意阶段红色急停（0x01）或松开 L1 立即卸力；故障锁存后先卸力复位再启动。"
+    )
 
     const val ZERO_FLOOR_OP_CHECK = 0
     const val ZERO_FLOOR_OP_COMMIT = 1
@@ -325,6 +338,14 @@ object BridgeProtocol {
 
     fun encodePicoGetVersion(seq: Int): ByteArray =
         encodeAction(seq, ACT_PICO_GET_VERSION, 0)
+
+    fun encodeCalibrateImu(seq: Int): ByteArray =
+        encodeAction(seq, ACT_CALIBRATE_IMU, 0)
+
+    fun encodeQueryHipComp(seq: Int, hipIndex: Int): ByteArray {
+        require(hipIndex in 0..3) { "Hip index must be 0..3" }
+        return encodeAction(seq, ACT_SET_HIP_COMP, hipIndex)
+    }
 
     fun formatPicoCapabilities(caps: Long): String {
         val tags = buildList {
@@ -564,6 +585,18 @@ object BridgeProtocol {
             } else {
                 "已读取 Pico 版本"
             }
+            ACT_SET_HIP_COMP -> if (resultI16.size >= 4) {
+                val kpPct = resultI16[0]
+                val ffPct = resultI16[1]
+                val coulNm = resultI16[2] / 100f
+                val maxNm = resultI16[3] / 100f
+                "0x1F 补偿: kp=%d%% ff=%d%% coul=%.2fNm max=%.2fNm".format(
+                    java.util.Locale.ROOT, kpPct, ffPct, coulNm, maxNm
+                )
+            } else {
+                "已读取 0x1F 髋补偿"
+            }
+            ACT_CALIBRATE_IMU -> "BMI088 陀螺零偏静置校准完成"
             else -> ackStatusMessage(status, detailU32)
         }
     }
@@ -602,6 +635,8 @@ object BridgeProtocol {
         ACT_STAND_PREFLIGHT -> "P2 只读起身预检"
         ACT_SET_SAFE_PROFILE -> "切换安全档位 [0x18]"
         ACT_SET_BUZZER_CFG -> "蜂鸣器故障提示音配置 [0x19]"
+        ACT_BENCH_SWEEP -> "台架单髋扫频 [0x1E]"
+        ACT_SET_HIP_COMP -> "四髋解耦补偿 [0x1F]"
         ACT_PICO_GET_VERSION -> "查询 Pico 2 W 版本 [0x25]"
         else -> "指令 0x${cmdId.toString(16).uppercase()}"
     }
@@ -920,8 +955,10 @@ enum class ChassisMode(val id: Int, val label: String) {
 }
 
 enum class GroundSafeProfile(
+    val index: Int,
     val code: String,
     val nameTag: String,
+    val shortLabel: String,
     val standupMode: StandupMode,
     val torqueScalePct: Int,
     val durationMs: Int,
@@ -929,16 +966,29 @@ enum class GroundSafeProfile(
     val wheelCapNm: Float,
     val startTiltDeg: Float,
     val runTiltDeg: Float,
+    val startMinUpZ: Float,
+    val stage0Enabled: Boolean,
     val summary: String
 ) {
-    P0_DRY6("p0", "dry6", StandupMode.RL_UNIFIED_HEADLESS, 0, 6000, 0.0f, 0.0f, 15.0f, 30.0f, "6s 零力矩空跑/传感器干测"),
-    P1_PROBE6("p1", "probe6", StandupMode.RL_UNIFIED_HEADLESS, 35, 6000, 10.0f, 1.5f, 15.0f, 30.0f, "6s 低增益首轮动探针 (0.35×)"),
-    P2_STAND6_SAFE("p2", "stand6_safe", StandupMode.RL_UNIFIED_HEADLESS, 100, 6000, 12.5f, 3.0f, 20.0f, 37.0f, "6s 地面温和自起立 (Round 1 首选)"),
-    P3_STAND8_STD("p3", "stand8_std", StandupMode.RL_UNIFIED_HEADLESS, 100, 8000, 15.5f, 3.8f, 25.0f, 40.0f, "8s 标准自起立 + 平稳站姿维持"),
-    P4_STAND8_FULL("p4", "stand8_full", StandupMode.RL_UNIFIED_HEADLESS, 100, 8000, 18.0f, 4.1633f, 30.0f, 45.0f, "8s 全额定力矩开放行走上限"),
-    P5_LQR8_SAFE("p5", "lqr8_safe", StandupMode.LQR_HEADLESS, 100, 8000, 15.0f, 3.5f, 20.0f, 40.0f, "8s LQR+VMC Route 2 保守起身融合");
+    P0_DRY6(0, "p0", "dry6", "零矩", StandupMode.RL_UNIFIED_HEADLESS, 0, 6000, 0.0f, 0.0f, 15.0f, 30.0f, 0.966f, true, "6s 零力矩自检（输出恒 0）"),
+    P1_PROBE6(1, "p1", "probe6", "探针", StandupMode.RL_UNIFIED_HEADLESS, 35, 6000, 10.0f, 1.5f, 15.0f, 30.0f, 0.966f, false, "6s 35% 低增益探针（无 Stage-0）"),
+    P2_STAND6_SAFE(2, "p2", "stand6_safe", "安全", StandupMode.RL_UNIFIED_HEADLESS, 100, 6000, 12.5f, 3.0f, 20.0f, 36.9f, 0.940f, true, "6s 温和自起立（Stage-0 自动预蹲）"),
+    P3_STAND8_STD(3, "p3", "stand8_std", "标准", StandupMode.RL_UNIFIED_HEADLESS, 100, 8000, 15.5f, 3.8f, 25.0f, 40.0f, 0.906f, true, "8s 标准自起立（推荐上垫主力）"),
+    P4_STAND8_FULL(4, "p4", "stand8_full", "全功", StandupMode.RL_UNIFIED_HEADLESS, 100, 8000, 18.0f, 4.1633f, 30.0f, 45.0f, 0.866f, true, "8s 全额定力矩行走上限"),
+    P5_LQR8_SAFE(5, "p5", "lqr8_safe", "LQR", StandupMode.LQR_HEADLESS, 100, 8000, 15.0f, 3.5f, 20.0f, 40.0f, 0.940f, true, "8s LQR→RL 备选融合路线");
+
+    val launchEntryMinUpZ: Float
+        get() = if (stage0Enabled) BridgeProtocol.STAGE0_ENTRY_MIN_UP_Z else startMinUpZ
+
+    val launchEntryMaxTiltDeg: Float
+        get() = if (stage0Enabled) BridgeProtocol.STAGE0_ENTRY_MAX_TILT_DEG else startTiltDeg
+
+    val routeShortLabel: String
+        get() = if (standupMode.isLqrRoute) "LQR→RL" else "RL"
 
     companion object {
+        fun fromIndex(idx: Int): GroundSafeProfile? = entries.firstOrNull { it.index == idx }
+
         fun fromCode(code: String): GroundSafeProfile? =
             entries.firstOrNull {
                 it.code.equals(code.trim(), ignoreCase = true) ||

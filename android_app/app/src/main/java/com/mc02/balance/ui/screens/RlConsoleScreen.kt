@@ -64,6 +64,7 @@ import com.mc02.balance.ui.components.MatrixCell
 import com.mc02.balance.ui.components.ModuleIndexBand
 import com.mc02.balance.ui.components.Panel
 import com.mc02.balance.ui.components.PressInvertIndication
+import com.mc02.balance.ui.components.ProfileSelectorMatrix
 import com.mc02.balance.ui.components.PrimaryKey
 import com.mc02.balance.ui.components.ScaleTickLabels
 import com.mc02.balance.ui.components.SecondaryKey
@@ -71,33 +72,30 @@ import com.mc02.balance.ui.components.SegmentedKeyChip
 import com.mc02.balance.ui.components.StatusBlock
 import com.mc02.balance.ui.components.VERTICAL_SHIN_REF_HIPS_RAD
 import com.mc02.balance.ui.components.VerticalShinSchematic
+import com.mc02.balance.ui.components.Wave2OperatingNoticesBlock
 import com.mc02.balance.ui.components.exposedMatrix
 import com.mc02.balance.ui.theme.Mc02Dimens
 import com.mc02.balance.ui.theme.Mc02TextStyles
 import com.mc02.balance.ui.theme.Mc02Theme
 import com.mc02.balance.viewmodel.BalanceUiState
 import com.mc02.balance.viewmodel.BalanceViewModel
+import com.mc02.balance.viewmodel.NavUiState
+import com.mc02.balance.viewmodel.RlSubSheet
 import java.util.Locale
 import kotlin.math.abs
 import kotlin.math.max
 import kotlin.math.roundToInt
 
-private enum class RlSubSheet {
-    NONE,
-    TUNING,
-    DIAGNOSTICS
-}
-
 /**
  * Consolidated Swiss/Braun Policy & Standup console:
- * Level 1 exposes only real, non-conflicting daily controls (Standup Guide CTA, Arm/Disarm,
- * 2-way 0x0F route switch, 0x0A torque gain, 4-metric health strip, and 2 disclosure rows).
- * Level 2 consolidates calibration/tuning/timed-runs into TUNING and diagnostics/guards/DWT
- * into DIAGNOSTICS, preserving every active firmware safety workflow without dead stubs.
+ * Preserves v3.3.0's calm 4-block structure while adding compact P0..P5 [0x18] selection,
+ * zero-recomposition Level-2 sheets (driven by 0-Hz NavUiState), read-only 0x1F hip-comp status,
+ * and concise Wave 2 operating notices ("使用须知") cleanly at the bottom.
  */
 @Composable
 fun RlConsoleScreen(
     state: BalanceUiState,
+    nav: NavUiState,
     viewModel: BalanceViewModel
 ) {
     val p = Mc02Theme.palette
@@ -105,7 +103,6 @@ fun RlConsoleScreen(
     val t = state.telemetry
     val fresh = state.hasFreshTelemetry
 
-    var activeSheet by rememberSaveable { mutableStateOf(RlSubSheet.NONE) }
     var teleopExpanded by rememberSaveable { mutableStateOf(false) }
     var torqueSliderPct by remember { mutableFloatStateOf(t.torqueScalePct.toFloat()) }
     var vxLimit by remember { mutableFloatStateOf(state.teleopMaxVx) }
@@ -204,7 +201,8 @@ fun RlConsoleScreen(
 
         val hairlinePx = with(LocalDensity.current) { hairline.toPx() }
 
-        // Block 2A: Current MCU policy & profile (read-only — never triggers custom override)
+        // Block 2A: Compact P0..P5 profile selector [0x18] + quick timed launch [0x0D]
+        val activeProfile = state.selectedGroundProfile
         Column(
             modifier = Modifier
                 .fillMaxWidth()
@@ -217,9 +215,9 @@ fun RlConsoleScreen(
                 horizontalArrangement = Arrangement.SpaceBetween,
                 verticalAlignment = Alignment.CenterVertically
             ) {
-                Text("当前车端策略（只读）", color = p.ink3, style = Mc02TextStyles.microLabel)
+                Text("选择档位启动 [0x18]", color = p.ink3, style = Mc02TextStyles.microLabel)
                 Text(
-                    text = "v3b best · PureTorque",
+                    text = "v3b best · Wave 2 Stage-0",
                     color = p.ink2,
                     style = Mc02TextStyles.codeTag,
                     maxLines = 1,
@@ -235,8 +233,15 @@ fun RlConsoleScreen(
                     .exposedMatrix(cols = 3, rows = 1, lineColor = p.matrixLine, drawOuterBorder = true, strokePx = hairlinePx)
             ) {
                 MatrixCell(
+                    label = "当前档位",
+                    value = "${activeProfile.code.uppercase()} ${activeProfile.shortLabel}",
+                    valueColor = if (state.confirmedProfileIdx == activeProfile.index) p.mintInk else p.ink,
+                    valueStyle = Mc02TextStyles.metricCompact,
+                    modifier = Modifier.weight(1f)
+                )
+                MatrixCell(
                     label = "起身路线",
-                    value = if (fresh) routeReadOnlyLabel else "--",
+                    value = if (fresh) routeReadOnlyLabel else activeProfile.routeShortLabel,
                     valueColor = when {
                         !fresh -> p.ink3
                         activeMode == StandupMode.RL_UNIFIED_HEADLESS -> p.mintInk
@@ -246,19 +251,8 @@ fun RlConsoleScreen(
                     modifier = Modifier.weight(1f)
                 )
                 MatrixCell(
-                    label = "CLI 档位",
-                    value = cliProfileLabel,
-                    valueColor = when {
-                        cliProfileLabel.equals("p2", ignoreCase = true) -> p.mintInk
-                        cliProfileLabel.equals("custom", ignoreCase = true) -> p.amberInk
-                        else -> p.ink2
-                    },
-                    valueStyle = Mc02TextStyles.metricCompact,
-                    modifier = Modifier.weight(1f)
-                )
-                MatrixCell(
                     label = "力矩增益",
-                    value = if (fresh) "${t.torqueScalePct}%" else "--",
+                    value = if (fresh) "${t.torqueScalePct}%" else "${activeProfile.torqueScalePct}%",
                     valueColor = when {
                         !fresh -> p.ink3
                         t.torqueScalePct == 100 -> p.ink
@@ -269,33 +263,13 @@ fun RlConsoleScreen(
                 )
             }
 
-            if (deviatedFromP2) {
-                Text(
-                    text = "偏离 P2 (100% · RL一体) 时 0x17 预检将被拒绝；可点击下方 P2 [0x18] 恢复",
-                    color = p.amberInk,
-                    style = Mc02TextStyles.codeTag
-                )
-            }
+            ProfileSelectorMatrix(
+                selected = activeProfile,
+                confirmedIdx = state.confirmedProfileIdx,
+                enabled = !state.linkConnected || state.isDisarmedForFloorZero,
+                onSelect = { viewModel.setSafeProfile(it.index) }
+            )
 
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(6.dp)
-            ) {
-                SecondaryKey(
-                    text = "P2 地面安全 [0x18]",
-                    enabled = state.isDisarmedForFloorZero,
-                    onClick = { viewModel.setSafeProfile(2) },
-                    minHeight = 40.dp,
-                    modifier = Modifier.weight(1f)
-                )
-                SecondaryKey(
-                    text = "P5 LQR 融合 [0x18]",
-                    enabled = state.isDisarmedForFloorZero,
-                    onClick = { viewModel.setSafeProfile(5) },
-                    minHeight = 40.dp,
-                    modifier = Modifier.weight(1f)
-                )
-            }
             if (state.activeSafeProfileAck.isNotEmpty()) {
                 Text(
                     text = state.activeSafeProfileAck,
@@ -303,6 +277,18 @@ fun RlConsoleScreen(
                     style = Mc02TextStyles.codeTag
                 )
             }
+
+            val defaultSec = activeProfile.durationMs / 1000
+            HoldToConfirmKey(
+                text = "启动 ${activeProfile.code.uppercase()} 定时起身 (${defaultSec}s)",
+                sublabel = "长按 1.2s · 0x0D · ${if (activeProfile.stage0Enabled) "平地自动预蹲" else "35% 探针"}",
+                durationMs = 1200,
+                fillColor = p.amber,
+                fillInkColor = Color.Black,
+                enabled = state.linkConnected && !t.isArmed,
+                onConfirm = { viewModel.startTetheredTimedRun(activeProfile.durationMs) },
+                modifier = Modifier.fillMaxWidth()
+            )
         }
 
         // Block 2B: Safe teleop limits (0x0B preserves active_profile_idx_ == 2 & 0x17)
@@ -448,36 +434,39 @@ fun RlConsoleScreen(
             RlDisclosureRow(
                 title = "标定、试运行与台架覆盖",
                 subtitle = "0x14 垂直标定 · 0x0D 定时运行 · 高危台架覆盖 0x0F/0x0A",
-                onClick = { activeSheet = RlSubSheet.TUNING }
+                onClick = { viewModel.openRlSubSheet(RlSubSheet.TUNING) }
             )
             HorizontalDivider(thickness = hairline, color = p.matrixLine)
             RlDisclosureRow(
                 title = "诊断、过筛守卫与总线",
-                subtitle = "0x13/0x16 髋诊断 · 0x15 清错 · Round 1 · 0x0E DWT",
-                onClick = { activeSheet = RlSubSheet.DIAGNOSTICS }
+                subtitle = "0x13/0x16 髋诊断 · 0x1F 补偿 · 0x15 清错 · 0x0E DWT",
+                onClick = { viewModel.openRlSubSheet(RlSubSheet.DIAGNOSTICS) }
             )
             HorizontalDivider(thickness = hairline, color = p.matrixLine)
         }
 
+        // Block 5: Bottom Wave 2 operating notices ("使用须知")
+        Wave2OperatingNoticesBlock()
+
         Spacer(modifier = Modifier.height(16.dp))
     }
 
-    // ---- Level-2 Consolidated Modal Sheets ----
-    when (activeSheet) {
+    // ---- Level-2 Consolidated Modal Sheets (0-Hz NavUiState driven) ----
+    when (nav.rlSubSheet) {
         RlSubSheet.NONE -> Unit
 
         RlSubSheet.TUNING -> {
             RlSubSheetDialog(
                 title = "标定、试运行与台架覆盖",
                 tag = "0x14 // 0x0D // BENCH 0x0F·0x0A",
-                onDismiss = { activeSheet = RlSubSheet.NONE }
+                onDismiss = viewModel::closeRlSubSheet
             ) {
                 VerticalCalibrationPanel(
                     state = state,
                     viewModel = viewModel,
                     onOpenStandupGuide = {
-                        activeSheet = RlSubSheet.NONE
-                        viewModel.openStandupGuide()
+                        viewModel.closeRlSubSheet()
+                        viewModel.openStandupGuide(initialStep = 1)
                     }
                 )
                 TimedRunPanel(
@@ -502,8 +491,8 @@ fun RlConsoleScreen(
         RlSubSheet.DIAGNOSTICS -> {
             RlSubSheetDialog(
                 title = "诊断、过筛守卫与总线",
-                tag = "0x13..0x16 // ROUND 1 // 0x0E",
-                onDismiss = { activeSheet = RlSubSheet.NONE }
+                tag = "0x13..0x16 // 0x1F // ROUND 1 // 0x0E",
+                onDismiss = viewModel::closeRlSubSheet
             ) {
                 HipAndCanDiagnosticsPanel(state = state, viewModel = viewModel, columns = 2)
                 Round1AndLivePolicyPanel(state = state, columns = 2)
@@ -694,26 +683,6 @@ private fun VerticalCalibrationPanel(
             leftLegPose = state.leftLegPose,
             rightLegPose = state.rightLegPose
         )
-
-        Row(
-            modifier = Modifier
-                .fillMaxWidth()
-                .background(p.surfaceRaised)
-                .exposedMatrix(cols = 4, rows = 1, lineColor = p.matrixLine, drawOuterBorder = true)
-        ) {
-            for (i in 0 until 4) {
-                val measured = if (freshHips) String.format(Locale.ROOT, "%+.3f", t.qHipRad[i]) else "--"
-                val refLabel = String.format(Locale.ROOT, "%+.3f", VERTICAL_SHIN_REF_HIPS_RAD[i])
-                MatrixCell(
-                    label = BridgeProtocol.HIP_NAMES[i].substringBefore(' '),
-                    value = measured,
-                    unit = refLabel,
-                    valueColor = if (freshHips) p.ink else p.ink3,
-                    valueStyle = Mc02TextStyles.metricCompact,
-                    modifier = Modifier.weight(1f)
-                )
-            }
-        }
 
         SecondaryKey(
             text = "垂直标定预览",
@@ -1147,6 +1116,47 @@ private fun HipAndCanDiagnosticsPanel(
                 color = if (state.hipDiagMessage.isBlank()) p.ink3 else diagMessageColor,
                 style = Mc02TextStyles.codeTag
             )
+        }
+
+        // Compact read-only 0x1F hip compensation status (verifies RF {180,115,370,2800} without USB CLI)
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .background(p.surfaceRaised)
+                .border(hairline, p.matrixLine)
+                .padding(horizontal = 10.dp, vertical = 8.dp),
+            verticalArrangement = Arrangement.spacedBy(6.dp)
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Text("四髋补偿只读查询 [0x1F]", color = p.ink2, style = Mc02TextStyles.microLabel)
+                SecondaryKey(
+                    text = "读取 0x1F",
+                    enabled = state.isDisarmedForFloorZero,
+                    onClick = viewModel::queryAllHipComp,
+                    minHeight = 32.dp
+                )
+            }
+            if (state.hipCompReadouts.isEmpty()) {
+                Text(
+                    text = "Wave 2 默认：RF={180%, 115%, 3.70Nm, 28.0Nm} · LF/LR/RR={100%, 100%, 0, 18.0Nm}",
+                    color = p.ink3,
+                    style = Mc02TextStyles.codeTag
+                )
+            } else {
+                for (i in 0..3) {
+                    val label = BridgeProtocol.HIP_NAMES[i].substringBefore(' ')
+                    val line = state.hipCompReadouts[i] ?: "待应答"
+                    Text(
+                        text = "$label · $line",
+                        color = if (i == 2) p.amberInk else p.ink,
+                        style = Mc02TextStyles.codeTag
+                    )
+                }
+            }
         }
 
         HorizontalDivider(thickness = hairline, color = p.matrixLine)

@@ -2,8 +2,10 @@ package com.mc02.balance.ui.components
 
 import android.os.SystemClock
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -16,6 +18,7 @@ import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.only
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.safeDrawing
+import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.rememberScrollState
@@ -26,12 +29,12 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
-import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.semantics.Role
@@ -41,31 +44,43 @@ import androidx.compose.ui.unit.sp
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
 import com.mc02.balance.kinematics.GuideAnimation
+import com.mc02.balance.protocol.BridgeProtocol
+import com.mc02.balance.protocol.GroundSafeProfile
 import com.mc02.balance.transport.LinkMode
 import com.mc02.balance.ui.theme.Mc02Dimens
 import com.mc02.balance.ui.theme.Mc02TextStyles
 import com.mc02.balance.ui.theme.Mc02Theme
 import com.mc02.balance.viewmodel.BalanceUiState
 import com.mc02.balance.viewmodel.BalanceViewModel
-import com.mc02.balance.viewmodel.GuideStage
+import com.mc02.balance.viewmodel.GuideCalTab
+import com.mc02.balance.viewmodel.NavUiState
+import com.mc02.balance.viewmodel.evaluateProfileLaunchReadiness
 import kotlinx.coroutines.delay
+import java.util.Locale
 
 /**
- * Swiss/Braun minimalist 3-step guided standup flow:
- * - Step 01 (摆腿): open hero 3D stage + single play/scrub row + primary CTA; options in Level-2 sheet.
- * - Step 02 (预检): calm hairline safety checks + concise 0x17 summary; 13 checks & 2D plots in Level-2 sheet.
- * - Step 03 (启动): high-gravity launch stage with only the 2 hold-to-confirm actions + TTL hairline.
+ * Unified Swiss/Braun 3-step standup & calibration flow aligned with MC02-Infantry Wave 2:
+ * - Step 01 (标定): clean switch between 0x14 vertical-shin (Sector 7 Flash), 0x03 IMU + static sign check, and 3D preview.
+ * - Step 02 (核验): P0..P5 profile-aware Stage-0 live readiness (up_z >= 0.819 / hard hip limits) + optional P2 0x17 pill.
+ * - Step 03 (启动): calm high-gravity launch stage with zero 500 ms TTL kickout + concise bottom operating notices.
  *
- * Preserves 100% of StandupGuideFlow, StandPreflightRequests, 500 ms TTL, and single-GLSurfaceView guarantees.
+ * Navigation state lives in 0-Hz [NavUiState] so 50 Hz telemetry never drops taps or resets steps.
+ * Bottom safety bar reuses [GuideBottomSafetyBar] with proper gesture-bar lift so buttons are never clipped.
  */
 @Composable
-fun StandupGuideDialog(state: BalanceUiState, viewModel: BalanceViewModel) {
-    val guide = state.standupGuide
-    if (guide.stage == GuideStage.CLOSED) return
+fun StandupGuideDialog(
+    state: BalanceUiState,
+    nav: NavUiState,
+    viewModel: BalanceViewModel
+) {
+    if (!nav.standupGuideOpen) return
 
     val p = Mc02Theme.palette
     val hairline = Mc02Dimens.hairlineDp()
     val context = LocalContext.current
+    val profile = state.selectedGroundProfile
+    val t = state.telemetry
+
     val animation = remember(context) {
         runCatching {
             GuideAnimation(
@@ -74,7 +89,6 @@ fun StandupGuideDialog(state: BalanceUiState, viewModel: BalanceViewModel) {
         }.getOrNull()
     }
 
-    var viewStep by remember { mutableIntStateOf(0) }
     var showOptionsSheet by remember { mutableStateOf(false) }
     var showDetailSheet by remember { mutableStateOf(false) }
 
@@ -99,12 +113,21 @@ fun StandupGuideDialog(state: BalanceUiState, viewModel: BalanceViewModel) {
     }
     val liveValid = realLink &&
         state.hasFreshTelemetry &&
-        state.telemetry.attitudeValid &&
-        state.telemetry.areHipsOnline &&
-        state.telemetry.qHipRad.size == 4 &&
-        state.telemetry.qHipRad.all { it.isFinite() } &&
+        t.attitudeValid &&
+        t.areHipsOnline &&
+        t.qHipRad.size == 4 &&
+        t.qHipRad.all { it.isFinite() } &&
         state.leftLegPose.valid &&
         state.rightLegPose.valid
+
+    val readiness = remember(profile, state.linkConnected, state.hasFreshTelemetry, t) {
+        evaluateProfileLaunchReadiness(
+            profile = profile,
+            linkConnected = state.linkConnected,
+            fresh = state.hasFreshTelemetry,
+            t = t
+        )
+    }
 
     val durationMs = remember(animation, clip) {
         animation?.let { runCatching { it.duration(clip) }.getOrDefault(0f) } ?: 0f
@@ -114,27 +137,9 @@ fun StandupGuideDialog(state: BalanceUiState, viewModel: BalanceViewModel) {
         animation?.let { runCatching { it.phaseAt(clip, safeTimeMs) }.getOrNull() }
     }
 
-    // Sync viewStep cleanly with firmware-gated guide.stage transitions
-    LaunchedEffect(guide.stage, guide.notice) {
-        when (guide.stage) {
-            GuideStage.MENU -> {
-                playing = false
-                showOptionsSheet = false
-                viewStep = 2
-            }
-            GuideStage.VERIFY -> {
-                if (viewStep == 2) viewStep = 1
-            }
-            GuideStage.PLACEMENT -> {
-                if (viewStep == 2 && guide.notice.isNotBlank()) viewStep = 1
-            }
-            GuideStage.CLOSED -> Unit
-        }
-    }
-
-    // Monotonic playback loop (runs only on Step 1)
-    LaunchedEffect(viewStep, playing, clip, playbackSpeed, looping, animation) {
-        if (viewStep != 0) return@LaunchedEffect
+    // Monotonic playback loop (runs only on 3D preview sub-tab)
+    LaunchedEffect(nav.guideStep, nav.guideCalTab, playing, clip, playbackSpeed, looping, animation) {
+        if (nav.guideStep != 0 || nav.guideCalTab != GuideCalTab.PREVIEW_3D) return@LaunchedEffect
         val data = animation ?: return@LaunchedEffect
         val end = runCatching { data.duration(clip) }.getOrDefault(0f)
         if (!playing || end <= 0f) return@LaunchedEffect
@@ -173,80 +178,380 @@ fun StandupGuideDialog(state: BalanceUiState, viewModel: BalanceViewModel) {
                 .windowInsetsPadding(WindowInsets.safeDrawing.only(WindowInsetsSides.Horizontal))
         ) {
             GuideHeaderBar(
-                stage = guide.stage,
-                viewStep = viewStep,
+                profileTitle = "起身引导 · ${profile.code.uppercase()} ${profile.shortLabel}",
+                viewStep = nav.guideStep,
                 onSelectStep = { nextStep ->
-                    if (nextStep == 0) {
-                        viewStep = 0
-                    } else if (nextStep == 1) {
-                        playing = false
-                        viewStep = 1
-                    } else if (nextStep == 2 && guide.stage == GuideStage.MENU) {
-                        playing = false
-                        viewStep = 2
-                    }
+                    if (nextStep != 0) playing = false
+                    viewModel.selectGuideStep(nextStep)
                 },
                 linkKind = linkKind,
                 linkHz = state.telemetryHz,
                 linkStale = state.isTelemetryStale,
-                allVerified = guide.allVerified,
-                showOptionsAction = viewStep == 0,
+                step0Done = state.measuredZeroSucceeded || state.imuCalSucceeded,
+                step1Done = readiness.canAttemptLaunch && nav.guideChecklistConfirmed,
+                showOptionsAction = nav.guideStep == 0 && nav.guideCalTab == GuideCalTab.PREVIEW_3D,
                 onOpenOptions = { showOptionsSheet = true }
             )
 
-            when (viewStep) {
+            when (nav.guideStep) {
                 0 -> {
-                    GuidePlacementHero(
-                        state = state,
-                        liveValid = liveValid,
-                        animation = animation,
-                        stageMode = stageMode,
-                        onStageModeChange = { next ->
-                            if (next == GuideStageMode.LIVE_ALIGN) playing = false
-                            stageMode = next
-                            camZoom = if (next == GuideStageMode.LIVE_ALIGN) 0.98f else 0.96f
-                        },
-                        clip = clip,
-                        activePhase = activePhase,
-                        safeTimeMs = safeTimeMs,
-                        durationMs = durationMs,
-                        playing = playing,
-                        onPlayingChange = { playing = it },
-                        onTimeChange = { timeMs = it },
-                        camAz = camAz,
-                        camEl = camEl,
-                        camZoom = camZoom,
-                        onCamChange = { az, el, zoom ->
-                            camAz = az
-                            camEl = el
-                            camZoom = zoom
-                        },
-                        onOpenOptions = { showOptionsSheet = true },
-                        onOpenDetail = { showDetailSheet = true },
-                        onProceedToVerify = {
-                            playing = false
-                            viewStep = 1
-                        },
-                        modifier = Modifier.weight(1f)
-                    )
+                    Column(modifier = Modifier.weight(1f).fillMaxWidth()) {
+                        // Clean 3-way sub-selector: 0x14 小腿 | 0x03 IMU | 3D 示意
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .background(p.surface)
+                                .padding(horizontal = 16.dp, vertical = 10.dp),
+                            horizontalArrangement = Arrangement.spacedBy(6.dp)
+                        ) {
+                            listOf(
+                                GuideCalTab.VERTICAL_0X14 to "0x14 小腿标定",
+                                GuideCalTab.IMU_0X03 to "0x03 IMU 校准",
+                                GuideCalTab.PREVIEW_3D to "3D 示意"
+                            ).forEach { (tab, label) ->
+                                SegmentedKeyChip(
+                                    label = label,
+                                    selected = nav.guideCalTab == tab,
+                                    onClick = {
+                                        if (tab != GuideCalTab.PREVIEW_3D) playing = false
+                                        viewModel.selectGuideCalTab(tab)
+                                    },
+                                    minHeight = 36.dp,
+                                    modifier = Modifier.weight(1f)
+                                )
+                            }
+                        }
+                        HorizontalDivider(thickness = hairline, color = p.matrixLine)
+
+                        when (nav.guideCalTab) {
+                            GuideCalTab.VERTICAL_0X14 -> {
+                                Column(
+                                    modifier = Modifier
+                                        .weight(1f)
+                                        .fillMaxWidth()
+                                        .verticalScroll(rememberScrollState())
+                                        .padding(horizontal = 16.dp, vertical = 14.dp),
+                                    verticalArrangement = Arrangement.spacedBy(12.dp)
+                                ) {
+                                    Text(
+                                        text = "硬质水平地面正放车身（导轮+双主轮贴地），用直角尺对齐小腿垂线。写入后自动落盘 Sector 7 Flash（掉电保留），日常无需重复标定。",
+                                        color = p.ink2,
+                                        style = Mc02TextStyles.bodyUi
+                                    )
+
+                                    VerticalShinSchematic(
+                                        telemetry = t,
+                                        hasFreshTelemetry = state.hasFreshTelemetry,
+                                        leftLegPose = state.leftLegPose,
+                                        rightLegPose = state.rightLegPose
+                                    )
+
+                                    Row(
+                                        modifier = Modifier.fillMaxWidth(),
+                                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                                    ) {
+                                        SecondaryKey(
+                                            text = "预览零偏",
+                                            sublabel = "0x14 op=2",
+                                            enabled = state.isDisarmedForFloorZero && !state.measuredZeroPending,
+                                            onClick = { viewModel.verticalHipCalibration(false) },
+                                            modifier = Modifier.weight(1f)
+                                        )
+                                        HoldToConfirmKey(
+                                            text = "写入零偏 (Flash)",
+                                            sublabel = "长按 1.2s · op=3",
+                                            durationMs = 1200,
+                                            enabled = state.isDisarmedForFloorZero && !state.measuredZeroPending,
+                                            onConfirm = { viewModel.verticalHipCalibration(true) },
+                                            modifier = Modifier.weight(1f)
+                                        )
+                                    }
+
+                                    if (state.measuredZeroMessage.isNotEmpty()) {
+                                        GuideAlertLine(
+                                            message = state.measuredZeroMessage,
+                                            isError = !state.measuredZeroSucceeded && state.measuredZeroMessage.contains("拒绝")
+                                        )
+                                    }
+
+                                    PrimaryKey(
+                                        text = "前往 02 核验 ›",
+                                        onClick = { viewModel.selectGuideStep(1) },
+                                        modifier = Modifier.fillMaxWidth()
+                                    )
+                                }
+                            }
+
+                            GuideCalTab.IMU_0X03 -> {
+                                val fresh = state.hasFreshTelemetry
+                                val upX = if (fresh && t.upInBody.size >= 3) t.upInBody[0] else Float.NaN
+                                val upZ = if (fresh && t.upInBody.size >= 3) t.upInBody[2] else Float.NaN
+                                val noseDownOk = fresh && t.pitchDeg > 2f && upX < -0.03f
+                                val wheelFwdOk = fresh && t.dqWheelRadS.size >= 2 &&
+                                    t.dqWheelRadS[0] > 0.4f && t.dqWheelRadS[1] > 0.4f
+
+                                Column(
+                                    modifier = Modifier
+                                        .weight(1f)
+                                        .fillMaxWidth()
+                                        .verticalScroll(rememberScrollState())
+                                        .padding(horizontal = 16.dp, vertical = 14.dp),
+                                    verticalArrangement = Arrangement.spacedBy(14.dp)
+                                ) {
+                                    Text(
+                                        text = "将底盘完全静置于水平面，松开 L1 后执行 0x03 BMI088 陀螺零偏校准；校准后顺手用 5 秒静态方向核对姿态与双轮符号。",
+                                        color = p.ink2,
+                                        style = Mc02TextStyles.bodyUi
+                                    )
+
+                                    HoldToConfirmKey(
+                                        text = "执行 0x03 IMU 静置校准",
+                                        sublabel = "保持机身静止 · 长按 1.2s",
+                                        durationMs = 1200,
+                                        enabled = state.isDisarmedForFloorZero && !state.imuCalPending,
+                                        onConfirm = viewModel::calibrateImuStatic,
+                                        modifier = Modifier.fillMaxWidth()
+                                    )
+
+                                    if (state.imuCalMessage.isNotEmpty()) {
+                                        GuideAlertLine(
+                                            message = state.imuCalMessage,
+                                            isError = !state.imuCalSucceeded && !state.imuCalPending
+                                        )
+                                    }
+
+                                    // Compact live 5-second static sign verification readout
+                                    Column(
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .background(p.surfaceRaised)
+                                            .border(hairline, p.matrixLine)
+                                            .padding(12.dp),
+                                        verticalArrangement = Arrangement.spacedBy(8.dp)
+                                    ) {
+                                        Text("5 秒静态方向自检（实时 0x82）", color = p.ink3, style = Mc02TextStyles.microLabel)
+                                        Row(
+                                            modifier = Modifier.fillMaxWidth(),
+                                            horizontalArrangement = Arrangement.SpaceBetween
+                                        ) {
+                                            Text(
+                                                text = if (fresh) String.format(
+                                                    Locale.ROOT,
+                                                    "PITCH %+.1f°  ·  ROLL %+.1f°  ·  up_x %+.3f",
+                                                    t.pitchDeg, t.rollDeg, upX
+                                                ) else "等待 IMU 遥测...",
+                                                color = p.ink,
+                                                style = Mc02TextStyles.codeTag
+                                            )
+                                        }
+                                        Text(
+                                            text = if (noseDownOk) "✓ 已检出 +X 压头：pitch > 0 且 up_x < 0"
+                                            else "• 轻压 +X 车头：应看到 pitch > 0 且 up_x < 0（up_z=${if (fresh) "%.3f".format(Locale.ROOT, upZ) else "--"}）",
+                                            color = if (noseDownOk) p.mintInk else p.ink2,
+                                            style = Mc02TextStyles.bodyUi
+                                        )
+                                        Text(
+                                            text = if (fresh) String.format(
+                                                Locale.ROOT,
+                                                "%s 朝 +X 推轮：dq_wheel L %+.2f / R %+.2f rad/s（均应 > 0）",
+                                                if (wheelFwdOk) "✓" else "•",
+                                                t.dqWheelRadS.getOrElse(0) { 0f },
+                                                t.dqWheelRadS.getOrElse(1) { 0f }
+                                            ) else "• 朝 +X 方向轻推双轮：dq_wheel 左右均应 > 0",
+                                            color = if (wheelFwdOk) p.mintInk else p.ink2,
+                                            style = Mc02TextStyles.bodyUi
+                                        )
+                                    }
+
+                                    PrimaryKey(
+                                        text = "前往 02 核验 ›",
+                                        onClick = { viewModel.selectGuideStep(1) },
+                                        modifier = Modifier.fillMaxWidth()
+                                    )
+                                }
+                            }
+
+                            GuideCalTab.PREVIEW_3D -> {
+                                GuidePlacementHero(
+                                    state = state,
+                                    liveValid = liveValid,
+                                    animation = animation,
+                                    stageMode = stageMode,
+                                    onStageModeChange = { next ->
+                                        if (next == GuideStageMode.LIVE_ALIGN) playing = false
+                                        stageMode = next
+                                        camZoom = if (next == GuideStageMode.LIVE_ALIGN) 0.98f else 0.96f
+                                    },
+                                    clip = clip,
+                                    activePhase = activePhase,
+                                    safeTimeMs = safeTimeMs,
+                                    durationMs = durationMs,
+                                    playing = playing,
+                                    onPlayingChange = { playing = it },
+                                    onTimeChange = { timeMs = it },
+                                    camAz = camAz,
+                                    camEl = camEl,
+                                    camZoom = camZoom,
+                                    onCamChange = { az, el, zoom ->
+                                        camAz = az
+                                        camEl = el
+                                        camZoom = zoom
+                                    },
+                                    onOpenOptions = { showOptionsSheet = true },
+                                    onOpenDetail = { showDetailSheet = true },
+                                    onProceedToVerify = {
+                                        playing = false
+                                        viewModel.selectGuideStep(1)
+                                    },
+                                    modifier = Modifier.weight(1f)
+                                )
+                            }
+                        }
+                    }
                 }
 
                 1 -> {
-                    val passCount = guide.checks.count { it.passed == true }
-                    val totalCount = guide.checks.size
-                    val failingChecks = if (guide.confirmedAtMs != null) {
-                        guide.checks.filter { it.passed == false }
-                    } else {
-                        emptyList()
-                    }
-                    val hasAlert = guide.notice.isNotBlank() || failingChecks.isNotEmpty()
-                    val isErrorNotice = guide.notice.contains("拒绝") ||
-                        guide.notice.contains("不支持") ||
-                        guide.notice.contains("过期") ||
-                        guide.notice.contains("变化") ||
-                        failingChecks.isNotEmpty()
-                    val menuReady = guide.confirmedAtMs != null && guide.allVerified
+                    Column(
+                        modifier = Modifier
+                            .weight(1f)
+                            .fillMaxWidth()
+                            .background(p.surface)
+                            .verticalScroll(rememberScrollState())
+                            .padding(horizontal = 20.dp, vertical = 16.dp),
+                        verticalArrangement = Arrangement.spacedBy(14.dp)
+                    ) {
+                        // Compact P0..P5 selector so the user always verifies the exact target profile
+                        ProfileSelectorMatrix(
+                            selected = profile,
+                            confirmedIdx = state.confirmedProfileIdx,
+                            enabled = !state.linkConnected || state.isDisarmedForFloorZero,
+                            onSelect = { viewModel.setSafeProfile(it.index) }
+                        )
 
+                        Text(
+                            text = readiness.summary,
+                            color = if (readiness.canAttemptLaunch) p.mintInk else p.amberInk,
+                            style = Mc02TextStyles.labelUi
+                        )
+
+                        // Calm hairline live Wave 2 readiness checks
+                        Column(modifier = Modifier.fillMaxWidth()) {
+                            HorizontalDivider(thickness = hairline, color = p.matrixLine)
+                            readiness.items.forEach { item ->
+                                Row(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .padding(vertical = 9.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(10.dp)
+                                ) {
+                                    Box(
+                                        modifier = Modifier
+                                            .size(7.dp)
+                                            .background(
+                                                when (item.passed) {
+                                                    true -> p.mint
+                                                    false -> p.danger
+                                                    null -> p.ink3
+                                                }
+                                            )
+                                    )
+                                    Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                                        Text(item.label, color = p.ink, style = Mc02TextStyles.labelUi.copy(fontSize = 12.5.sp))
+                                        Text(item.detail, color = p.ink2, style = Mc02TextStyles.bodyUi.copy(fontSize = 12.sp))
+                                    }
+                                    Text(
+                                        text = when (item.passed) {
+                                            true -> "OK"
+                                            false -> "未过"
+                                            null -> "WAIT"
+                                        },
+                                        color = when (item.passed) {
+                                            true -> p.mintInk
+                                            false -> p.danger
+                                            null -> p.ink3
+                                        },
+                                        style = Mc02TextStyles.microLabel.copy(fontWeight = FontWeight.Bold)
+                                    )
+                                }
+                                HorizontalDivider(thickness = hairline, color = p.matrixLine)
+                            }
+                        }
+
+                        // Optional P2-only 0x17 advisory check (never blocks P0..P5 or kicks out Step 3)
+                        if (profile == GroundSafeProfile.P2_STAND6_SAFE) {
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .background(p.surfaceRaised)
+                                    .border(hairline, p.matrixLine)
+                                    .padding(horizontal = 12.dp, vertical = 8.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(10.dp)
+                            ) {
+                                Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                                    Text("P2 固件只读快照 [0x17]（可选参考）", color = p.ink2, style = Mc02TextStyles.microLabel)
+                                    Text(
+                                        text = state.p2AdvisoryStatus.ifBlank { "仅作只读参考，不阻塞启动或踢回菜单" },
+                                        color = when (state.p2AdvisoryPassed) {
+                                            true -> p.mintInk
+                                            false -> p.amberInk
+                                            null -> p.ink3
+                                        },
+                                        style = Mc02TextStyles.codeTag
+                                    )
+                                }
+                                SecondaryKey(
+                                    text = "查询",
+                                    enabled = state.linkConnected,
+                                    onClick = viewModel::requestP2PreflightAdvisory,
+                                    minHeight = 34.dp
+                                )
+                            }
+                        }
+
+                        // 3 quiet hairline safety confirmation rows (stored in 0-Hz NavUiState, never reset by 50 Hz noise)
+                        Column(modifier = Modifier.fillMaxWidth()) {
+                            HorizontalDivider(thickness = hairline, color = p.matrixLine)
+                            GuideSafetyCheckRow(
+                                text = "底盘已置于防滑橡胶垫（μ≥0.8），无需车尾垫块",
+                                checked = nav.guideSupported,
+                                onCheckedChange = {
+                                    viewModel.setGuideConfirmation(it, nav.guidePeopleClear, nav.guideTipProtected)
+                                }
+                            )
+                            HorizontalDivider(thickness = hairline, color = p.matrixLine)
+                            GuideSafetyCheckRow(
+                                text = "人员已撤离运动范围",
+                                checked = nav.guidePeopleClear,
+                                onCheckedChange = {
+                                    viewModel.setGuideConfirmation(nav.guideSupported, it, nav.guideTipProtected)
+                                }
+                            )
+                            HorizontalDivider(thickness = hairline, color = p.matrixLine)
+                            GuideSafetyCheckRow(
+                                text = "防翻保护与急停手段已就绪",
+                                checked = nav.guideTipProtected,
+                                onCheckedChange = {
+                                    viewModel.setGuideConfirmation(nav.guideSupported, nav.guidePeopleClear, it)
+                                }
+                            )
+                            HorizontalDivider(thickness = hairline, color = p.matrixLine)
+                        }
+
+                        PrimaryKey(
+                            text = "进入 03 启动 ›",
+                            ledColor = if (readiness.canAttemptLaunch) p.mint else p.amber,
+                            onClick = { viewModel.selectGuideStep(2) },
+                            modifier = Modifier.fillMaxWidth()
+                        )
+
+                        Spacer(modifier = Modifier.height(6.dp))
+                    }
+                }
+
+                else -> {
+                    val runSec = profile.durationMs / 1000
                     Column(
                         modifier = Modifier
                             .weight(1f)
@@ -256,196 +561,87 @@ fun StandupGuideDialog(state: BalanceUiState, viewModel: BalanceViewModel) {
                             .padding(horizontal = 20.dp, vertical = 20.dp),
                         verticalArrangement = Arrangement.spacedBy(18.dp)
                     ) {
-                        PreflightSummaryHeader(guide = guide)
-
-                        if (hasAlert) {
-                            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                                if (guide.notice.isNotBlank()) {
-                                    GuideAlertLine(
-                                        message = guide.notice,
-                                        isError = isErrorNotice
-                                    )
-                                }
-                                if (failingChecks.isNotEmpty()) {
-                                    val uniqueFailures = failingChecks.filterNot { check ->
-                                        guide.notice.isNotBlank() && check.detail.contains(guide.notice)
-                                    }
-                                    if (uniqueFailures.isNotEmpty()) {
-                                        val summary = uniqueFailures.joinToString("\n") { "${it.label}：${it.detail}" }
-                                        GuideAlertLine(
-                                            message = summary,
-                                            isError = true
-                                        )
-                                    }
-                                }
-                            }
-                        }
-
-                        // 3 quiet hairline safety check rows (no enclosing boxes)
-                        Column(modifier = Modifier.fillMaxWidth()) {
-                            HorizontalDivider(thickness = hairline, color = p.matrixLine)
-                            GuideSafetyCheckRow(
-                                text = "已可靠支撑、完全失能，并按模型摆好双腿",
-                                checked = guide.supported,
-                                onCheckedChange = {
-                                    viewModel.setGuideConfirmation(it, guide.peopleClear, guide.tipProtected)
-                                }
-                            )
-                            HorizontalDivider(thickness = hairline, color = p.matrixLine)
-                            GuideSafetyCheckRow(
-                                text = "人员已撤离运动范围",
-                                checked = guide.peopleClear,
-                                onCheckedChange = {
-                                    viewModel.setGuideConfirmation(guide.supported, it, guide.tipProtected)
-                                }
-                            )
-                            HorizontalDivider(thickness = hairline, color = p.matrixLine)
-                            GuideSafetyCheckRow(
-                                text = "防翻措施与物理停机手段已就绪",
-                                checked = guide.tipProtected,
-                                onCheckedChange = {
-                                    viewModel.setGuideConfirmation(guide.supported, guide.peopleClear, it)
-                                }
-                            )
-                            HorizontalDivider(thickness = hairline, color = p.matrixLine)
-                        }
-
-                        // Quiet Level-2 disclosure row for 13-item preflight & 2D sagittal views
-                        Row(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .heightIn(min = 52.dp)
-                                .clickable(role = Role.Button) { showDetailSheet = true }
-                                .padding(vertical = 8.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.SpaceBetween
-                        ) {
+                        Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
                             Text(
-                                text = if (totalCount > 0) {
-                                    "预检明细 ($passCount/$totalCount) 与 2D 实车偏差"
-                                } else {
-                                    "2D 实车偏差与参考角度"
-                                },
-                                color = p.ink2,
-                                style = Mc02TextStyles.bodyUi,
-                                modifier = Modifier.weight(1f)
-                            )
-                            Text(
-                                text = "查看 ›",
-                                color = p.ink,
-                                style = Mc02TextStyles.labelUi,
-                                maxLines = 1,
-                                softWrap = false
-                            )
-                        }
-
-                        // Single dominant CTA depending on readiness
-                        Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                            if (menuReady) {
-                                PrimaryKey(
-                                    text = "进入下一步菜单",
-                                    onClick = viewModel::enterGuideMenu,
-                                    enabled = true,
-                                    ledColor = p.mint,
-                                    modifier = Modifier.fillMaxWidth()
-                                )
-                                SecondaryKey(
-                                    text = "确认摆好，验证新数据",
-                                    onClick = viewModel::confirmGuidePlacement,
-                                    enabled = guide.confirmed,
-                                    modifier = Modifier.fillMaxWidth()
-                                )
-                            } else {
-                                PrimaryKey(
-                                    text = "确认摆好，验证新数据",
-                                    onClick = viewModel::confirmGuidePlacement,
-                                    enabled = guide.confirmed,
-                                    modifier = Modifier.fillMaxWidth()
-                                )
-                                SecondaryKey(
-                                    text = "进入下一步菜单",
-                                    onClick = viewModel::enterGuideMenu,
-                                    enabled = false,
-                                    modifier = Modifier.fillMaxWidth()
-                                )
-                            }
-                        }
-
-                        if (guide.commandOutcome.isNotEmpty()) {
-                            GuideAlertLine(
-                                message = guide.commandOutcome,
-                                isError = guide.commandOutcome.contains("拒绝")
-                            )
-                        }
-
-                        Spacer(modifier = Modifier.height(8.dp))
-                    }
-                }
-
-                else -> {
-                    Column(
-                        modifier = Modifier
-                            .weight(1f)
-                            .fillMaxWidth()
-                            .background(p.surface)
-                            .verticalScroll(rememberScrollState())
-                            .padding(horizontal = 24.dp, vertical = 28.dp),
-                        verticalArrangement = Arrangement.spacedBy(24.dp)
-                    ) {
-                        GuideLaunchTtlHeader(guide = guide)
-
-                        Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                            Text(
-                                text = "下一步 · 独立启动操作",
+                                text = "03 · 选择档位并独立启动",
                                 color = p.ink,
                                 style = Mc02TextStyles.titleModule.copy(
-                                    fontSize = 21.sp,
-                                    lineHeight = 27.sp,
+                                    fontSize = 20.sp,
+                                    lineHeight = 26.sp,
                                     fontWeight = FontWeight.Bold
                                 )
                             )
                             Text(
-                                text = "进入菜单不等于上电。长按 1.2 秒触发，固件将再次执行 0x17 检查。",
+                                text = if (profile.stage0Enabled) {
+                                    "当前 ${profile.code.uppercase()} ${profile.shortLabel}（${profile.routeShortLabel} · H%.1f/W%.2f Nm · 入口≤35° 自动预蹲）。长按 1.2s 直接下发，由车端作最终护栏核验。".format(
+                                        Locale.ROOT, profile.hipCapNm, profile.wheelCapNm
+                                    )
+                                } else {
+                                    "当前 ${profile.code.uppercase()} ${profile.shortLabel}（35% 探针 · 无自动预蹲 · 须≤15°）。长按 1.2s 直接下发。"
+                                },
                                 color = p.ink2,
                                 style = Mc02TextStyles.bodyUi
                             )
                         }
 
+                        ProfileSelectorMatrix(
+                            selected = profile,
+                            confirmedIdx = state.confirmedProfileIdx,
+                            enabled = !state.linkConnected || state.isDisarmedForFloorZero,
+                            onSelect = { viewModel.setSafeProfile(it.index) }
+                        )
+
+                        if (state.activeSafeProfileAck.isNotBlank()) {
+                            Text(
+                                text = "0x18: ${state.activeSafeProfileAck}",
+                                color = p.ink2,
+                                style = Mc02TextStyles.codeTag
+                            )
+                        }
+
+                        if (!readiness.canAttemptLaunch) {
+                            GuideAlertLine(
+                                message = readiness.summary,
+                                isError = false
+                            )
+                        }
+
                         Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
                             HoldToConfirmKey(
-                                text = "起身运行 6 秒",
-                                sublabel = "长按 1.2s · 固件最终检查后执行",
+                                text = "起身运行 ${runSec} 秒 · ${profile.code.uppercase()}",
+                                sublabel = "长按 1.2s · 0x0D · 车端实时核验后执行",
                                 durationMs = 1200,
                                 fillColor = p.amber,
                                 fillInkColor = Color.Black,
-                                enabled = guide.allVerified,
-                                onConfirm = { viewModel.startTetheredTimedRun(6000) },
+                                enabled = state.linkConnected,
+                                onConfirm = { viewModel.startTetheredTimedRun(profile.durationMs) },
                                 modifier = Modifier.fillMaxWidth()
                             )
 
                             HoldToConfirmKey(
-                                text = "遥控解锁",
-                                sublabel = "长按 1.2s · 独立操作",
+                                text = "遥控解锁 · ${profile.code.uppercase()}",
+                                sublabel = "长按 1.2s · 0x0C · 解锁后按住 L1 激活",
                                 durationMs = 1200,
                                 fillColor = p.knockout,
                                 fillInkColor = p.onKnockout,
-                                enabled = guide.allVerified,
+                                enabled = state.linkConnected,
                                 onConfirm = { viewModel.setArmTeleop(true) },
                                 modifier = Modifier.fillMaxWidth()
                             )
                         }
 
-                        if (guide.commandOutcome.isNotEmpty()) {
+                        if (state.launchOutcomeMessage.isNotEmpty()) {
                             GuideAlertLine(
-                                message = guide.commandOutcome,
-                                isError = guide.commandOutcome.contains("拒绝")
+                                message = state.launchOutcomeMessage,
+                                isError = state.launchOutcomeIsError
                             )
                         }
 
-                        Text(
-                            text = "站稳需固件持续验证倾角、策略名义角和低速。",
-                            color = p.ink3,
-                            style = Mc02TextStyles.bodyUi
+                        HorizontalDivider(thickness = hairline, color = p.matrixLine)
+
+                        // Concise bottom operating notices ("使用须知")
+                        Wave2OperatingNoticesBlock(
+                            modifier = Modifier.border(hairline, p.matrixLine)
                         )
                     }
                 }
@@ -507,7 +703,7 @@ fun StandupGuideDialog(state: BalanceUiState, viewModel: BalanceViewModel) {
     if (showDetailSheet) {
         GuideDetailSheet(
             state = state,
-            guide = guide,
+            guide = state.standupGuide,
             liveValid = liveValid,
             onShow3dGhost = {
                 showDetailSheet = false
@@ -516,9 +712,85 @@ fun StandupGuideDialog(state: BalanceUiState, viewModel: BalanceViewModel) {
                 camAz = 90f
                 camEl = 8f
                 camZoom = 0.98f
-                viewStep = 0
+                viewModel.selectGuideStep(0)
+                viewModel.selectGuideCalTab(GuideCalTab.PREVIEW_3D)
             },
             onDismiss = { showDetailSheet = false }
+        )
+    }
+}
+
+/**
+ * Compact 2x3 P0..P5 safe-profile selector shared cleanly between Strategy (05) and StandupGuide.
+ */
+@Composable
+fun ProfileSelectorMatrix(
+    selected: GroundSafeProfile,
+    confirmedIdx: Int?,
+    enabled: Boolean,
+    onSelect: (GroundSafeProfile) -> Unit,
+    modifier: Modifier = Modifier
+) {
+    val p = Mc02Theme.palette
+    val rows = listOf(
+        GroundSafeProfile.entries.subList(0, 3),
+        GroundSafeProfile.entries.subList(3, 6)
+    )
+    Column(
+        modifier = modifier.fillMaxWidth(),
+        verticalArrangement = Arrangement.spacedBy(6.dp)
+    ) {
+        rows.forEach { rowProfiles ->
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(6.dp)
+            ) {
+                rowProfiles.forEach { prof ->
+                    val isSelected = prof == selected
+                    val isConfirmed = confirmedIdx == prof.index
+                    val chipText = buildString {
+                        append(prof.code.uppercase())
+                        append(" ")
+                        append(prof.shortLabel)
+                        if (isConfirmed) append(" ✓")
+                    }
+                    SegmentedKeyChip(
+                        label = chipText,
+                        selected = isSelected,
+                        onClick = { if (enabled) onSelect(prof) },
+                        minHeight = 40.dp,
+                        modifier = Modifier
+                            .weight(1f)
+                            .alpha(if (enabled) 1f else 0.48f)
+                    )
+                }
+            }
+        }
+        val capLine = if (selected.stage0Enabled) {
+            "%s · %s · H%.1f/W%.2f Nm · 入口≤35° Stage-0 · 交接%.0f°/%.0f°".format(
+                Locale.ROOT,
+                selected.nameTag,
+                selected.routeShortLabel,
+                selected.hipCapNm,
+                selected.wheelCapNm,
+                selected.startTiltDeg,
+                selected.runTiltDeg
+            )
+        } else {
+            "%s · %s · %d%% · H%.1f/W%.1f Nm · 无 Stage-0 · 入口≤%.0f°".format(
+                Locale.ROOT,
+                selected.nameTag,
+                selected.routeShortLabel,
+                selected.torqueScalePct,
+                selected.hipCapNm,
+                selected.wheelCapNm,
+                selected.startTiltDeg
+            )
+        }
+        Text(
+            text = capLine,
+            color = p.ink3,
+            style = Mc02TextStyles.codeTag
         )
     }
 }

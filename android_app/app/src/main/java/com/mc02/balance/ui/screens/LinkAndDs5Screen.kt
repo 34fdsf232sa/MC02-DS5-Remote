@@ -86,6 +86,7 @@ import com.mc02.balance.ui.theme.Mc02Theme
 import com.mc02.balance.ui.theme.Mc02ThemeMode
 import com.mc02.balance.viewmodel.BalanceUiState
 import com.mc02.balance.viewmodel.BalanceViewModel
+import com.mc02.balance.viewmodel.GuideCalTab
 import kotlinx.coroutines.delay
 
 @Composable
@@ -172,6 +173,12 @@ fun LinkAndDs5Screen(
         if (widthClass == Mc02WidthClass.COMPACT) {
             Column(verticalArrangement = Arrangement.spacedBy(Mc02Dimens.PanelGap)) {
                 WifiAndSimPanel(state = state, viewModel = viewModel)
+                CompactCalibrationShortcutRow(
+                    state = state,
+                    onOpenCalibration = {
+                        viewModel.openStandupGuide(initialStep = 0, calTab = GuideCalTab.VERTICAL_0X14)
+                    }
+                )
                 BlePanel(
                     bleDevices = bleDevices,
                     bleScanning = bleScanning,
@@ -214,6 +221,12 @@ fun LinkAndDs5Screen(
                     verticalArrangement = Arrangement.spacedBy(Mc02Dimens.PanelGap)
                 ) {
                     WifiAndSimPanel(state = state, viewModel = viewModel)
+                    CompactCalibrationShortcutRow(
+                        state = state,
+                        onOpenCalibration = {
+                            viewModel.openStandupGuide(initialStep = 0, calTab = GuideCalTab.VERTICAL_0X14)
+                        }
+                    )
                     BlePanel(
                         bleDevices = bleDevices,
                         bleScanning = bleScanning,
@@ -1554,5 +1567,62 @@ private fun Ds5ButtonMatrix(buttonsMask: Int) {
                 }
             }
         }
+    }
+}
+
+/**
+ * Quiet single-row calibration & standup entry placed BELOW the Pico Wi-Fi link card so Page 1
+ * stays focused on wireless connection while keeping 0x14 / 0x03 calibration 1 tap away.
+ */
+@Composable
+private fun CompactCalibrationShortcutRow(
+    state: BalanceUiState,
+    onOpenCalibration: () -> Unit
+) {
+    val p = Mc02Theme.palette
+    val hairline = Mc02Dimens.hairlineDp()
+    val profile = state.selectedGroundProfile
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .background(p.surface)
+            .border(hairline, p.matrixLine)
+            .heightIn(min = 52.dp)
+            .clickable(onClick = onOpenCalibration)
+            .padding(horizontal = 16.dp, vertical = 10.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(12.dp)
+    ) {
+        Box(
+            modifier = Modifier
+                .size(6.dp)
+                .background(if (state.hasFreshTelemetry) p.mint else p.cobalt)
+        )
+        Column(
+            modifier = Modifier.weight(1f),
+            verticalArrangement = Arrangement.spacedBy(2.dp)
+        ) {
+            Text(
+                text = "标定与起身引导 · ${profile.code.uppercase()} ${profile.shortLabel}",
+                color = p.ink,
+                style = Mc02TextStyles.labelUi,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis
+            )
+            Text(
+                text = "0x14 小腿垂直标定 · 0x03 IMU 校准 · P0..P5 启动",
+                color = p.ink3,
+                style = Mc02TextStyles.microLabel,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis
+            )
+        }
+        Text(
+            text = "打开 ›",
+            color = p.ink,
+            style = Mc02TextStyles.labelUi,
+            maxLines = 1,
+            softWrap = false
+        )
     }
 }

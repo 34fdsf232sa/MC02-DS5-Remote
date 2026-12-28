@@ -121,13 +121,14 @@ private fun clipDisplayLabel(clip: String): String = when (clip) {
  */
 @Composable
 internal fun GuideHeaderBar(
-    stage: GuideStage,
+    profileTitle: String,
     viewStep: Int,
     onSelectStep: (Int) -> Unit,
     linkKind: LinkKind,
     linkHz: Int,
     linkStale: Boolean,
-    allVerified: Boolean,
+    step0Done: Boolean,
+    step1Done: Boolean,
     showOptionsAction: Boolean,
     onOpenOptions: () -> Unit,
     modifier: Modifier = Modifier
@@ -161,7 +162,7 @@ internal fun GuideHeaderBar(
             horizontalArrangement = Arrangement.spacedBy(10.dp)
         ) {
             Text(
-                text = "起身准备 · P2 Headless 0 N",
+                text = profileTitle,
                 color = p.ink,
                 style = Mc02TextStyles.titleModule.copy(fontSize = 15.5.sp),
                 maxLines = 1,
@@ -202,26 +203,25 @@ internal fun GuideHeaderBar(
         }
 
         val steps = listOf(
-            "01" to "摆腿",
-            "02" to "预检",
+            "01" to "标定",
+            "02" to "核验",
             "03" to "启动"
         )
         Row(
             modifier = Modifier
                 .fillMaxWidth()
-                .height(36.dp)
+                .height(40.dp)
                 .padding(horizontal = 12.dp)
         ) {
             steps.forEachIndexed { idx, (code, label) ->
                 val isCurrent = idx == viewStep
-                val isDone = (idx == 0 && viewStep > 0) || (idx == 1 && allVerified)
-                val enabled = idx < 2 || stage == GuideStage.MENU
+                val isDone = (idx == 0 && step0Done) || (idx == 1 && step1Done)
 
                 Column(
                     modifier = Modifier
                         .weight(1f)
                         .fillMaxHeight()
-                        .clickable(enabled = enabled, role = Role.Tab) { onSelectStep(idx) },
+                        .clickable(role = Role.Tab) { onSelectStep(idx) },
                     horizontalAlignment = Alignment.CenterHorizontally,
                     verticalArrangement = Arrangement.SpaceBetween
                 ) {
@@ -239,11 +239,7 @@ internal fun GuideHeaderBar(
                         }
                         Text(
                             text = code,
-                            color = when {
-                                !enabled -> p.ink3.copy(alpha = 0.55f)
-                                isCurrent -> p.ink
-                                else -> p.ink3
-                            },
+                            color = if (isCurrent) p.ink else p.ink3,
                             style = Mc02TextStyles.microLabel.copy(
                                 fontWeight = if (isCurrent) FontWeight.Bold else FontWeight.Normal
                             ),
@@ -252,13 +248,9 @@ internal fun GuideHeaderBar(
                         )
                         Text(
                             text = label,
-                            color = when {
-                                !enabled -> p.ink3.copy(alpha = 0.55f)
-                                isCurrent -> p.ink
-                                else -> p.ink2
-                            },
+                            color = if (isCurrent) p.ink else p.ink2,
                             style = Mc02TextStyles.labelUi.copy(
-                                fontSize = 12.sp,
+                                fontSize = 12.5.sp,
                                 fontWeight = if (isCurrent) FontWeight.Bold else FontWeight.Normal
                             ),
                             maxLines = 1,
@@ -1768,5 +1760,50 @@ internal fun GuideBottomSafetyBar(
                 .navigationBarsPadding()
                 .height(54.dp)
         )
+    }
+}
+
+/**
+ * Calm Swiss/Braun bottom operating notices ("使用须知") synchronized with MC02-Infantry Wave 2.
+ */
+@Composable
+fun Wave2OperatingNoticesBlock(
+    modifier: Modifier = Modifier
+) {
+    val p = Mc02Theme.palette
+    val hairline = Mc02Dimens.hairlineDp()
+    Column(
+        modifier = modifier
+            .fillMaxWidth()
+            .background(p.surface)
+            .padding(horizontal = 16.dp, vertical = 14.dp),
+        verticalArrangement = Arrangement.spacedBy(10.dp)
+    ) {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Text("使用须知", color = p.ink, style = Mc02TextStyles.labelUi.copy(fontWeight = FontWeight.Bold))
+            Text("WAVE 2 // STAGE-0", color = p.ink3, style = Mc02TextStyles.microLabel)
+        }
+        HorizontalDivider(thickness = hairline, color = p.matrixLine)
+        com.mc02.balance.protocol.BridgeProtocol.WAVE2_OPERATING_NOTICES.forEachIndexed { idx, (title, detail) ->
+            Column(verticalArrangement = Arrangement.spacedBy(3.dp)) {
+                Text(
+                    text = title,
+                    color = p.ink,
+                    style = Mc02TextStyles.labelUi.copy(fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
+                )
+                Text(
+                    text = detail,
+                    color = p.ink2,
+                    style = Mc02TextStyles.bodyUi.copy(fontSize = 12.sp, lineHeight = 17.sp)
+                )
+            }
+            if (idx < com.mc02.balance.protocol.BridgeProtocol.WAVE2_OPERATING_NOTICES.lastIndex) {
+                HorizontalDivider(thickness = hairline, color = p.matrixLine.copy(alpha = 0.6f))
+            }
+        }
     }
 }

@@ -13,9 +13,6 @@ import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableIntStateOf
-import androidx.compose.runtime.saveable.rememberSaveable
-import androidx.compose.runtime.setValue
 import androidx.compose.ui.platform.LocalContext
 import com.mc02.balance.ui.components.VirtualGamepadOverlay
 import com.mc02.balance.ui.components.StandupGuideDialog
@@ -42,7 +39,7 @@ class MainActivity : ComponentActivity() {
         )
         setContent {
             val themeMode by viewModel.themeMode.collectAsState()
-            val state by viewModel.uiState.collectAsState()
+            val linkConnected by viewModel.linkConnectedFlow.collectAsState()
 
             LaunchedEffect(themeMode) {
                 if (themeMode == Mc02ThemeMode.VOID) {
@@ -64,7 +61,7 @@ class MainActivity : ComponentActivity() {
                 }
             }
 
-            KeepScreenOnEffect(keepOn = state.linkConnected)
+            KeepScreenOnEffect(keepOn = linkConnected)
 
             Mc02BalanceTheme(mode = themeMode) {
                 Mc02CompanionApp(viewModel = viewModel, themeMode = themeMode)
@@ -89,37 +86,72 @@ private fun KeepScreenOnEffect(keepOn: Boolean) {
     }
 }
 
+/**
+ * Root navigation shell collects ONLY 0-Hz [NavUiState] so 50 Hz 0x82 telemetry
+ * never recomposes navigation tabs, modal visibility, or menu taps.
+ */
 @Composable
 private fun Mc02CompanionApp(viewModel: BalanceViewModel, themeMode: Mc02ThemeMode) {
-    val state by viewModel.uiState.collectAsState()
-    var currentTab by rememberSaveable { mutableIntStateOf(0) }
-    val safeTab = currentTab.coerceIn(0, NAV_TABS.lastIndex)
+    val nav by viewModel.navState.collectAsState()
+    val safeTab = nav.currentTab.coerceIn(0, NAV_TABS.lastIndex)
 
-    if (state.virtualPadOpen) {
-        VirtualGamepadOverlay(state, viewModel, themeMode = themeMode)
+    if (nav.virtualPadOpen) {
+        VirtualPadLeafHost(viewModel = viewModel, themeMode = themeMode)
     }
-    StandupGuideDialog(state, viewModel)
+    if (nav.standupGuideOpen) {
+        StandupGuideLeafHost(viewModel = viewModel)
+    }
 
     Mc02AdaptiveScaffold(
-        state = state,
+        topBarStateFlow = viewModel.topBarState,
         currentTab = safeTab,
-        onSelectTab = { currentTab = it.coerceIn(0, NAV_TABS.lastIndex) },
+        onSelectTab = viewModel::selectTab,
         onEmergencyStop = viewModel::triggerEmergencyStop,
         onOpenVirtualPad = { viewModel.setVirtualPadOpen(true) },
         onDismissAck = viewModel::dismissAckBanner
     ) {
         when (safeTab) {
-            0 -> LinkAndDs5Screen(state = state, viewModel = viewModel)
-            1 -> GamepadMappingScreen(state = state, viewModel = viewModel)
-            2 -> Pose3dAndLegsScreen(state = state)
-            // Scope gets only its 25 Hz slice: unchanged list instance => skipped on 50 Hz telemetry-only frames
-            3 -> OscilloscopeScreen(
-                scopeSamples = state.scopeSamples,
-                scopePaused = state.scopePaused,
-                viewModel = viewModel
-            )
-            4 -> RlConsoleScreen(state = state, viewModel = viewModel)
-            5 -> RecordingsScreen(log = viewModel.diagnostics, state = state, viewModel = viewModel)
+            0 -> {
+                val state by viewModel.displayState.collectAsState()
+                LinkAndDs5Screen(state = state, viewModel = viewModel)
+            }
+            1 -> {
+                val state by viewModel.displayState.collectAsState()
+                GamepadMappingScreen(state = state, viewModel = viewModel)
+            }
+            2 -> {
+                val state by viewModel.uiState.collectAsState()
+                Pose3dAndLegsScreen(state = state)
+            }
+            3 -> {
+                val state by viewModel.uiState.collectAsState()
+                OscilloscopeScreen(
+                    scopeSamples = state.scopeSamples,
+                    scopePaused = state.scopePaused,
+                    viewModel = viewModel
+                )
+            }
+            4 -> {
+                val state by viewModel.displayState.collectAsState()
+                RlConsoleScreen(state = state, nav = nav, viewModel = viewModel)
+            }
+            5 -> {
+                val state by viewModel.displayState.collectAsState()
+                RecordingsScreen(log = viewModel.diagnostics, state = state, viewModel = viewModel)
+            }
         }
     }
+}
+
+@Composable
+private fun VirtualPadLeafHost(viewModel: BalanceViewModel, themeMode: Mc02ThemeMode) {
+    val state by viewModel.uiState.collectAsState()
+    VirtualGamepadOverlay(state, viewModel, themeMode = themeMode)
+}
+
+@Composable
+private fun StandupGuideLeafHost(viewModel: BalanceViewModel) {
+    val nav by viewModel.navState.collectAsState()
+    val state by viewModel.displayState.collectAsState()
+    StandupGuideDialog(state = state, nav = nav, viewModel = viewModel)
 }

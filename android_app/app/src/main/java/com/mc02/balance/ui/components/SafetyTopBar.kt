@@ -52,18 +52,18 @@ import com.mc02.balance.transport.LinkMode
 import com.mc02.balance.ui.theme.Mc02Dimens
 import com.mc02.balance.ui.theme.Mc02TextStyles
 import com.mc02.balance.ui.theme.Mc02Theme
-import com.mc02.balance.viewmodel.BalanceUiState
+import com.mc02.balance.viewmodel.SafetyTopBarUiState
 import kotlinx.coroutines.delay
 
 /**
  * Calm Swiss/Braun single-row instrument top bar (56.dp portrait / 50.dp compact landscape):
- * - Left: quiet live link dot + concise label + hairline divider + concise machine state.
+ * - Left: quiet live link dot + concise label + hairline divider + active profile + machine state.
  * - Right: outlined 手柄 button + authoritative solid vermilion 急停 (1-tap 3-burst).
  * - Bottom: sleek 2.dp [HeartbeatTickStrip], plus conditional fault and dismissible ACK strips.
  */
 @Composable
 fun SafetyTopBar(
-    state: BalanceUiState,
+    state: SafetyTopBarUiState,
     onEmergencyStop: () -> Unit,
     onOpenVirtualPad: () -> Unit,
     onDismissAck: () -> Unit = {},
@@ -71,8 +71,7 @@ fun SafetyTopBar(
 ) {
     val p = Mc02Theme.palette
     val hairline = Mc02Dimens.hairlineDp()
-    val t = state.telemetry
-    val hasFault = t.rlMode == 3 || t.rlFault != 0
+    val hasFault = state.rlMode == 3 || state.rlFault != 0
 
     val linkDotColor = when {
         !state.linkConnected -> p.ink3
@@ -93,9 +92,9 @@ fun SafetyTopBar(
     val stateKind = when {
         hasFault -> StateKind.FAULT
         state.activeStandupPhase == StandupPhase.RECOVERY -> StateKind.RECOVERY
-        t.isArmed && t.rlMode == 2 -> StateKind.ACTIVE
-        t.isArmed && t.rlMode == 1 -> StateKind.SOFT
-        t.isArmed -> StateKind.ARMED
+        state.isArmed && state.rlMode == 2 -> StateKind.ACTIVE
+        state.isArmed && state.rlMode == 1 -> StateKind.SOFT
+        state.isArmed -> StateKind.ARMED
         else -> StateKind.LOCKED
     }
     val (stateLabel, stateDotColor, stateTextColor) = when (stateKind) {
@@ -166,9 +165,9 @@ fun SafetyTopBar(
                         )
                     }
                     Text(
-                        text = stateLabel,
+                        text = "${state.activeProfileCode}·$stateLabel",
                         color = stateTextColor,
-                        style = Mc02TextStyles.metricCompact.copy(fontSize = 11.sp, letterSpacing = 0.5.sp),
+                        style = Mc02TextStyles.metricCompact.copy(fontSize = 11.sp, letterSpacing = 0.4.sp),
                         maxLines = 1,
                         softWrap = false,
                         overflow = TextOverflow.Ellipsis
@@ -188,15 +187,15 @@ fun SafetyTopBar(
         }
 
         HeartbeatTickStrip(
-            rxCount = state.rxTelemetryCount,
+            rxCount = state.heartbeatPulseTick.toLong(),
             isLive = state.linkConnected,
             isStale = state.isTelemetryStale
         )
 
-        if (t.rlFault != 0) {
+        if (state.rlFault != 0) {
             FaultStrip(
-                faultCode = t.rlFault,
-                faultMessage = BridgeProtocol.rlFaultName(t.rlFault)
+                faultCode = state.rlFault,
+                faultMessage = BridgeProtocol.rlFaultName(state.rlFault)
             )
         }
 
