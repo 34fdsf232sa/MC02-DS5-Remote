@@ -36,13 +36,18 @@
     standupModes: [],
     groundProfiles: [],
     screeningThresholds: {},
+    stage0Specs: {},
     v63Specs: {},
     lastPreflight: null,
     lastPreflightMonoMs: 0,
     lastSafeProfile: null,
     lastBuzzer: null,
+    lastPrecrouch: null,
     picoVersion: null,
     buzzerToneId: 0,
+    uiProfileIdx: 2,
+    uiLaunchDurMs: 6000,
+    precrouchDraft: { ramp_ms: 1000, max_tau_cnm: 1200, ff_scale_pct: 35, timeout_ms: 2500 },
     cliTxDraft: "",
     lastZeroEcho: "",
     lastDiagEcho: "",
@@ -603,7 +608,7 @@
       }
     }
 
-    put("footer-left", `MC02 PC CONSOLE v${st.version || "4.0.0-ui"} // ORBIT × DITHER // PROTOCOL 0xA55A`);
+    put("footer-left", `MC02 PC CONSOLE v${st.version || "4.0.1"} // ORBIT × DITHER // PROTOCOL 0xA55A`);
     put("footer-right", `WS: ${state.wsConnected ? "LIVE" : "RECONNECTING"} // SPACE = E-STOP`);
   }
 
@@ -957,6 +962,56 @@
         put("mb-dwt-lbl", lastUs ? `${lastUs} / peak ${peakUs} us` : "-- us");
       }
 
+      // Live Stage-0 3-state flat-floor readiness card & battery check
+      if (window.MC02Ui.classifyStage0Readiness) {
+        const pIdx = window.MC02Ui.resolveActiveProfileIdx(state);
+        const s0Active = window.MC02Ui.resolveStage0Active(state, pIdx);
+        const s0 = window.MC02Ui.classifyStage0Readiness(tlm && !st.is_stale ? tlm : null, s0Active, pIdx);
+        const s0Card = $("s0-card");
+        if (s0Card) {
+          s0Card.className = s0.state === "crouch_direct"
+            ? "stage0-card state-crouch well stack"
+            : (s0.state === "stage0_ready" ? "stage0-card state-stage0 well stack" : (s0.state === "blocked" ? "stage0-card state-blocked well stack" : "stage0-card well stack"));
+        }
+        const s0b = $("s0-state-badge");
+        if (s0b) {
+          s0b.textContent = s0.label;
+          s0b.className = `badge${s0.badgeCls ? ` ${s0.badgeCls}` : ""}`;
+        }
+        put("s0-mode-chip", `P${pIdx} · Stage-0 ${s0Active ? "ON (|q|<1.30 / (-1.28,+1.06) / ≤35°)" : "OFF (|q|<0.80 / (-1.16,+1.06) / ≤15°)"}`);
+        const s0BatV = ext?.battery_v != null ? Number(ext.battery_v) : (state.wpm?.sample?.voltage_v != null ? Number(state.wpm.sample.voltage_v) : null);
+        const s0Bat = $("s0-bat-chip");
+        if (s0Bat) {
+          s0Bat.textContent = s0BatV == null ? "BAT -- (建議 ≥23V)" : `BAT ${s0BatV.toFixed(2)}V ${s0BatV >= 23.0 ? "OK" : "(建議 ≥23V)"}`;
+          s0Bat.className = s0BatV == null ? "badge outline" : (s0BatV >= 23.0 ? "badge" : "badge warn");
+        }
+        const badSet = new Set(s0.violatingAxes || []);
+        const sm = s0.metrics;
+        const setAxis = (id, txt, cls) => {
+          const el = $(id);
+          if (el) {
+            if (el.textContent !== txt) el.textContent = txt;
+            el.className = cls;
+          }
+        };
+        setAxis("s0-val-q", sm ? `${sm.max_q.toFixed(3)} rad` : "--", !sm ? "" : (badSet.has("q") ? "failText" : "passText"));
+        setAxis("s0-val-diff", sm ? `${sm.diff_l.toFixed(2)}/${sm.diff_r.toFixed(2)}` : "--", !sm ? "" : ((badSet.has("diff_l") || badSet.has("diff_r")) ? "failText" : "passText"));
+        setAxis("s0-val-upz", sm ? `${sm.up_z.toFixed(3)} (${sm.tilt_deg.toFixed(1)}°)` : "--", !sm ? "" : (badSet.has("tilt") ? "failText" : "passText"));
+        put("s0-val-fold", sm ? `${sm.fold_l.toFixed(2)}/${sm.fold_r.toFixed(2)}` : "--");
+        put("s0-val-swing", sm ? `${sm.swing_l.toFixed(2)}/${sm.swing_r.toFixed(2)}` : "--");
+        put("s0-val-asym", sm ? `${sm.asym.toFixed(3)}` : "--");
+        const s0d = $("s0-detail");
+        if (s0d) {
+          const txt = s0.state === "blocked"
+            ? `超限軸: ${s0.violations.join(" | ")}`
+            : (s0.ready
+              ? (s0.state === "crouch_direct" ? "當前已處於蹲姿窗口，啟動後將跳過 Stage-0 直接起立。" : "平地免墊啟動就緒：可直接從垂直小腿 / 未墊車尾狀態啟動 Stage-0 -> RL。")
+              : "等待新鮮 0x82 遙測以評估平地起立就緒狀態。");
+          if (s0d.textContent !== txt) s0d.textContent = txt;
+          s0d.className = s0.state === "blocked" ? "failText" : (s0.ready ? "passText" : "");
+        }
+      }
+
       // Round 1 8-item live screening board & passive rl dump
       const dumpPanel = $("pol-rl-dump");
       if (dumpPanel) dumpPanel.innerHTML = formatRlDumpHtml(state.rlDump);
@@ -1039,12 +1094,32 @@
       state.standupModes = msg.standup_modes || [];
       state.groundProfiles = msg.ground_profiles || [];
       state.screeningThresholds = msg.screening_thresholds || {};
+      state.stage0Specs = msg.stage0_specs || {};
       state.v63Specs = msg.v63_specs || {};
       if (msg.last_preflight) state.lastPreflight = msg.last_preflight;
-      if (msg.last_safe_profile) state.lastSafeProfile = msg.last_safe_profile;
+      if (msg.last_safe_profile) {
+        state.lastSafeProfile = msg.last_safe_profile;
+        if (Number.isInteger(Number(msg.last_safe_profile.profile_idx))) {
+          state.uiProfileIdx = Number(msg.last_safe_profile.profile_idx);
+        }
+      }
       if (msg.last_buzzer) state.lastBuzzer = msg.last_buzzer;
+      if (msg.last_precrouch) {
+        state.lastPrecrouch = msg.last_precrouch;
+        if (msg.last_precrouch.supported) {
+          state.precrouchDraft = {
+            ramp_ms: Number(msg.last_precrouch.ramp_ms || 1000),
+            max_tau_cnm: Number(msg.last_precrouch.max_tau_cnm || 1200),
+            ff_scale_pct: Number(msg.last_precrouch.ff_scale_pct ?? 35),
+            timeout_ms: Number(msg.last_precrouch.timeout_ms || 2500),
+          };
+        }
+      }
       if (msg.pico_version) state.picoVersion = msg.pico_version;
       state.rlDump = msg.rl_dump || msg.status?.rl_dump || null;
+      if (!msg.last_safe_profile && /^p[0-5]$/.test(String(state.rlDump?.profile || ""))) {
+        state.uiProfileIdx = Number(String(state.rlDump.profile).slice(1));
+      }
       state.serialPorts = msg.serial_ports || [];
       state.wpm = msg.wpm_pro || state.status.wpm_pro || null;
       if (state.wpm?.url && !state.wpmUrlInput) state.wpmUrlInput = state.wpm.url;
@@ -1115,7 +1190,7 @@
       const a = msg.data || {};
       const rtt = a.rtt_ms != null ? ` (${a.rtt_ms} ms)` : "";
       const detail = a.detail_message ? ` // ${a.detail_message}` : "";
-      showAckBanner(`[${a.cmd_name || "CMD"}] ${a.status_message || ""}${detail}${rtt}`, Boolean(a.ok));
+      showAckBanner(`[${a.cmd_name || "CMD"}] ${a.status_message || ""}${detail}${rtt}`, Boolean(a.ok || a.graceful_fallback));
       if (a.ok && a.cmd_id === 0x0E && Array.isArray(a.result_i16)) {
         state.benchText = `${a.result_i16[0]}/${a.result_i16[1]}/${a.result_i16[2]} us`;
         if (state.tab === 4) put("dwt-bench", state.benchText);
@@ -1150,11 +1225,26 @@
         if (state.tab === 2) put("v63-diag-echo", state.lastDiagEcho);
       } else if (a.ok && a.cmd_id === 0x18 && a.safe_profile) {
         state.lastSafeProfile = a.safe_profile;
+        state.uiProfileIdx = Number(a.safe_profile.profile_idx);
+        if (state.lastPrecrouch && state.lastPrecrouch.supported) {
+          state.lastPrecrouch = { ...state.lastPrecrouch, enabled: state.uiProfileIdx !== 1 };
+        }
         state.uiStandupMode = Number(a.safe_profile.standup_mode || 0);
         state.uiRouteMode = state.uiStandupMode === 4 ? "legacy" : (state.uiStandupMode === 1 || state.uiStandupMode === 3 ? "lqr" : "unified");
         if (state.tab === 4) renderActiveTab(true);
       } else if (a.ok && a.cmd_id === 0x19 && a.buzzer) {
         state.lastBuzzer = a.buzzer;
+        if (state.tab === 4) renderActiveTab(true);
+      } else if (a.cmd_id === 0x1A && a.precrouch) {
+        state.lastPrecrouch = a.precrouch;
+        if (a.precrouch.supported) {
+          state.precrouchDraft = {
+            ramp_ms: Number(a.precrouch.ramp_ms || 1000),
+            max_tau_cnm: Number(a.precrouch.max_tau_cnm || 1200),
+            ff_scale_pct: Number(a.precrouch.ff_scale_pct ?? 35),
+            timeout_ms: Number(a.precrouch.timeout_ms || 2500),
+          };
+        }
         if (state.tab === 4) renderActiveTab(true);
       } else if (a.ok && a.cmd_id === 0x25 && a.pico_version) {
         state.picoVersion = a.pico_version;
@@ -1626,13 +1716,29 @@
         return;
       }
       case "tr-preset": {
+        const durMs = Number(arg) || 6000;
+        state.uiLaunchDurMs = durMs;
         const durEl = $("tr-dur");
-        if (durEl) durEl.value = String(Number(arg) || 3000);
-        showAckBanner(`已填入定時試運行時長 ${Number(arg) || 3000} ms`, true);
+        if (durEl) durEl.value = String(durMs);
+        document.querySelectorAll('[data-act^="tr-preset:"]').forEach((btn) => {
+          const bDur = Number(btn.dataset.act.split(":")[1]);
+          btn.setAttribute("aria-pressed", bDur === durMs ? "true" : "false");
+        });
+        const launchBtn = document.querySelector('[data-act="pol-timed-run"].caution-btn');
+        if (launchBtn && launchBtn.closest("#s0-card") === null) {
+          document.querySelectorAll('[data-act="pol-timed-run"]').forEach((b) => {
+            if (b.textContent.includes("定時起立")) {
+              const secTxt = (durMs / 1000).toFixed(durMs % 1000 === 0 ? 0 : 1);
+              b.textContent = `定時起立 [0x0D · ${secTxt}s]`;
+            }
+          });
+        }
+        showAckBanner(`已填入定時試運行時長 ${durMs} ms (${(durMs / 1000).toFixed(durMs % 1000 === 0 ? 0 : 1)}s)`, true);
         return;
       }
       case "pol-profile-apply": {
         const pidx = Number(arg);
+        state.uiProfileIdx = pidx;
         sendWs({ type: "set_safe_profile", profile_idx: pidx });
         return;
       }
@@ -1643,16 +1749,51 @@
         sendWs({ type: "buzzer_cfg", op, tone_id: tone });
         return;
       }
+      case "v63-pc": {
+        const op = Number(arg);
+        if (op === 2) {
+          const parseField = (id, fallback) => {
+            const raw = $("pc-" + id)?.value;
+            if (raw === undefined || raw === null || String(raw).trim() === "") return 0;
+            const n = Number(raw);
+            return Number.isFinite(n) ? Math.trunc(n) : fallback;
+          };
+          const rampMs = parseField("ramp", state.precrouchDraft.ramp_ms);
+          const maxTauCnm = parseField("tau", state.precrouchDraft.max_tau_cnm);
+          const ffScalePct = parseField("ff", state.precrouchDraft.ff_scale_pct);
+          const timeoutMs = parseField("timeout", state.precrouchDraft.timeout_ms);
+          state.precrouchDraft = {
+            ramp_ms: rampMs || 1000,
+            max_tau_cnm: maxTauCnm || 1200,
+            ff_scale_pct: ffScalePct,
+            timeout_ms: timeoutMs || 2500,
+          };
+          sendWs({
+            type: "precrouch_cfg",
+            op: 2,
+            ramp_ms: rampMs,
+            max_tau_cnm: maxTauCnm,
+            ff_scale_pct: ffScalePct,
+            timeout_ms: timeoutMs,
+          });
+        } else {
+          sendWs({ type: "precrouch_cfg", op });
+        }
+        return;
+      }
       case "pol-profile": {
-        const prof = state.groundProfiles.find((p) => p.id === arg);
+        const pIdx = state.groundProfiles.findIndex((p) => p.id === arg);
+        const prof = pIdx >= 0 ? state.groundProfiles[pIdx] : null;
         if (prof) {
+          state.uiProfileIdx = pIdx;
           state.uiStandupMode = prof.standup_mode;
           state.uiRouteMode = prof.standup_mode === 1 ? "lqr" : "unified";
           state.uiTorquePct = Math.round(Number(prof.torque_scale || 0) * 100);
+          state.uiLaunchDurMs = (prof.duration_s || 6) * 1000;
           renderActiveTab(true);
           const durEl = $("tr-dur");
-          if (durEl) durEl.value = String((prof.duration_s || 6) * 1000);
-          showAckBanner(`已預載 ${prof.id} (${prof.name}: ${prof.duration_s}s, scale=${prof.torque_scale}); 電機上限請於串口執行 rl profile ${prof.id}`, true);
+          if (durEl) durEl.value = String(state.uiLaunchDurMs);
+          showAckBanner(`已預載 ${prof.id} (${prof.name}: ${prof.duration_s}s, scale=${prof.torque_scale}); 切換 MCU 檔位請點「下發 0x18 切換」`, true);
         }
         return;
       }
@@ -1672,7 +1813,7 @@
         sendWs({
           type: "cmd",
           cmd_id: 0x0D,
-          arg_i16: [Number($("tr-dur")?.value || 3000), 0, 0, 0],
+          arg_i16: [Number($("tr-dur")?.value || state.uiLaunchDurMs || 6000), 0, 0, 0],
           arg_f32: [Number($("tr-vx")?.value || 0), Number($("tr-wz")?.value || 0), Number($("tr-dz")?.value || 0)],
         });
         return;
@@ -1845,6 +1986,16 @@
       state.cliTxDraft = el.value;
     } else if (el.id === "v63-buz-tone") {
       state.buzzerToneId = Number(el.value);
+    } else if (el.id === "tr-dur") {
+      state.uiLaunchDurMs = Number(el.value) || 6000;
+    } else if (el.id === "pc-ramp") {
+      state.precrouchDraft.ramp_ms = Number(el.value);
+    } else if (el.id === "pc-tau") {
+      state.precrouchDraft.max_tau_cnm = Number(el.value);
+    } else if (el.id === "pc-ff") {
+      state.precrouchDraft.ff_scale_pct = Number(el.value);
+    } else if (el.id === "pc-timeout") {
+      state.precrouchDraft.timeout_ms = Number(el.value);
     } else if (el.id === "guide-scrubber") {
       const g = state.guide;
       g.playing = false;

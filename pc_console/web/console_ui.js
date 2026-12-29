@@ -661,7 +661,7 @@
           <div><label>max |τ_hip| (≤18.0 Nm)</label><output id="pose-tauhip">--</output></div>
           <div><label>max |τ_wheel| (≤4.16 Nm)</label><output id="pose-tauwheel">--</output></div>
         </div>
-        <small>Round 1 篩查/硬限位：|q|&lt;0.78 (硬 0.80)、差角 (-1.14,+1.04) / 硬 (-1.16,+1.06) rad、對稱差 &lt;0.08 rad。</small>
+        <small>RL 運行限位：|q|&lt;0.80、差角 (-1.16,+1.06) rad、對稱差 &lt;0.08 rad；平地 Stage-0 入口（P0/P2–P5）：|q|&lt;1.30、差角 (-1.28,+1.06)、up_z≥0.819。</small>
       </div>
     `;
 
@@ -966,20 +966,22 @@
       <button type="button" data-act="pol-apply-limits">下發遙控限幅 [0x0B]</button>
     `;
 
+    const launchDurMs = Number(st.uiLaunchDurMs || 6000);
     const benchBody = `
       <div class="grid-4">
-        <label class="stack"><small>時長 ms</small><input type="number" id="tr-dur" min="500" max="15000" step="100" value="3000"></label>
+        <label class="stack"><small>時長 ms</small><input type="number" id="tr-dur" min="500" max="15000" step="100" value="${launchDurMs}"></label>
         <label class="stack"><small>vx (m/s)</small><input type="number" id="tr-vx" step="0.05" value="0.00"></label>
         <label class="stack"><small>wz (rad/s)</small><input type="number" id="tr-wz" step="0.1" value="0.0"></label>
         <label class="stack"><small>dz (m)</small><input type="number" id="tr-dz" step="0.01" value="0.00"></label>
       </div>
       <div class="row" style="flex-wrap:wrap">
-        <button type="button" data-act="tr-preset:3000">3s 吊架</button>
-        <button type="button" data-act="tr-preset:6000">6s 地面檔位</button>
-        <button type="button" data-act="tr-preset:8000">8s 地面檔位</button>
+        <button type="button" data-act="tr-preset:3000" aria-pressed="${launchDurMs === 3000}">3s 吊架</button>
+        <button type="button" data-act="tr-preset:6000" aria-pressed="${launchDurMs === 6000}">6s 地面檔位</button>
+        <button type="button" data-act="tr-preset:8000" aria-pressed="${launchDurMs === 8000}">8s 地面檔位</button>
+        <button type="button" data-act="tr-preset:10000" aria-pressed="${launchDurMs === 10000}">10s 長時檔位</button>
       </div>
       <div class="row">
-        <button type="button" data-act="pol-timed-run" class="caution-btn">吊架定時試運行 [0x0D]</button>
+        <button type="button" data-act="pol-timed-run" class="caution-btn">吊架/平地定時試運行 [0x0D]</button>
         <button type="button" data-act="pol-bench" style="flex:0 0 180px">Cortex-M7 推論測試 [0x0E]</button>
       </div>
       <canvas id="pol-dwt-bar" class="bar stage"></canvas>
@@ -994,12 +996,36 @@
 
     const profiles = st.groundProfiles || [];
     const activeProf = st.lastSafeProfile || null;
+    const activeProfileIdx = resolveActiveProfileIdx(st);
+    const stage0Active = resolveStage0Active(st, activeProfileIdx);
+    const freshTlm = st.tlm && !st.status?.is_stale ? st.tlm : null;
+    const s0 = classifyStage0Readiness(freshTlm, stage0Active, activeProfileIdx);
+    const s0m = s0.metrics;
+    const s0Bad = new Set(s0.violatingAxes || []);
+    const s0CardCls = s0.state === "crouch_direct"
+      ? "stage0-card state-crouch"
+      : (s0.state === "stage0_ready" ? "stage0-card state-stage0" : (s0.state === "blocked" ? "stage0-card state-blocked" : "stage0-card"));
+    const batV = ext.battery_v != null ? Number(ext.battery_v) : (st.wpm?.sample?.voltage_v != null ? Number(st.wpm.sample.voltage_v) : null);
+    const batBadgeCls = batV == null ? "outline" : (batV >= 23.0 ? "" : "warn");
+    const batBadgeTxt = batV == null ? "BAT -- (建議 ≥23V)" : `BAT ${batV.toFixed(2)}V ${batV >= 23.0 ? "OK" : "(建議 ≥23V)"}`;
+    const pc = st.lastPrecrouch || null;
+    const pcDraft = st.precrouchDraft || { ramp_ms: 1000, max_tau_cnm: 1200, ff_scale_pct: 35, timeout_ms: 2500 };
+    const pcUnsupported = Boolean(pc && pc.supported === false);
+    const pcBadgeTxt = pcUnsupported ? "固件默認" : (pc && pc.enabled === true ? "ON" : (pc && pc.enabled === false ? "OFF" : "STANDBY"));
+    const pcBadgeCls = pcUnsupported ? "outline" : (pc && pc.enabled === true ? "" : (pc && pc.enabled === false ? "warn" : "outline"));
+    const pcEchoTxt = pcUnsupported
+      ? (pc.message || PRECROUCH_UNSUPPORTED_FALLBACK_MSG)
+      : (pc && pc.ok
+        ? `Stage-0=${pc.enabled ? "ON" : "OFF"} | ramp=${pc.ramp_ms}ms | tau=${Number(pc.max_tau_nm).toFixed(2)}Nm (${pc.max_tau_cnm}cNm) | ff=${pc.ff_scale_pct}% | timeout=${pc.timeout_ms}ms | cfg=0x${Number(pc.config_version || 0).toString(16).padStart(8, "0").toUpperCase()}`
+        : (pc && pc.message ? pc.message : "尚未查詢 0x1A Stage-0 配置（預設 P0/P2–P5 開啟，P1 關閉）"));
+    const disarmedForLaunch = !tlm.is_armed && !tlm.is_hw_enabled && !tlm.is_ds5_deadman;
     const profileCards = profiles.map((p, idx) => {
       const upz = p.start_up_z != null ? `up_z ${Number(p.start_up_z).toFixed(3)}->${Number(p.run_up_z).toFixed(3)}` : "up_z --";
-      const isCur = p.id === st.rlDump?.profile || activeProf?.profile_idx === idx;
+      const s0Default = p.stage0_default !== undefined ? Boolean(p.stage0_default) : idx !== 1;
+      const isCur = idx === activeProfileIdx || p.id === st.rlDump?.profile || activeProf?.profile_idx === idx;
       return `<div class="well stack" style="gap:6px">
-        <div class="between"><strong>${esc(p.id)} // ${esc(p.name)}</strong><span class="badge outline">${esc(p.standup_label)} / ${p.duration_s}s</span></div>
-        <small class="mono">scale=${p.torque_scale} | hip≤${p.hip_limit_nm}Nm | whl≤${p.wheel_limit_nm}Nm | ${esc(upz)}</small>
+        <div class="between"><strong>${esc(p.id)} // ${esc(p.name)}</strong><span class="badge ${s0Default ? "" : "outline"}">${s0Default ? "Stage-0 ON" : "Stage-0 OFF"}</span></div>
+        <small class="mono">${esc(p.standup_label)} / ${p.duration_s}s | scale=${p.torque_scale} | hip≤${p.hip_limit_nm}Nm | whl≤${p.wheel_limit_nm}Nm | ${esc(upz)}</small>
         <div class="row" style="flex-wrap:wrap">
           <button type="button" data-act="pol-profile-apply:${idx}" class="${isCur ? "primary" : "caution-btn"}">下發 0x18 切換</button>
           <button type="button" data-act="pol-profile:${esc(p.id)}">預載 UI</button>
@@ -1019,8 +1045,60 @@
       "WPM Sag <10%",
     ];
     const round1Body = `
+      <div class="${s0CardCls} well stack" id="s0-card" style="gap:8px">
+        <div class="between" style="flex-wrap:wrap;gap:6px">
+          <span class="badge ${s0.badgeCls}" id="s0-state-badge">${esc(s0.label)}</span>
+          <span class="badge outline" id="s0-mode-chip">P${activeProfileIdx} · Stage-0 ${stage0Active ? "ON (|q|<1.30 / (-1.28,+1.06) / ≤35°)" : "OFF (|q|<0.80 / (-1.16,+1.06) / ≤15°)"}</span>
+          <span class="badge ${batBadgeCls}" id="s0-bat-chip">${esc(batBadgeTxt)}</span>
+        </div>
+        <div class="matrix" style="--cols:6">
+          <div><label>max |q| (&lt;${s0.limits.q_limit_rad.toFixed(2)})</label><output id="s0-val-q" class="${!s0m ? "" : (s0Bad.has("q") ? "failText" : "passText")}">${s0m ? `${s0m.max_q.toFixed(3)} rad` : "--"}</output></div>
+          <div><label>diff L/R (${s0.limits.pair_diff_min_rad.toFixed(2)}..+${s0.limits.pair_diff_max_rad.toFixed(2)})</label><output id="s0-val-diff" class="${!s0m ? "" : ((s0Bad.has("diff_l") || s0Bad.has("diff_r")) ? "failText" : "passText")}">${s0m ? `${s0m.diff_l.toFixed(2)}/${s0m.diff_r.toFixed(2)}` : "--"}</output></div>
+          <div><label>up_z (≥${s0.limits.min_up_z.toFixed(3)})</label><output id="s0-val-upz" class="${!s0m ? "" : (s0Bad.has("tilt") ? "failText" : "passText")}">${s0m ? `${s0m.up_z.toFixed(3)} (${s0m.tilt_deg.toFixed(1)}°)` : "--"}</output></div>
+          <div><label>fold [0.45..0.84]</label><output id="s0-val-fold">${s0m ? `${s0m.fold_l.toFixed(2)}/${s0m.fold_r.toFixed(2)}` : "--"}</output></div>
+          <div><label>swing [-0.12..+0.05]</label><output id="s0-val-swing">${s0m ? `${s0m.swing_l.toFixed(2)}/${s0m.swing_r.toFixed(2)}` : "--"}</output></div>
+          <div><label>|asym| (≤0.08)</label><output id="s0-val-asym">${s0m ? `${s0m.asym.toFixed(3)}` : "--"}</output></div>
+        </div>
+        <small id="s0-detail" class="${s0.state === "blocked" ? "failText" : (s0.ready ? "passText" : "")}">${s0.state === "blocked" ? esc(`超限軸: ${s0.violations.join(" | ")}`) : (s0.ready ? (s0.state === "crouch_direct" ? "當前已處於蹲姿窗口，啟動後將跳過 Stage-0 直接起立。" : "平地免墊啟動就緒：可直接從垂直小腿 / 未墊車尾狀態啟動 Stage-0 -> RL。") : "等待新鮮 0x82 遙測以評估平地起立就緒狀態。")}</small>
+      </div>
+      <div class="well row" style="flex-wrap:wrap;gap:8px">
+        <div class="group" style="flex:0 0 auto;min-width:210px">
+          <button type="button" data-act="tr-preset:6000" aria-pressed="${launchDurMs === 6000}">6s</button>
+          <button type="button" data-act="tr-preset:8000" aria-pressed="${launchDurMs === 8000}">8s</button>
+          <button type="button" data-act="tr-preset:10000" aria-pressed="${launchDurMs === 10000}">10s</button>
+        </div>
+        <button type="button" data-act="pol-timed-run" class="caution-btn" style="flex:1">定時起立 [0x0D · ${(launchDurMs / 1000).toFixed(launchDurMs % 1000 === 0 ? 0 : 1)}s]</button>
+        <button type="button" data-act="pol-arm:1" class="${isArmed ? "" : "primary"}" style="flex:1">解鎖遙控 [0x0C ARM]</button>
+        <button type="button" data-act="pol-arm:0" class="danger" style="flex:0 0 150px">上鎖 [0x0C]</button>
+      </div>
+      <div class="between"><strong>6s / 8s / 10s 地面安全配置檔 (p0..p5 · 0x18)</strong><small>P0/P2–P5 預設開啟 Stage-0；P1 關閉（嚴格 |q|&lt;0.80 / ≤15°）</small></div>
+      <div class="well mono v63-echo" id="pol-profile-echo">${activeProf ? esc(`ACTIVE ${activeProf.profile_id} (${activeProf.standup_code}) | raw_lim=${Number(activeProf.hw_hip_limit_nm).toFixed(2)}/${Number(activeProf.hw_wheel_limit_nm).toFixed(4)} Nm | cfg=0x${Number(activeProf.config_version || 0).toString(16).padStart(8, "0").toUpperCase()} | tilt=${Number(activeProf.start_tilt_deg).toFixed(2)}/${Number(activeProf.run_tilt_deg).toFixed(2)}°`) : "尚未收到 0x18 安全配置檔切換應答"}</div>
+      <div class="grid-3">${profileCards}</div>
+      <div class="well stack" style="gap:6px">
+        <div class="between">
+          <strong>0x1A Stage-0 自動預蹲參數控制 (失能態可改)</strong>
+          <span class="badge ${pcBadgeCls}" id="pc-badge">${esc(pcBadgeTxt)}</span>
+        </div>
+        <div class="grid-4">
+          <label class="stack"><small>ramp_ms (500..2500)</small><input type="number" id="pc-ramp" min="0" max="2500" step="50" value="${esc(pcDraft.ramp_ms)}"></label>
+          <label class="stack"><small>max_tau_cNm (600..1800)</small><input type="number" id="pc-tau" min="0" max="1800" step="50" value="${esc(pcDraft.max_tau_cnm)}"></label>
+          <label class="stack"><small>ff_scale_pct (0..100)</small><input type="number" id="pc-ff" min="0" max="100" step="1" value="${esc(pcDraft.ff_scale_pct)}"></label>
+          <label class="stack"><small>timeout_ms (1500..4000)</small><input type="number" id="pc-timeout" min="0" max="4000" step="100" value="${esc(pcDraft.timeout_ms)}"></label>
+        </div>
+        <div class="row" style="flex-wrap:wrap">
+          <button type="button" data-act="v63-pc:0">查詢 Stage-0 (op=0)</button>
+          <button type="button" data-act="v63-pc:1" class="caution-btn" ${disarmedForLaunch ? "" : "disabled"}>關閉 Stage-0 (op=1)</button>
+          <button type="button" data-act="v63-pc:2" class="primary" ${disarmedForLaunch ? "" : "disabled"}>啟用 / 套用 (op=2)</button>
+        </div>
+        <div class="well mono v63-echo" id="v63-pc-echo">${esc(pcEchoTxt)}</div>
+      </div>
+      <div class="well notice-list stack" style="gap:4px">
+        <strong>v4.0.1 平地 Stage-0 實車啟動須知</strong>
+        <small>• <strong>平地免墊啟動（已驗證）</strong>：Run 1 (20261229-124228) 已在無車尾墊塊平地透過 Stage-0 自動預蹲成功起立；P0/P2–P5 放寬入口至 <code>|q|&lt;1.30 rad</code>、<code>pair_diff ∈ (-1.28, +1.06) rad</code>、<code>up_z≥0.819 (≤35°)</code>，可直接從垂直小腿/未墊車尾狀態啟動。P1 或經 <code>0x1A</code> 關閉時恢復嚴格 <code>|q|&lt;0.80</code> / <code>(-1.16, +1.06)</code> / <code>up_z≥0.966 (≤15°)</code>。</small>
+        <small>• <strong>啟動前電池電壓檢查</strong>：建議靜置電壓 <strong>≥ 23.0 V</strong>；實測 Run 1 峰值負載 <code>295.5 W / 15.34 A</code> 時母線電壓由 <code>22.70 V</code> 壓降至 <code>19.26 V</code>，低電量測試前請先充電或監控 WPM-PRO 壓降。</small>
+      </div>
       <div class="between">
-        <strong>Round 1 即時 8 項安全篩查</strong>
+        <strong>Round 1 即時 8 項安全篩查 (RL 運行態)</strong>
         <span class="badge outline" id="scr-overall">WAIT</span>
       </div>
       <div class="grid-4">
@@ -1035,9 +1113,6 @@
         <div class="between"><strong>被動 0x85 CLI <code>rl dump</code> 快照</strong><button type="button" data-act="cli-copy:rl dump" style="flex:0 0 130px;min-height:28px">複製 rl dump</button></div>
         <div id="pol-rl-dump" class="mono"><small>尚未收到 MCU 0x85 rl dump JSON（可於 USB CDC 輸入 <code>rl dump</code> 或在 Demo 注入測試）</small></div>
       </div>
-      <div class="between"><strong>6s / 8s 地面安全配置檔 (p0..p5 · 0x18)</strong><small>點擊「下發 0x18 切換」由失能態 MCU 直接切換（ACK 回報原始電機硬限位）</small></div>
-      <div class="well mono v63-echo" id="pol-profile-echo">${activeProf ? esc(`ACTIVE ${activeProf.profile_id} (${activeProf.standup_code}) | raw_lim=${Number(activeProf.hw_hip_limit_nm).toFixed(2)}/${Number(activeProf.hw_wheel_limit_nm).toFixed(4)} Nm | cfg=0x${Number(activeProf.config_version || 0).toString(16).padStart(8, "0").toUpperCase()} | tilt=${Number(activeProf.start_tilt_deg).toFixed(2)}/${Number(activeProf.run_tilt_deg).toFixed(2)}°`) : "尚未收到 0x18 安全配置檔切換應答"}</div>
-      <div class="grid-3">${profileCards}</div>
     `;
 
     const specs = st.v63Specs || {};
@@ -1068,14 +1143,14 @@
       </div>
     `;
 
-    return bandHtml(5, "策略參數、模態與 Round 1 地面安全配置", "0x09..0x19 // P0..P5 // SCREENING // PASSIVE BUS", "", st, SVG_ICONS.radarDome())
+    return bandHtml(5, "策略參數、模態與 Stage-0 平地安全配置", "0x09..0x1A // STAGE-0 // P0..P5 // SCREENING", "", st, SVG_ICONS.radarDome())
       + `<div class="panels">
         ${panel(1, "起身模式與 360° 自扶正", "0x0F // 0x10", standupBody, true, { dotTitle: "POLICY", ghost: "RL-RUN", spotTitle: true })}
         ${panel(2, "被動總線節點、門控與 6D 輸出", "0x82 + 0x86", passiveBody, false, { dotTitle: "BUS NODES" })}
         ${panel(3, "底盤模態、網路模型與解鎖", "0x11 // 0x09 // 0x0C", modelBody, false, { dotTitle: "RL MODEL" })}
         ${panel(4, "力矩縮放與遙控限幅", "0x0A // 0x0B", limitsBody, false, { dotTitle: "TORQUE" })}
         ${panel(5, "定時試運行與 DWT 算力負載", "0x0D // 0x0E", benchBody, true, { dotTitle: "DWT CPU", oledAccent: true })}
-        ${panel(6, "Round 1 安全檔位 p0..p5、即時篩查與 rl dump", "ROUND1 // SCREENING // DUMP", round1Body, true, { dotTitle: "ROUND 1" })}
+        ${panel(6, "Stage-0 平地就緒、P0..P5 檔位、0x1A 配置與篩查", "STAGE-0 // 0x18 // 0x1A // 6/8/10S", round1Body, true, { dotTitle: "STAGE-0" })}
         ${panel(7, "v6.3 总线硬隔离、0x17 只读预检与 0x19 蜂鸣器", "0x13..0x19 // BUS ISOLATION", v63QuickBody, true, { dotTitle: "PREFLIGHT" })}
       </div>`;
   }
@@ -1318,6 +1393,162 @@
     return { locked: false, reason: "目標髖已確認離線或回報故障，允許執行 0x15 清故障" };
   }
 
+  const PRECROUCH_UNSUPPORTED_FALLBACK_MSG = "固件默认随档位自动启用（P0/P2–P5 开启，P1 关闭）";
+
+  function resolveActiveProfileIdx(st) {
+    if (st && st.lastSafeProfile && Number.isInteger(Number(st.lastSafeProfile.profile_idx))) {
+      const idx = Number(st.lastSafeProfile.profile_idx);
+      if (idx >= 0 && idx <= 5) return idx;
+    }
+    const dumpProf = String(st?.rlDump?.profile || "");
+    if (/^p[0-5]$/.test(dumpProf)) return Number(dumpProf.slice(1));
+    const uiIdx = Number(st?.uiProfileIdx ?? 2);
+    return Number.isInteger(uiIdx) && uiIdx >= 0 && uiIdx <= 5 ? uiIdx : 2;
+  }
+
+  function resolveStage0Active(st, profileIdx) {
+    const pc = st && st.lastPrecrouch;
+    if (pc && pc.supported === true && typeof pc.enabled === "boolean") {
+      return pc.enabled;
+    }
+    return Number(profileIdx) !== 1;
+  }
+
+  function classifyStage0Readiness(tlm, stage0Active = true, profileIdx = 2) {
+    const active = Boolean(stage0Active);
+    const limits = {
+      q_limit_rad: active ? 1.30 : 0.80,
+      pair_diff_min_rad: active ? -1.28 : -1.16,
+      pair_diff_max_rad: 1.06,
+      min_up_z: active ? 0.819 : 0.966,
+      max_tilt_deg: active ? 35.0 : 15.0,
+    };
+    const qs = tlm && Array.isArray(tlm.q_hip_rad) && tlm.q_hip_rad.length === 4 ? tlm.q_hip_rad.map(Number) : null;
+    const upZ = tlm && Array.isArray(tlm.up_in_body) && tlm.up_in_body.length >= 3 ? Number(tlm.up_in_body[2]) : NaN;
+    if (!qs || !qs.every(Number.isFinite) || !Number.isFinite(upZ)) {
+      return {
+        state: "waiting",
+        stateNum: 0,
+        ready: false,
+        label: "等待實車遙測",
+        badgeCls: "outline",
+        stage0Active: active,
+        profileIdx: Number(profileIdx),
+        limits,
+        metrics: null,
+        violatingAxes: [],
+        violations: [],
+      };
+    }
+    const [q0, q1, q2, q3] = qs;
+    const maxQ = Math.max(Math.abs(q0), Math.abs(q1), Math.abs(q2), Math.abs(q3));
+    const diffL = q0 - q1;
+    const diffR = q2 - q3;
+    const foldL = 0.325 - diffL / 2;
+    const foldR = 0.325 - diffR / 2;
+    const swingL = (q0 + q1) / 2 - 0.100;
+    const swingR = (q2 + q3) / 2 - 0.100;
+    const asym = Math.max(Math.abs(q0 - q2), Math.abs(q1 - q3));
+    const clampedZ = Math.max(-1, Math.min(1, upZ));
+    const tiltDeg = Math.acos(clampedZ) * (180 / Math.PI);
+    const metrics = {
+      max_q: maxQ,
+      diff_l: diffL,
+      diff_r: diffR,
+      fold_l: foldL,
+      fold_r: foldR,
+      swing_l: swingL,
+      swing_r: swingR,
+      asym,
+      up_z: upZ,
+      tilt_deg: tiltDeg,
+    };
+
+    const crouchOk = (
+      foldL >= 0.45 && foldL <= 0.84
+      && foldR >= 0.45 && foldR <= 0.84
+      && swingL >= -0.12 && swingL <= 0.05
+      && swingR >= -0.12 && swingR <= 0.05
+      && asym <= 0.08
+      && maxQ < 0.80
+      && diffL > -1.16 && diffL < 1.06
+      && diffR > -1.16 && diffR < 1.06
+      && upZ >= 0.966
+    );
+    if (crouchOk) {
+      return {
+        state: "crouch_direct",
+        stateNum: 1,
+        ready: true,
+        label: "已满足蹲姿（将跳过 Stage-0 直起）",
+        badgeCls: "",
+        stage0Active: active,
+        profileIdx: Number(profileIdx),
+        limits,
+        metrics,
+        violatingAxes: [],
+        violations: [],
+      };
+    }
+    if (
+      active
+      && maxQ < 1.30
+      && diffL > -1.28 && diffL < 1.06
+      && diffR > -1.28 && diffR < 1.06
+      && upZ >= 0.819
+    ) {
+      return {
+        state: "stage0_ready",
+        stateNum: 2,
+        ready: true,
+        label: "平地自动进蹲姿就绪（Stage-0 -> RL）",
+        badgeCls: "warn",
+        stage0Active: true,
+        profileIdx: Number(profileIdx),
+        limits,
+        metrics,
+        violatingAxes: [],
+        violations: [],
+      };
+    }
+
+    const violatingAxes = [];
+    const violations = [];
+    if (maxQ >= limits.q_limit_rad) {
+      violatingAxes.push("q");
+      violations.push(`|q|=${maxQ.toFixed(3)} >= ${limits.q_limit_rad.toFixed(2)} rad`);
+    }
+    if (diffL <= limits.pair_diff_min_rad || diffL >= limits.pair_diff_max_rad) {
+      violatingAxes.push("diff_l");
+      violations.push(`L pair_diff=${diffL >= 0 ? "+" : ""}${diffL.toFixed(3)} ∉ (${limits.pair_diff_min_rad.toFixed(2)}, +${limits.pair_diff_max_rad.toFixed(2)}) rad`);
+    }
+    if (diffR <= limits.pair_diff_min_rad || diffR >= limits.pair_diff_max_rad) {
+      violatingAxes.push("diff_r");
+      violations.push(`R pair_diff=${diffR >= 0 ? "+" : ""}${diffR.toFixed(3)} ∉ (${limits.pair_diff_min_rad.toFixed(2)}, +${limits.pair_diff_max_rad.toFixed(2)}) rad`);
+    }
+    if (upZ < limits.min_up_z) {
+      violatingAxes.push("tilt");
+      violations.push(`up_z=${upZ.toFixed(3)} < ${limits.min_up_z.toFixed(3)} (tilt ${tiltDeg.toFixed(1)}° > ${limits.max_tilt_deg.toFixed(0)}°)`);
+    }
+    if (!active && !violatingAxes.length) {
+      violatingAxes.push("crouch");
+      violations.push(`Stage-0 關閉，未滿足蹲姿窗口 (fold=${foldL.toFixed(2)}/${foldR.toFixed(2)}, swing=${swingL.toFixed(2)}/${swingR.toFixed(2)}, asym=${asym.toFixed(3)})`);
+    }
+    return {
+      state: "blocked",
+      stateNum: 3,
+      ready: false,
+      label: "超限拦截",
+      badgeCls: "fail",
+      stage0Active: active,
+      profileIdx: Number(profileIdx),
+      limits,
+      metrics,
+      violatingAxes,
+      violations,
+    };
+  }
+
   global.MC02Ui = {
     esc,
     fmtBytes,
@@ -1328,6 +1559,9 @@
     renderMatrixBar,
     updateMatrixBar,
     evalClearHipLock,
+    resolveActiveProfileIdx,
+    resolveStage0Active,
+    classifyStage0Readiness,
     renderLinkTab,
     renderInputTab,
     renderPoseTab,
