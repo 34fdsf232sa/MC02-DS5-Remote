@@ -241,7 +241,6 @@
   function bandHtml(idx, title, tag, rightHtml = "", st = null, extraGlyph = "") {
     const orbit = computeOrbitStatus(st);
     return `<div id="band">
-      <div class="band-ghost" aria-hidden="true">${esc(orbit.ghostText)}</div>
       <div class="band-idx">${String(idx).padStart(2, "0")}</div>
       <div class="band-meta">
         <div class="band-title-row"><span class="band-dot-o" aria-hidden="true"></span><h2>${esc(title)}</h2></div>

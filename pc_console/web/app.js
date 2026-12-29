@@ -577,9 +577,6 @@
       if (orbit.ghostText !== state._lastGhostText) {
         state._lastGhostText = orbit.ghostText;
         put("stage-ghost", orbit.ghostText);
-        document.querySelectorAll(".band-ghost").forEach((el) => {
-          el.textContent = orbit.ghostText;
-        });
       }
       const badgeKey = `${orbit.badgeText}|${orbit.badgeTone}`;
       if (badgeKey !== state._lastBadgeKey) {
