@@ -38,6 +38,8 @@ import com.mc02.balance.transport.WifiUdpTransport
 import com.mc02.balance.transport.WpmListener
 import com.mc02.balance.transport.WpmPowerTelemetry
 import com.mc02.balance.transport.WpmPowerTransport
+import com.mc02.balance.ui.components.OrbitHeaderStatus
+import com.mc02.balance.ui.components.deriveOrbitHeaderStatus
 import com.mc02.balance.ui.theme.Mc02ThemeMode
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -223,6 +225,9 @@ class BalanceViewModel(application: Application) : AndroidViewModel(application)
     private val _topBarState = MutableStateFlow(SafetyTopBarUiState())
     val topBarState: StateFlow<SafetyTopBarUiState> = _topBarState.asStateFlow()
 
+    private val _orbitHeaderStatus = MutableStateFlow(OrbitHeaderStatus())
+    val orbitHeaderStatus: StateFlow<OrbitHeaderStatus> = _orbitHeaderStatus.asStateFlow()
+
     private val _linkConnectedFlow = MutableStateFlow(false)
     val linkConnectedFlow: StateFlow<Boolean> = _linkConnectedFlow.asStateFlow()
 
@@ -236,7 +241,10 @@ class BalanceViewModel(application: Application) : AndroidViewModel(application)
                 heartbeatPulseTick++
             }
             _displayState.value = cur
-            _topBarState.value = cur.toTopBarUiState(heartbeatPulseTick)
+            val nextTop = cur.toTopBarUiState(heartbeatPulseTick)
+            _topBarState.value = nextTop
+            val isRec = diagnostics.recorder.state.value.active != null
+            _orbitHeaderStatus.value = deriveOrbitHeaderStatus(nextTop, isRecording = isRec)
         }
     }
 
@@ -455,6 +463,7 @@ class BalanceViewModel(application: Application) : AndroidViewModel(application)
             } else {
                 RecordingForegroundService.stop(application)
             }
+            _orbitHeaderStatus.value = deriveOrbitHeaderStatus(_topBarState.value, isRecording = sessionId != null)
         }
         viewModelScope.launch {
             diagnostics.cliStatus.collect { status ->

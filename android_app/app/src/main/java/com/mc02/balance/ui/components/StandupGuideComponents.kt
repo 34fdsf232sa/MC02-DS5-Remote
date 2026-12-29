@@ -80,6 +80,7 @@ import com.mc02.balance.kinematics.Vec2M
 import com.mc02.balance.kinematics.WheelLegKinematics
 import com.mc02.balance.ui.canvas.CadViewport
 import com.mc02.balance.ui.theme.Mc02Dimens
+import com.mc02.balance.ui.theme.Mc02ShapeTokens
 import com.mc02.balance.ui.theme.Mc02TextStyles
 import com.mc02.balance.ui.theme.Mc02Theme
 import com.mc02.balance.viewmodel.BalanceUiState
@@ -260,8 +261,8 @@ internal fun GuideHeaderBar(
                     Box(
                         modifier = Modifier
                             .fillMaxWidth(0.72f)
-                            .height(2.dp)
-                            .background(if (isCurrent) p.ink else Color.Transparent)
+                            .height(2.5.dp)
+                            .background(if (isCurrent) p.spot else Color.Transparent)
                     )
                 }
             }
@@ -1772,37 +1773,46 @@ fun Wave2OperatingNoticesBlock(
 ) {
     val p = Mc02Theme.palette
     val hairline = Mc02Dimens.hairlineDp()
-    Column(
+    ChamferStageContainer(
+        watermarkText = "WAVE 2",
+        contentPadding = 16.dp,
         modifier = modifier
-            .fillMaxWidth()
-            .background(p.surface)
-            .padding(horizontal = 16.dp, vertical = 14.dp),
-        verticalArrangement = Arrangement.spacedBy(10.dp)
     ) {
-        Row(
+        Column(
             modifier = Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.SpaceBetween,
-            verticalAlignment = Alignment.CenterVertically
+            verticalArrangement = Arrangement.spacedBy(10.dp)
         ) {
-            Text("使用须知", color = p.ink, style = Mc02TextStyles.labelUi.copy(fontWeight = FontWeight.Bold))
-            Text("WAVE 2 // STAGE-0", color = p.ink3, style = Mc02TextStyles.microLabel)
-        }
-        HorizontalDivider(thickness = hairline, color = p.matrixLine)
-        com.mc02.balance.protocol.BridgeProtocol.WAVE2_OPERATING_NOTICES.forEachIndexed { idx, (title, detail) ->
-            Column(verticalArrangement = Arrangement.spacedBy(3.dp)) {
-                Text(
-                    text = title,
-                    color = p.ink,
-                    style = Mc02TextStyles.labelUi.copy(fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
-                )
-                Text(
-                    text = detail,
-                    color = p.ink2,
-                    style = Mc02TextStyles.bodyUi.copy(fontSize = 12.sp, lineHeight = 17.sp)
-                )
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(7.dp)
+                ) {
+                    OrbitCircleAnchor(size = 8.dp, color = p.spot)
+                    Text("使用须知", color = p.ink, style = Mc02TextStyles.labelUi.copy(fontWeight = FontWeight.Bold))
+                }
+                Text("WAVE 2 // STAGE-0", color = p.spotText, style = Mc02TextStyles.microLabel)
             }
-            if (idx < com.mc02.balance.protocol.BridgeProtocol.WAVE2_OPERATING_NOTICES.lastIndex) {
-                HorizontalDivider(thickness = hairline, color = p.matrixLine.copy(alpha = 0.6f))
+            HorizontalDivider(thickness = hairline, color = p.matrixLine)
+            com.mc02.balance.protocol.BridgeProtocol.WAVE2_OPERATING_NOTICES.forEachIndexed { idx, (title, detail) ->
+                Column(verticalArrangement = Arrangement.spacedBy(3.dp)) {
+                    Text(
+                        text = title,
+                        color = p.ink,
+                        style = Mc02TextStyles.labelUi.copy(fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
+                    )
+                    Text(
+                        text = detail,
+                        color = p.ink2,
+                        style = Mc02TextStyles.bodyUi.copy(fontSize = 12.sp, lineHeight = 17.sp)
+                    )
+                }
+                if (idx < com.mc02.balance.protocol.BridgeProtocol.WAVE2_OPERATING_NOTICES.lastIndex) {
+                    HorizontalDivider(thickness = hairline, color = p.matrixLine.copy(alpha = 0.6f))
+                }
             }
         }
     }

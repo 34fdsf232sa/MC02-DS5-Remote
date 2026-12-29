@@ -62,19 +62,24 @@ import com.mc02.balance.transport.BleDiscoveredDevice
 import com.mc02.balance.transport.LinkMode
 import com.mc02.balance.transport.WpmPowerTelemetry
 import com.mc02.balance.ui.canvas.StickRadarViewport
+import com.mc02.balance.ui.components.ChamferStageContainer
 import com.mc02.balance.ui.components.DangerKey
+import com.mc02.balance.ui.components.HardwareOledCard
 import com.mc02.balance.ui.components.HoldToConfirmKey
 import com.mc02.balance.ui.components.LinkKind
 import com.mc02.balance.ui.components.LinkStatusBlock
 import com.mc02.balance.ui.components.MatrixCell
 import com.mc02.balance.ui.components.Mc02Haptics
+import com.mc02.balance.ui.components.MicroAccentKind
 import com.mc02.balance.ui.components.ModuleIndexBand
+import com.mc02.balance.ui.components.OrbitCircleAnchor
 import com.mc02.balance.ui.components.Panel
 import com.mc02.balance.ui.components.PixelSpinner
 import com.mc02.balance.ui.components.PressInvertIndication
 import com.mc02.balance.ui.components.PrimaryKey
 import com.mc02.balance.ui.components.SecondaryKey
 import com.mc02.balance.ui.components.SegmentedKeyChip
+import com.mc02.balance.ui.components.SegmentedMatrixBar
 import com.mc02.balance.ui.components.StatusBlock
 import com.mc02.balance.ui.components.ToggleKey
 import com.mc02.balance.ui.components.exposedMatrix
@@ -158,15 +163,18 @@ fun LinkAndDs5Screen(
         ModuleIndexBand(
             index = "01",
             title = "链路与手柄",
-            tag = "LINK // DS5 HUD // UDP 14550"
+            tag = "LINK // DS5 HUD // UDP 14550",
+            microAccent = MicroAccentKind.DOT_ARRAY
         )
 
         if (!state.bridgeStatus.isBtConnected) {
             PrimaryKey(
                 text = "虚拟手柄 PAD",
                 onClick = { viewModel.setVirtualPadOpen(true) },
-                modifier = Modifier.fillMaxWidth(),
-                ledColor = p.mint
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 12.dp),
+                ledColor = p.spot
             )
         }
 
@@ -301,52 +309,56 @@ private fun WifiAndSimPanel(
         tag = "UDP 14550 // SIM",
         subtitle = "连接车载热点 MC02-RL-XXXX（密码 mc02balance）可获 50 Hz 全量姿态与示波器流；自动绑定 Wi-Fi 网卡，无需关闭 5G 流量。"
     ) {
-        // Link readout cell
-        Column(
-            modifier = Modifier
-                .fillMaxWidth()
-                .background(p.surfaceRaised)
-                .border(1.dp, if (state.linkConnected) p.mint else p.matrixLine)
-                .padding(horizontal = 10.dp, vertical = 8.dp),
-            verticalArrangement = Arrangement.spacedBy(6.dp)
+        // Pin 2 LOSEVA.PRO Dithered OLED Link Telemetry Card
+        val hostPort = "${state.wifiHostInput.ifBlank { BridgeProtocol.DEFAULT_WIFI_HOST }}:${BridgeProtocol.DEFAULT_UDP_PORT}"
+        val hzFrac = if (state.linkConnected && !state.isTelemetryStale) {
+            (state.telemetryHz / 50f).coerceIn(0f, 1f)
+        } else 0f
+        HardwareOledCard(
+            dotTitle = "LINK",
+            leftMeta = hostPort,
+            rightMeta = "RX %06d".format(state.rxTelemetryCount.coerceAtMost(999999L)),
+            accentColor = when {
+                !state.linkConnected -> Color(0xFF626C7E)
+                state.isTelemetryStale -> p.amber
+                else -> p.spot
+            },
+            badgeText = when {
+                !state.linkConnected -> "OFFLINE"
+                state.isTelemetryStale -> "STALE"
+                else -> "${state.telemetryHz} HZ"
+            },
+            badgeColor = when {
+                !state.linkConnected -> Color(0xFF3A404D)
+                state.isTelemetryStale -> p.amber
+                else -> p.spot
+            },
+            showDitherBackdrop = true
         ) {
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.SpaceBetween,
-                verticalAlignment = Alignment.CenterVertically
-            ) {
-                Text(
-                    text = "${state.wifiHostInput.ifBlank { BridgeProtocol.DEFAULT_WIFI_HOST }}:${BridgeProtocol.DEFAULT_UDP_PORT}",
-                    color = p.ink,
-                    style = Mc02TextStyles.metricValue,
-                    maxLines = 1
-                )
-                Row(
-                    horizontalArrangement = Arrangement.spacedBy(6.dp),
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    LinkStatusBlock(kind = linkKind, hz = state.telemetryHz, stale = state.isTelemetryStale)
-                    StatusBlock(
-                        text = "RX %06d".format(state.rxTelemetryCount.coerceAtMost(999999L)),
-                        fillColor = p.cobalt,
-                        textColor = Color.White
-                    )
-                }
-            }
+            SegmentedMatrixBar(
+                fraction = hzFrac,
+                columns = 28,
+                rows = 3,
+                activeColor = if (state.isTelemetryStale) p.amber else p.spot,
+                warnFraction = 1.05f,
+                dangerFraction = 1.1f,
+                onOledSurface = true,
+                barHeight = 16.dp
+            )
             Text(
                 text = state.linkMessage,
-                color = if (state.linkConnected) p.mintInk else p.ink2,
+                color = if (state.linkConnected) p.spot else Color(0xFF9CA6B8),
                 style = Mc02TextStyles.bodyUi
             )
             Text(
                 text = state.feedbackSummary,
-                color = if (state.hasFreshTelemetry && state.telemetry.areHipsOnline) p.ink2 else p.amberInk,
+                color = if (state.hasFreshTelemetry && state.telemetry.areHipsOnline) Color(0xFF9CA6B8) else p.amber,
                 style = Mc02TextStyles.bodyUi
             )
             if (state.picoVersionLabel.isNotBlank()) {
                 Text(
                     text = "PICO FW: ${state.picoVersionLabel}",
-                    color = p.cobaltInk,
+                    color = Color(0xFF7DA2FF),
                     style = Mc02TextStyles.codeTag
                 )
             }
@@ -1047,24 +1059,24 @@ private fun DisplayThemePanel(
         index = 4,
         title = "显示模式",
         tag = "THEME // VOID / PAPER",
-        subtitle = "VOID 适用于实验室与暗光环境；PAPER 高对比白底挖空适用于户外直射阳光。"
+        subtitle = "VOID 採 Pin 2 OLED 暗黑與 1-Bit 抖動卡（實驗室預設）；PAPER 採 Pin 1 紙白切角建築模式（戶外直射日光）。"
     ) {
         Row(
             modifier = Modifier.fillMaxWidth(),
             horizontalArrangement = Arrangement.spacedBy(8.dp)
         ) {
             SegmentedKeyChip(
-                label = "01 VOID 实验室",
+                label = "01 VOID OLED",
                 selected = themeMode == Mc02ThemeMode.VOID,
                 onClick = { onSelectTheme(Mc02ThemeMode.VOID) },
-                accent = p.cobalt,
+                accent = p.spot,
                 modifier = Modifier.weight(1f)
             )
             SegmentedKeyChip(
-                label = "02 PAPER 户外日光",
+                label = "02 PAPER ORBIT",
                 selected = themeMode == Mc02ThemeMode.PAPER,
                 onClick = { onSelectTheme(Mc02ThemeMode.PAPER) },
-                accent = p.cobalt,
+                accent = p.spot,
                 modifier = Modifier.weight(1f)
             )
         }
@@ -1148,6 +1160,36 @@ private fun LiveOverviewPanel(
         val keymapStr = "${activeProfile.name} (0x%04X)".format(activeHash)
         val recStr = if (recorderState.active != null) "REC ${recorderState.samples}行" else "待机"
         val recColor = if (recorderState.active != null) p.mintInk else p.ink2
+
+        // Pin 2 OLED Battery & Bus Power 3-row SegmentedMatrixBar
+        val socFrac = if (hasPowerSource) ((liveVolt - 21.0f) / 4.2f).coerceIn(0f, 1f) else 0f
+        HardwareOledCard(
+            dotTitle = "BATTERY",
+            leftMeta = "$voltLabel: $voltStr",
+            rightMeta = "PWR: $powerStr",
+            accentColor = when {
+                !hasPowerSource -> Color(0xFF626C7E)
+                liveVolt < 21.5f -> p.danger
+                liveVolt < 22.5f -> p.amber
+                else -> p.spot
+            },
+            badgeText = if (hasPowerSource) "${(socFrac * 100).toInt()}%" else "--%"
+        ) {
+            SegmentedMatrixBar(
+                fraction = socFrac,
+                columns = 28,
+                rows = 3,
+                activeColor = when {
+                    liveVolt < 21.5f -> p.danger
+                    liveVolt < 22.5f -> p.amber
+                    else -> Color.White
+                },
+                warnFraction = 1.05f,
+                dangerFraction = 1.1f,
+                onOledSurface = true,
+                barHeight = 16.dp
+            )
+        }
 
         if (compactCols) {
             Column(
@@ -1340,6 +1382,31 @@ private fun WpmPowerPanel(
         val energyCell = if (hasWpm) "%.0f mWh / %.0f mAh".format(wpm.energyMwh, wpm.chargeMah) else "--"
         val tempCell = if (hasWpm) "%.1f / %.1f °C".format(wpm.boardTempC, wpm.chipTempC) else "--"
         val wifiCell = if (hasWpm) "${wpm.wifiMode.ifBlank { "--" }} · #${wpm.sampleCount}" else "--"
+
+        // Pin 2 OLED WPM Power 3-row SegmentedMatrixBar (0..300W scale with peak hold)
+        val pwrFrac = if (hasWpm) (wpm.powerW / 300f).coerceIn(0f, 1f) else 0f
+        val peakPwrFrac = if (hasWpm) (wpm.peakPowerW / 300f).coerceIn(0f, 1f) else 0f
+        HardwareOledCard(
+            dotTitle = "WPM PWR",
+            leftMeta = "POWER: $powerCell  ·  $currCell",
+            rightMeta = "PEAK: $peakWCell",
+            accentColor = if (wpm.hasAnyProtectTrip) p.danger else if (wpm.online) p.spot else Color(0xFF626C7E),
+            badgeText = if (hasWpm) voltCell else "OFFLINE",
+            badgeColor = if (wpm.hasAnyProtectTrip) p.danger else if (wpm.online) p.spot else Color(0xFF3A404D)
+        ) {
+            SegmentedMatrixBar(
+                fraction = pwrFrac,
+                columns = 30,
+                rows = 3,
+                activeColor = Color.White,
+                warnFraction = 0.65f,
+                dangerFraction = 0.85f,
+                peakFraction = peakPwrFrac,
+                showQuarterNotches = true,
+                onOledSurface = true,
+                barHeight = 18.dp
+            )
+        }
 
         if (compactCols) {
             Column(
@@ -1580,49 +1647,51 @@ private fun CompactCalibrationShortcutRow(
     onOpenCalibration: () -> Unit
 ) {
     val p = Mc02Theme.palette
-    val hairline = Mc02Dimens.hairlineDp()
     val profile = state.selectedGroundProfile
-    Row(
+    ChamferStageContainer(
+        watermarkText = "CALIB",
+        contentPadding = 12.dp,
         modifier = Modifier
-            .fillMaxWidth()
-            .background(p.surface)
-            .border(hairline, p.matrixLine)
-            .heightIn(min = 52.dp)
+            .padding(horizontal = 12.dp)
             .clickable(onClick = onOpenCalibration)
-            .padding(horizontal = 16.dp, vertical = 10.dp),
-        verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.spacedBy(12.dp)
     ) {
-        Box(
+        Row(
             modifier = Modifier
-                .size(6.dp)
-                .background(if (state.hasFreshTelemetry) p.mint else p.cobalt)
-        )
-        Column(
-            modifier = Modifier.weight(1f),
-            verticalArrangement = Arrangement.spacedBy(2.dp)
+                .fillMaxWidth()
+                .heightIn(min = 38.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(10.dp)
         ) {
+            OrbitCircleAnchor(
+                size = 8.dp,
+                color = if (state.hasFreshTelemetry) p.spot else p.cobalt
+            )
+            Column(
+                modifier = Modifier.weight(1f),
+                verticalArrangement = Arrangement.spacedBy(2.dp)
+            ) {
+                Text(
+                    text = "标定与起身引导 · ${profile.code.uppercase()} ${profile.shortLabel}",
+                    color = p.ink,
+                    style = Mc02TextStyles.labelUi,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+                Text(
+                    text = "0x14 小腿垂直标定 · 0x03 IMU 校准 · P0..P5 启动",
+                    color = p.ink3,
+                    style = Mc02TextStyles.microLabel,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+            }
             Text(
-                text = "标定与起身引导 · ${profile.code.uppercase()} ${profile.shortLabel}",
-                color = p.ink,
+                text = "打开 ›",
+                color = p.spotText,
                 style = Mc02TextStyles.labelUi,
                 maxLines = 1,
-                overflow = TextOverflow.Ellipsis
-            )
-            Text(
-                text = "0x14 小腿垂直标定 · 0x03 IMU 校准 · P0..P5 启动",
-                color = p.ink3,
-                style = Mc02TextStyles.microLabel,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis
+                softWrap = false
             )
         }
-        Text(
-            text = "打开 ›",
-            color = p.ink,
-            style = Mc02TextStyles.labelUi,
-            maxLines = 1,
-            softWrap = false
-        )
     }
 }

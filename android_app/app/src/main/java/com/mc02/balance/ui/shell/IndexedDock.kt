@@ -112,9 +112,9 @@ fun IndexedDock(
                 ) {
                     Box(
                         modifier = Modifier
-                            .fillMaxWidth(0.68f)
-                            .height(2.5.dp)
-                            .background(if (isSelected) p.ink else Color.Transparent)
+                            .fillMaxWidth(0.72f)
+                            .height(3.dp)
+                            .background(if (isSelected) p.spot else Color.Transparent)
                     )
                     Column(
                         modifier = Modifier
@@ -126,7 +126,11 @@ fun IndexedDock(
                         PixelNumeral(
                             text = tab.index,
                             cell = 2.5.dp,
-                            color = if (isSelected) p.ink else p.ink3
+                            color = when {
+                                isSelected && p.isDark -> p.spot
+                                isSelected -> p.ink
+                                else -> p.ink3
+                            }
                         )
                         Text(
                             text = tab.label,
@@ -216,9 +220,9 @@ fun IndexedNavRail(
                     ) {
                         Box(
                             modifier = Modifier
-                                .width(2.dp)
+                                .width(3.dp)
                                 .fillMaxHeight()
-                                .background(if (isSelected) p.ink else Color.Transparent)
+                                .background(if (isSelected) p.spot else Color.Transparent)
                         )
                         Column(
                             modifier = Modifier
@@ -230,7 +234,11 @@ fun IndexedNavRail(
                             PixelNumeral(
                                 text = tab.index,
                                 cell = 2.5.dp,
-                                color = if (isSelected) p.ink else p.ink3
+                                color = when {
+                                    isSelected && p.isDark -> p.spot
+                                    isSelected -> p.ink
+                                    else -> p.ink3
+                                }
                             )
                             Text(
                                 text = tab.label,

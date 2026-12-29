@@ -42,13 +42,16 @@ import androidx.compose.ui.window.Dialog
 import com.mc02.balance.recording.RecorderState
 import com.mc02.balance.recording.Recording
 import com.mc02.balance.ui.components.DangerKey
+import com.mc02.balance.ui.components.HardwareOledCard
 import com.mc02.balance.ui.components.InterlockStrip
 import com.mc02.balance.ui.components.MatrixCell
+import com.mc02.balance.ui.components.MicroAccentKind
 import com.mc02.balance.ui.components.ModuleIndexBand
 import com.mc02.balance.ui.components.Panel
 import com.mc02.balance.ui.components.PrimaryKey
 import com.mc02.balance.ui.components.SecondaryKey
 import com.mc02.balance.ui.components.SegmentedKeyChip
+import com.mc02.balance.ui.components.SegmentedMatrixBar
 import com.mc02.balance.ui.components.StatusBlock
 import com.mc02.balance.ui.components.ToggleKey
 import com.mc02.balance.ui.components.exposedMatrix
@@ -165,7 +168,9 @@ fun RecordingsScreen(
         ModuleIndexBand(
             index = "06",
             title = "全量记录与诊断",
-            tag = "UNLIMITED CSV // 153-COL // DIAGNOSTICS"
+            tag = "UNLIMITED CSV // 153-COL // DIAGNOSTICS",
+            microAccent = MicroAccentKind.WAVE_TICKS,
+            watermarkOverride = if (rec.active != null) "REC 153" else null
         )
 
         Row(
@@ -296,6 +301,39 @@ private fun StreamRecorderPanel(
         title = "无限 CSV 流式记录",
         tag = "O(1) STREAM // FGS"
     ) {
+        // Pin 2 OLED Recording Throughput Hardware Card
+        val streamRateFrac = if (isActive) (rec.writeHz / 50f).coerceIn(0f, 1f) else 0f
+        HardwareOledCard(
+            dotTitle = "RECORD",
+            leftMeta = if (isActive) "REC $elapsedText · $samplesText ROWS" else "STANDBY · 153-COL SCHEMA",
+            rightMeta = "FREE $freeValueText",
+            accentColor = when {
+                rec.error.isNotEmpty() -> p.danger
+                isActive -> p.spot
+                else -> Color(0xFF626C7E)
+            },
+            badgeText = when {
+                rec.error.isNotEmpty() -> "ERR"
+                isActive -> "${rec.writeHz} HZ"
+                else -> "READY"
+            },
+            badgeColor = when {
+                rec.error.isNotEmpty() -> p.danger
+                isActive -> p.spot
+                else -> Color(0xFF3A404D)
+            }
+        ) {
+            SegmentedMatrixBar(
+                fraction = streamRateFrac,
+                columns = 28,
+                rows = 3,
+                activeColor = p.spot,
+                warnFraction = 1.05f,
+                dangerFraction = 1.1f,
+                onOledSurface = true,
+                barHeight = 16.dp
+            )
+        }
         FlowRow(
             modifier = Modifier.fillMaxWidth(),
             horizontalArrangement = Arrangement.spacedBy(6.dp),
@@ -689,22 +727,15 @@ private fun ExportProgressStrip(progress: Float) {
                 color = p.ink
             )
         }
-        Box(
-            modifier = Modifier
-                .fillMaxWidth()
-                .height(8.dp)
-                .background(p.bg)
-                .border(hairline, p.matrixStrong)
-        ) {
-            if (clamped > 0f) {
-                Box(
-                    modifier = Modifier
-                        .fillMaxWidth(clamped)
-                        .fillMaxHeight()
-                        .background(p.cobalt)
-                )
-            }
-        }
+        SegmentedMatrixBar(
+            fraction = clamped,
+            columns = 28,
+            rows = 3,
+            activeColor = p.spot,
+            warnFraction = 1.05f,
+            dangerFraction = 1.1f,
+            barHeight = 14.dp
+        )
     }
 }
 

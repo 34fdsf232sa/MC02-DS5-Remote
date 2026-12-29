@@ -54,21 +54,26 @@ import com.mc02.balance.protocol.StandupMode
 import com.mc02.balance.protocol.StandupPhase
 import com.mc02.balance.ui.canvas.DwtBudgetGauge
 import com.mc02.balance.ui.components.BidirectionalGauge
+import com.mc02.balance.ui.components.ChamferStageContainer
 import com.mc02.balance.ui.components.ChecklistRow
 import com.mc02.balance.ui.components.DangerKey
 import com.mc02.balance.ui.components.FaderCapHalfWidth
 import com.mc02.balance.ui.components.HairlineFader
+import com.mc02.balance.ui.components.HardwareOledCard
 import com.mc02.balance.ui.components.HoldToConfirmKey
 import com.mc02.balance.ui.components.InterlockStrip
 import com.mc02.balance.ui.components.MatrixCell
+import com.mc02.balance.ui.components.MicroAccentKind
 import com.mc02.balance.ui.components.ModuleIndexBand
 import com.mc02.balance.ui.components.Panel
+import com.mc02.balance.ui.components.PixelDotHeading
 import com.mc02.balance.ui.components.PressInvertIndication
 import com.mc02.balance.ui.components.ProfileSelectorMatrix
 import com.mc02.balance.ui.components.PrimaryKey
 import com.mc02.balance.ui.components.ScaleTickLabels
 import com.mc02.balance.ui.components.SecondaryKey
 import com.mc02.balance.ui.components.SegmentedKeyChip
+import com.mc02.balance.ui.components.SegmentedMatrixBar
 import com.mc02.balance.ui.components.StatusBlock
 import com.mc02.balance.ui.components.VERTICAL_SHIN_REF_HIPS_RAD
 import com.mc02.balance.ui.components.VerticalShinSchematic
@@ -158,137 +163,108 @@ fun RlConsoleScreen(
         ModuleIndexBand(
             index = "05",
             title = "策略与起身",
-            tag = activeMode.label
+            tag = activeMode.label,
+            microAccent = MicroAccentKind.RADAR_CHECKER
         )
 
-        // Block 1: Core actions (Standup Guide CTA + Arm / Disarm)
-        Column(
-            modifier = Modifier
-                .fillMaxWidth()
-                .background(p.surface)
-                .padding(horizontal = 16.dp, vertical = 14.dp),
-            verticalArrangement = Arrangement.spacedBy(8.dp)
+        // Block 1: Core actions inside Pin 1 45° chamfered stage
+        ChamferStageContainer(
+            watermarkText = if (t.isArmed) "ARMED" else state.selectedGroundProfile.code.uppercase(),
+            contentPadding = 14.dp,
+            modifier = Modifier.padding(horizontal = 12.dp)
         ) {
-            PrimaryKey(
-                text = "打开起身准备引导",
-                onClick = viewModel::openStandupGuide,
-                modifier = Modifier.fillMaxWidth()
-            )
-            if (t.isArmed) {
-                DangerKey(
-                    text = "运行待命中 — 点击立即锁定停机",
-                    sublabel = "ARMED · 点击失能",
-                    onClick = { viewModel.setArmTeleop(false) },
+            Column(
+                modifier = Modifier.fillMaxWidth(),
+                verticalArrangement = Arrangement.spacedBy(10.dp)
+            ) {
+                PrimaryKey(
+                    text = "打开起身准备引导",
+                    ledColor = p.spot,
+                    onClick = viewModel::openStandupGuide,
                     modifier = Modifier.fillMaxWidth()
                 )
-            } else {
-                HoldToConfirmKey(
-                    text = "解锁遥控待命",
-                    sublabel = if (state.feedbackWait.isEmpty()) {
-                        "长按 1.2s · 按住 L1 激活"
-                    } else {
-                        "等待 ${state.feedbackWait.joinToString("、")}"
-                    },
-                    enabled = true,
-                    durationMs = 1200,
-                    fillColor = p.amber,
-                    fillInkColor = Color.Black,
-                    onConfirm = { viewModel.setArmTeleop(true) },
-                    modifier = Modifier.fillMaxWidth()
-                )
+                if (t.isArmed) {
+                    DangerKey(
+                        text = "运行待命中 — 点击立即锁定停机",
+                        sublabel = "ARMED · 点击失能",
+                        onClick = { viewModel.setArmTeleop(false) },
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                } else {
+                    HoldToConfirmKey(
+                        text = "解锁遥控待命",
+                        sublabel = if (state.feedbackWait.isEmpty()) {
+                            "长按 1.2s · 按住 L1 激活"
+                        } else {
+                            "等待 ${state.feedbackWait.joinToString("、")}"
+                        },
+                        enabled = true,
+                        durationMs = 1200,
+                        fillColor = p.amber,
+                        fillInkColor = Color.Black,
+                        onConfirm = { viewModel.setArmTeleop(true) },
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                }
             }
         }
 
         val hairlinePx = with(LocalDensity.current) { hairline.toPx() }
 
-        // Block 2A: Compact P0..P5 profile selector [0x18] + quick timed launch [0x0D]
+        // Block 2A: Pin 2 Dithered OLED Policy Card + P0..P5 selector [0x18] + timed launch [0x0D]
         val activeProfile = state.selectedGroundProfile
+        val torqueFrac = ((if (fresh) t.torqueScalePct else activeProfile.torqueScalePct) / 100f).coerceIn(0f, 1f)
         Column(
             modifier = Modifier
                 .fillMaxWidth()
-                .background(p.surface)
-                .padding(horizontal = 16.dp, vertical = 14.dp),
+                .padding(horizontal = 12.dp),
             verticalArrangement = Arrangement.spacedBy(10.dp)
         ) {
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.SpaceBetween,
-                verticalAlignment = Alignment.CenterVertically
+            HardwareOledCard(
+                dotTitle = "POLICY",
+                leftMeta = "PROFILE: ${activeProfile.code.uppercase()} ${activeProfile.shortLabel}",
+                rightMeta = "HIP %.1f / W %.2f NM".format(Locale.ROOT, activeProfile.hipCapNm, activeProfile.wheelCapNm),
+                accentColor = if (state.confirmedProfileIdx == activeProfile.index) p.spot else p.amber,
+                badgeText = activeProfile.routeShortLabel,
+                showDitherBackdrop = true
             ) {
-                Text("选择档位启动 [0x18]", color = p.ink3, style = Mc02TextStyles.microLabel)
-                Text(
-                    text = "v3b best · Wave 2 Stage-0",
-                    color = p.ink2,
-                    style = Mc02TextStyles.codeTag,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                    modifier = Modifier.padding(start = 8.dp)
+                SegmentedMatrixBar(
+                    fraction = torqueFrac,
+                    columns = 28,
+                    rows = 3,
+                    activeColor = Color.White,
+                    warnFraction = 1.05f,
+                    dangerFraction = 1.1f,
+                    onOledSurface = true,
+                    barHeight = 16.dp
+                )
+                ProfileSelectorMatrix(
+                    selected = activeProfile,
+                    confirmedIdx = state.confirmedProfileIdx,
+                    enabled = !state.linkConnected || state.isDisarmedForFloorZero,
+                    onSelect = { viewModel.setSafeProfile(it.index) }
+                )
+
+                if (state.activeSafeProfileAck.isNotEmpty()) {
+                    Text(
+                        text = state.activeSafeProfileAck,
+                        color = p.spot,
+                        style = Mc02TextStyles.codeTag
+                    )
+                }
+
+                val defaultSec = activeProfile.durationMs / 1000
+                HoldToConfirmKey(
+                    text = "启动 ${activeProfile.code.uppercase()} 定时起身 (${defaultSec}s)",
+                    sublabel = "长按 1.2s · 0x0D · ${if (activeProfile.stage0Enabled) "平地自动预蹲" else "35% 探针"}",
+                    durationMs = 1200,
+                    fillColor = p.spot,
+                    fillInkColor = p.spotInk,
+                    enabled = state.linkConnected && !t.isArmed,
+                    onConfirm = { viewModel.startTetheredTimedRun(activeProfile.durationMs) },
+                    modifier = Modifier.fillMaxWidth()
                 )
             }
-
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .background(p.surfaceRaised)
-                    .exposedMatrix(cols = 3, rows = 1, lineColor = p.matrixLine, drawOuterBorder = true, strokePx = hairlinePx)
-            ) {
-                MatrixCell(
-                    label = "当前档位",
-                    value = "${activeProfile.code.uppercase()} ${activeProfile.shortLabel}",
-                    valueColor = if (state.confirmedProfileIdx == activeProfile.index) p.mintInk else p.ink,
-                    valueStyle = Mc02TextStyles.metricCompact,
-                    modifier = Modifier.weight(1f)
-                )
-                MatrixCell(
-                    label = "起身路线",
-                    value = if (fresh) routeReadOnlyLabel else activeProfile.routeShortLabel,
-                    valueColor = when {
-                        !fresh -> p.ink3
-                        activeMode == StandupMode.RL_UNIFIED_HEADLESS -> p.mintInk
-                        else -> p.amberInk
-                    },
-                    valueStyle = Mc02TextStyles.metricCompact,
-                    modifier = Modifier.weight(1f)
-                )
-                MatrixCell(
-                    label = "力矩增益",
-                    value = if (fresh) "${t.torqueScalePct}%" else "${activeProfile.torqueScalePct}%",
-                    valueColor = when {
-                        !fresh -> p.ink3
-                        t.torqueScalePct == 100 -> p.ink
-                        else -> p.amberInk
-                    },
-                    valueStyle = Mc02TextStyles.metricCompact,
-                    modifier = Modifier.weight(1f)
-                )
-            }
-
-            ProfileSelectorMatrix(
-                selected = activeProfile,
-                confirmedIdx = state.confirmedProfileIdx,
-                enabled = !state.linkConnected || state.isDisarmedForFloorZero,
-                onSelect = { viewModel.setSafeProfile(it.index) }
-            )
-
-            if (state.activeSafeProfileAck.isNotEmpty()) {
-                Text(
-                    text = state.activeSafeProfileAck,
-                    color = p.ink2,
-                    style = Mc02TextStyles.codeTag
-                )
-            }
-
-            val defaultSec = activeProfile.durationMs / 1000
-            HoldToConfirmKey(
-                text = "启动 ${activeProfile.code.uppercase()} 定时起身 (${defaultSec}s)",
-                sublabel = "长按 1.2s · 0x0D · ${if (activeProfile.stage0Enabled) "平地自动预蹲" else "35% 探针"}",
-                durationMs = 1200,
-                fillColor = p.amber,
-                fillInkColor = Color.Black,
-                enabled = state.linkConnected && !t.isArmed,
-                onConfirm = { viewModel.startTetheredTimedRun(activeProfile.durationMs) },
-                modifier = Modifier.fillMaxWidth()
-            )
         }
 
         // Block 2B: Safe teleop limits (0x0B preserves active_profile_idx_ == 2 & 0x17)
@@ -446,7 +422,7 @@ fun RlConsoleScreen(
         }
 
         // Block 5: Bottom Wave 2 operating notices ("使用须知")
-        Wave2OperatingNoticesBlock()
+        Wave2OperatingNoticesBlock(modifier = Modifier.padding(horizontal = 12.dp))
 
         Spacer(modifier = Modifier.height(16.dp))
     }
@@ -1658,10 +1634,18 @@ private fun DwtBenchmarkPanel(
         title = "DWT 周期监控与推理基准",
         tag = "0x0E BENCHMARK"
     ) {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            PixelDotHeading(text = "DWT CPU", color = p.ink, cell = 2.2.dp, dotGap = 0.6.dp)
+            Text("${t.inferLastUs} / 2000 µs", color = p.spotText, style = Mc02TextStyles.metricCompact)
+        }
         DwtBudgetGauge(
             lastRatio = lastRatio,
             peakRatio = peakRatio,
-            fillColor = p.mint
+            fillColor = p.spot
         )
         ScaleTickLabels(labels = listOf("0", "500", "1000", "1500", "2000µs"), edgeInset = 2.dp)
         Row(
@@ -1733,19 +1717,15 @@ private fun PassiveNodeTile(label: String, online: Boolean, modifier: Modifier =
 
 @Composable
 private fun LinearProgressStrip(fraction: Float, fillColor: Color) {
-    val p = Mc02Theme.palette
-    val clamped = fraction.coerceIn(0f, 1f)
-    Canvas(
-        modifier = Modifier
-            .fillMaxWidth()
-            .height(6.dp)
-            .background(p.surface)
-            .border(1.dp, p.matrixLine)
-    ) {
-        if (clamped > 0f) {
-            drawRect(color = fillColor, topLeft = Offset.Zero, size = Size(size.width * clamped, size.height))
-        }
-    }
+    SegmentedMatrixBar(
+        fraction = fraction,
+        columns = 24,
+        rows = 3,
+        activeColor = fillColor,
+        warnFraction = 1.05f,
+        dangerFraction = 1.1f,
+        barHeight = 14.dp
+    )
 }
 
 @Composable

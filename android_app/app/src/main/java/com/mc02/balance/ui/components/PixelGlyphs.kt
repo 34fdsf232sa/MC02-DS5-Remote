@@ -18,10 +18,11 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 
 /**
- * 5x7 dot-matrix bitmap glyph table (Pin 2 inspired).
+ * Complete 5x7 LED dot-matrix bitmap glyph table (Pin 2 LOSEVA.PRO inspired).
+ * Covers uppercase A-Z, 0-9, and instrumentation symbols.
  * Each row is a 5-bit mask (MSB = leftmost column, bit 4 .. bit 0).
  */
-private val PIXEL_FONT_5X7: Map<Char, IntArray> = mapOf(
+internal val PIXEL_FONT_5X7: Map<Char, IntArray> = mapOf(
     '0' to intArrayOf(0b01110, 0b10001, 0b10011, 0b10101, 0b11001, 0b10001, 0b01110),
     '1' to intArrayOf(0b00100, 0b01100, 0b00100, 0b00100, 0b00100, 0b00100, 0b01110),
     '2' to intArrayOf(0b01110, 0b10001, 0b00001, 0b00110, 0b01000, 0b10000, 0b11111),
@@ -32,19 +33,48 @@ private val PIXEL_FONT_5X7: Map<Char, IntArray> = mapOf(
     '7' to intArrayOf(0b11111, 0b00001, 0b00010, 0b00100, 0b01000, 0b01000, 0b01000),
     '8' to intArrayOf(0b01110, 0b10001, 0b10001, 0b01110, 0b10001, 0b10001, 0b01110),
     '9' to intArrayOf(0b01110, 0b10001, 0b10001, 0b01111, 0b00001, 0b00010, 0b01100),
+    'A' to intArrayOf(0b01110, 0b10001, 0b10001, 0b11111, 0b10001, 0b10001, 0b10001),
+    'B' to intArrayOf(0b11110, 0b10001, 0b10001, 0b11110, 0b10001, 0b10001, 0b11110),
+    'C' to intArrayOf(0b01110, 0b10001, 0b10000, 0b10000, 0b10000, 0b10001, 0b01110),
+    'D' to intArrayOf(0b11100, 0b10010, 0b10001, 0b10001, 0b10001, 0b10010, 0b11100),
+    'E' to intArrayOf(0b11111, 0b10000, 0b10000, 0b11110, 0b10000, 0b10000, 0b11111),
+    'F' to intArrayOf(0b11111, 0b10000, 0b10000, 0b11110, 0b10000, 0b10000, 0b10000),
+    'G' to intArrayOf(0b01110, 0b10001, 0b10000, 0b10111, 0b10001, 0b10001, 0b01111),
+    'H' to intArrayOf(0b10001, 0b10001, 0b10001, 0b11111, 0b10001, 0b10001, 0b10001),
+    'I' to intArrayOf(0b01110, 0b00100, 0b00100, 0b00100, 0b00100, 0b00100, 0b01110),
+    'J' to intArrayOf(0b00111, 0b00010, 0b00010, 0b00010, 0b10010, 0b10010, 0b01100),
+    'K' to intArrayOf(0b10001, 0b10010, 0b10100, 0b11000, 0b10100, 0b10010, 0b10001),
+    'L' to intArrayOf(0b10000, 0b10000, 0b10000, 0b10000, 0b10000, 0b10000, 0b11111),
+    'M' to intArrayOf(0b10001, 0b11011, 0b10101, 0b10101, 0b10001, 0b10001, 0b10001),
+    'N' to intArrayOf(0b10001, 0b11001, 0b10101, 0b10011, 0b10001, 0b10001, 0b10001),
+    'O' to intArrayOf(0b01110, 0b10001, 0b10001, 0b10001, 0b10001, 0b10001, 0b01110),
+    'P' to intArrayOf(0b11110, 0b10001, 0b10001, 0b11110, 0b10000, 0b10000, 0b10000),
+    'Q' to intArrayOf(0b01110, 0b10001, 0b10001, 0b10001, 0b10101, 0b10010, 0b01101),
+    'R' to intArrayOf(0b11110, 0b10001, 0b10001, 0b11110, 0b10100, 0b10010, 0b10001),
+    'S' to intArrayOf(0b01111, 0b10000, 0b10000, 0b01110, 0b00001, 0b00001, 0b11110),
+    'T' to intArrayOf(0b11111, 0b00100, 0b00100, 0b00100, 0b00100, 0b00100, 0b00100),
+    'U' to intArrayOf(0b10001, 0b10001, 0b10001, 0b10001, 0b10001, 0b10001, 0b01110),
+    'V' to intArrayOf(0b10001, 0b10001, 0b10001, 0b10001, 0b10001, 0b01010, 0b00100),
+    'W' to intArrayOf(0b10001, 0b10001, 0b10001, 0b10101, 0b10101, 0b11011, 0b10001),
+    'X' to intArrayOf(0b10001, 0b10001, 0b01010, 0b00100, 0b01010, 0b10001, 0b10001),
+    'Y' to intArrayOf(0b10001, 0b10001, 0b01010, 0b00100, 0b00100, 0b00100, 0b00100),
+    'Z' to intArrayOf(0b11111, 0b00001, 0b00010, 0b00100, 0b01000, 0b10000, 0b11111),
     '-' to intArrayOf(0b00000, 0b00000, 0b00000, 0b11111, 0b00000, 0b00000, 0b00000),
     '+' to intArrayOf(0b00000, 0b00100, 0b00100, 0b11111, 0b00100, 0b00100, 0b00000),
     '.' to intArrayOf(0b00000, 0b00000, 0b00000, 0b00000, 0b00000, 0b01100, 0b01100),
     ':' to intArrayOf(0b00000, 0b01100, 0b01100, 0b00000, 0b01100, 0b01100, 0b00000),
     '/' to intArrayOf(0b00001, 0b00010, 0b00010, 0b00100, 0b01000, 0b01000, 0b10000),
+    '%' to intArrayOf(0b11001, 0b11010, 0b00010, 0b00100, 0b01000, 0b01011, 0b10011),
+    '#' to intArrayOf(0b01010, 0b01010, 0b11111, 0b01010, 0b11111, 0b01010, 0b01010),
+    '_' to intArrayOf(0b00000, 0b00000, 0b00000, 0b00000, 0b00000, 0b00000, 0b11111),
+    '!' to intArrayOf(0b00100, 0b00100, 0b00100, 0b00100, 0b00100, 0b00000, 0b00100),
     ' ' to intArrayOf(0b00000, 0b00000, 0b00000, 0b00000, 0b00000, 0b00000, 0b00000)
 )
 
 private val BLANK_GLYPH = intArrayOf(0, 0, 0, 0, 0, 0, 0)
 
 /**
- * Pure Canvas 5x7 dot-matrix numeral renderer (zero external font dependencies, sharp 0px rects).
- * Total height = `7 * cell`, total width = `(text.length * 5 + (text.length - 1) * charGapCells) * cell`.
+ * Pure Canvas 5x7 dot-matrix numeral & alphanumeric renderer (zero external font deps).
  */
 @Composable
 fun PixelNumeral(
@@ -55,20 +85,21 @@ fun PixelNumeral(
     charGapCells: Int = 1,
     modifier: Modifier = Modifier
 ) {
-    val count = text.length.coerceAtLeast(1)
+    val upper = text.uppercase()
+    val count = upper.length.coerceAtLeast(1)
     val totalCols = count * 5 + (count - 1) * charGapCells
     val widthDp = cell * totalCols
     val heightDp = cell * 7
 
     Canvas(modifier = modifier.size(width = widthDp, height = heightDp)) {
         val cPx = cell.toPx()
-        val gPx = dotGap.toPx().coerceAtMost(cPx * 0.45f)
+        val gPx = dotGap.toPx().coerceAtMost(cPx * 0.48f)
         val dotW = (cPx - gPx).coerceAtLeast(1f)
         val dotSize = Size(dotW, dotW)
 
         var colOffset = 0
-        for (i in text.indices) {
-            val rows = PIXEL_FONT_5X7[text[i]] ?: BLANK_GLYPH
+        for (i in upper.indices) {
+            val rows = PIXEL_FONT_5X7[upper[i]] ?: BLANK_GLYPH
             for (r in 0 until 7) {
                 val bits = rows[r]
                 for (c in 0 until 5) {
@@ -84,6 +115,28 @@ fun PixelNumeral(
             colOffset += 5 + charGapCells
         }
     }
+}
+
+/**
+ * Pin 2 LOSEVA.PRO 5x7 LED dot-matrix heading (spaced crisp LED dots with optional subtle unlit matrix ghost).
+ */
+@Composable
+fun PixelDotHeading(
+    text: String,
+    color: Color,
+    cell: Dp = 3.dp,
+    dotGap: Dp = 0.9.dp,
+    charGapCells: Int = 2,
+    modifier: Modifier = Modifier
+) {
+    PixelNumeral(
+        text = text.uppercase(),
+        cell = cell,
+        color = color,
+        dotGap = dotGap,
+        charGapCells = charGapCells,
+        modifier = modifier
+    )
 }
 
 /**
@@ -141,7 +194,6 @@ fun PixelSpinner(
         }
     }
 
-    // 8 spoke cell coordinates on a 5x5 grid around center (2,2)
     val spokeCells = remember {
         arrayOf(
             2 to 0, 3 to 0, 4 to 2, 3 to 4,

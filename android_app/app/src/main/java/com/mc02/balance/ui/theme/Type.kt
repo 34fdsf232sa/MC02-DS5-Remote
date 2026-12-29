@@ -136,6 +136,37 @@ object Mc02TextStyles {
         lineHeightStyle = CrispLineHeightStyle
     )
 
+    // ---- UI v4 ORBIT TERMINAL × LOSEVA.PRO Display Tokens ----
+    val ghostWatermark = TextStyle(
+        fontFamily = MonoDisplayFamily,
+        fontWeight = FontWeight.Black,
+        fontSize = 54.sp,
+        lineHeight = 56.sp,
+        letterSpacing = (-2.0).sp,
+        platformStyle = CrispPlatformStyle,
+        lineHeightStyle = CrispLineHeightStyle
+    )
+
+    val pillCta = TextStyle(
+        fontFamily = MonoDisplayFamily,
+        fontWeight = FontWeight.Bold,
+        fontSize = 12.5.sp,
+        lineHeight = 16.sp,
+        letterSpacing = 0.8.sp,
+        platformStyle = CrispPlatformStyle,
+        lineHeightStyle = CrispLineHeightStyle
+    )
+
+    val verticalStrip = TextStyle(
+        fontFamily = MonoDisplayFamily,
+        fontWeight = FontWeight.Bold,
+        fontSize = 9.sp,
+        lineHeight = 10.sp,
+        letterSpacing = 0.7.sp,
+        platformStyle = CrispPlatformStyle,
+        lineHeightStyle = CrispLineHeightStyle
+    )
+
     // ---- Legacy compatibility aliases for Stage 1 ----
     val heroTelemetry: TextStyle = telemetryHero
     val indexTag: TextStyle = TextStyle(

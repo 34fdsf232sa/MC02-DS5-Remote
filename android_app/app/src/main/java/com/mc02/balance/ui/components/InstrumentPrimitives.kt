@@ -28,6 +28,7 @@ import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.drawBehind
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
@@ -54,6 +55,7 @@ import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.mc02.balance.ui.theme.Mc02Dimens
+import com.mc02.balance.ui.theme.Mc02ShapeTokens
 import com.mc02.balance.ui.theme.Mc02TextStyles
 import com.mc02.balance.ui.theme.Mc02Theme
 import kotlin.math.abs
@@ -431,7 +433,7 @@ fun SegmentedKeyChip(
     val view = LocalView.current
     val haptics = LocalHapticFeedback.current
     val selBg = accent ?: p.knockout
-    val bg = if (selected) selBg else p.surface
+    val bg = if (selected) selBg else p.surfaceRaised
     val border = if (selected) selBg else p.matrixLine
     val fg = when {
         !selected -> p.ink2
@@ -441,19 +443,20 @@ fun SegmentedKeyChip(
         else -> Color.White
     }
     val headSelectedColor = fg.copy(alpha = 0.72f)
-    val barColor = topBarColor ?: Color.Transparent
+    val barColor = topBarColor ?: if (selected) p.spot else Color.Transparent
 
     Box(
         modifier = modifier
             .heightIn(min = minHeight)
-            .background(bg)
-            .border(1.dp, border)
+            .clip(Mc02ShapeTokens.KeyChipShape)
+            .background(bg, Mc02ShapeTokens.KeyChipShape)
+            .border(1.dp, border, Mc02ShapeTokens.KeyChipShape)
             .drawBehind {
                 if (barColor != Color.Transparent) {
                     drawRect(
                         color = barColor,
                         topLeft = Offset.Zero,
-                        size = Size(size.width, 2.dp.toPx())
+                        size = Size(size.width, 2.5.dp.toPx())
                     )
                 }
             }

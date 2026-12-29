@@ -7,15 +7,18 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.luminance
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.mc02.balance.ui.theme.Mc02ShapeTokens
 import com.mc02.balance.ui.theme.Mc02TextStyles
 import com.mc02.balance.ui.theme.Mc02Theme
 
@@ -50,6 +53,7 @@ fun StatusBlock(
     showDot: Boolean = false,
     modifier: Modifier = Modifier
 ) {
+    val shape = Mc02ShapeTokens.MicroBadgeShape
     val stripeMod = if (striped) {
         Modifier.hazardStripes(
             stripeColor = stripeColor ?: Color.Black.copy(alpha = 0.22f),
@@ -57,20 +61,21 @@ fun StatusBlock(
             stripeWidth = 4.dp
         )
     } else {
-        Modifier.background(fillColor)
+        Modifier.background(fillColor, shape)
     }
 
     val borderMod = if (borderColor != null) {
-        Modifier.border(1.dp, borderColor)
+        Modifier.border(1.dp, borderColor, shape)
     } else {
         Modifier
     }
 
     Row(
         modifier = modifier
+            .clip(shape)
             .then(stripeMod)
             .then(borderMod)
-            .padding(horizontal = 6.dp, vertical = 3.dp),
+            .padding(horizontal = 7.dp, vertical = 3.dp),
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(4.dp)
     ) {
@@ -78,6 +83,7 @@ fun StatusBlock(
             Box(
                 modifier = Modifier
                     .size(5.dp)
+                    .clip(CircleShape)
                     .background(textColor)
             )
         }

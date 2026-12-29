@@ -21,6 +21,8 @@ import androidx.compose.runtime.staticCompositionLocalOf
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.unit.dp
+import com.mc02.balance.ui.components.LocalOrbitHeaderStatus
+import com.mc02.balance.ui.components.OrbitHeaderStatus
 import com.mc02.balance.ui.components.SafetyTopBar
 import com.mc02.balance.ui.theme.Mc02Theme
 import com.mc02.balance.viewmodel.SafetyTopBarUiState
@@ -43,6 +45,7 @@ val LocalMc02WidthClass = staticCompositionLocalOf { Mc02WidthClass.COMPACT }
 @Composable
 fun Mc02AdaptiveScaffold(
     topBarStateFlow: StateFlow<SafetyTopBarUiState>,
+    orbitHeaderStatusFlow: StateFlow<OrbitHeaderStatus>,
     currentTab: Int,
     onSelectTab: (Int) -> Unit,
     onEmergencyStop: () -> Unit,
@@ -51,6 +54,8 @@ fun Mc02AdaptiveScaffold(
     content: @Composable (Mc02WidthClass) -> Unit
 ) {
     val p = Mc02Theme.palette
+    // Discrete 0-Hz header status (never emits on 50 Hz float telemetry)
+    val orbitStatus by orbitHeaderStatusFlow.collectAsState()
 
     BoxWithConstraints(
         modifier = Modifier
@@ -63,7 +68,10 @@ fun Mc02AdaptiveScaffold(
             else -> Mc02WidthClass.COMPACT
         }
 
-        CompositionLocalProvider(LocalMc02WidthClass provides widthClass) {
+        CompositionLocalProvider(
+            LocalMc02WidthClass provides widthClass,
+            LocalOrbitHeaderStatus provides orbitStatus
+        ) {
             if (widthClass == Mc02WidthClass.COMPACT) {
                 Scaffold(
                     modifier = Modifier.imePadding(),

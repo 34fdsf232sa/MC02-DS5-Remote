@@ -34,6 +34,7 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.luminance
 import androidx.compose.ui.platform.LocalContext
@@ -50,16 +51,17 @@ import com.mc02.balance.protocol.BridgeProtocol
 import com.mc02.balance.protocol.StandupPhase
 import com.mc02.balance.transport.LinkMode
 import com.mc02.balance.ui.theme.Mc02Dimens
+import com.mc02.balance.ui.theme.Mc02ShapeTokens
 import com.mc02.balance.ui.theme.Mc02TextStyles
 import com.mc02.balance.ui.theme.Mc02Theme
 import com.mc02.balance.viewmodel.SafetyTopBarUiState
 import kotlinx.coroutines.delay
 
 /**
- * Calm Swiss/Braun single-row instrument top bar (56.dp portrait / 50.dp compact landscape):
- * - Left: quiet live link dot + concise label + hairline divider + active profile + machine state.
- * - Right: outlined 手柄 button + authoritative solid vermilion 急停 (1-tap 3-burst).
- * - Bottom: sleek 2.dp [HeartbeatTickStrip], plus conditional fault and dismissible ACK strips.
+ * UI v4 ORBIT TERMINAL × LOSEVA.PRO instrument top bar:
+ * - Left: solid circle brand anchor `●MC02` + wireframe globe micro-icon + link Hz + active profile/state.
+ * - Right: inverted capsule `手柄` button + high-contrast chamfered vermilion `急停` E-STOP (1-tap 3-burst).
+ * - Preserves leaf-level [SafetyTopBarUiState] 50 Hz decoupling.
  */
 @Composable
 fun SafetyTopBar(
@@ -73,20 +75,19 @@ fun SafetyTopBar(
     val hairline = Mc02Dimens.hairlineDp()
     val hasFault = state.rlMode == 3 || state.rlFault != 0
 
-    val linkDotColor = when {
-        !state.linkConnected -> p.ink3
-        state.isTelemetryStale -> p.amber
-        state.linkMode == LinkMode.WIFI_UDP -> p.mint
-        state.linkMode == LinkMode.BLE_GATT -> p.magenta
-        state.linkMode == LinkMode.DEMO_SIM -> p.amber
-        else -> p.ink3
+    val linkKind = when {
+        !state.linkConnected -> LinkKind.OFFLINE
+        state.linkMode == LinkMode.WIFI_UDP -> LinkKind.UDP
+        state.linkMode == LinkMode.BLE_GATT -> LinkKind.BLE
+        state.linkMode == LinkMode.DEMO_SIM -> LinkKind.SIM
+        else -> LinkKind.OFFLINE
     }
     val linkLabel = when {
-        !state.linkConnected -> "离线"
-        state.linkMode == LinkMode.WIFI_UDP -> if (state.isTelemetryStale) "UDP 中断" else "UDP ${state.telemetryHz}Hz"
-        state.linkMode == LinkMode.BLE_GATT -> if (state.isTelemetryStale) "BLE 中断" else "BLE ${state.telemetryHz}Hz"
+        !state.linkConnected -> "OFFLINE"
+        state.linkMode == LinkMode.WIFI_UDP -> if (state.isTelemetryStale) "UDP STALE" else "UDP ${state.telemetryHz}Hz"
+        state.linkMode == LinkMode.BLE_GATT -> if (state.isTelemetryStale) "BLE STALE" else "BLE ${state.telemetryHz}Hz"
         state.linkMode == LinkMode.DEMO_SIM -> "SIM ${state.telemetryHz}Hz"
-        else -> "离线"
+        else -> "OFFLINE"
     }
 
     val stateKind = when {
@@ -97,16 +98,22 @@ fun SafetyTopBar(
         state.isArmed -> StateKind.ARMED
         else -> StateKind.LOCKED
     }
-    val (stateLabel, stateDotColor, stateTextColor) = when (stateKind) {
-        StateKind.LOCKED -> Triple("LOCKED", p.ink3, p.ink2)
-        StateKind.ARMED -> Triple("ARMED", p.amber, p.amberInk)
-        StateKind.SOFT -> Triple("SOFT", p.mint, p.mintInk)
-        StateKind.ACTIVE -> Triple("ACTIVE", p.mint, p.mintInk)
-        StateKind.RECOVERY -> Triple("RECOV", p.amber, p.amberInk)
-        StateKind.FAULT -> Triple("FAULT", p.danger, p.danger)
+    val stateTone = when (stateKind) {
+        StateKind.FAULT -> OrbitStripTone.DANGER
+        StateKind.ARMED, StateKind.RECOVERY -> OrbitStripTone.AMBER
+        StateKind.SOFT, StateKind.ACTIVE -> OrbitStripTone.MINT
+        StateKind.LOCKED -> if (state.linkConnected) OrbitStripTone.MINT else OrbitStripTone.OFFLINE
+    }
+    val stateShort = when (stateKind) {
+        StateKind.LOCKED -> state.activeProfileCode
+        StateKind.ARMED -> "ARM"
+        StateKind.SOFT -> "SOFT"
+        StateKind.ACTIVE -> "RL"
+        StateKind.RECOVERY -> "REC"
+        StateKind.FAULT -> "FLT"
     }
 
-    val barHeight = if (compact) 50.dp else 56.dp
+    val barHeight = if (compact) 50.dp else 58.dp
 
     Column(
         modifier = Modifier
@@ -119,28 +126,32 @@ fun SafetyTopBar(
             modifier = Modifier
                 .fillMaxWidth()
                 .height(barHeight)
-                .padding(start = 16.dp, end = 12.dp),
+                .padding(start = 14.dp, end = 12.dp),
             verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(10.dp)
+            horizontalArrangement = Arrangement.spacedBy(8.dp)
         ) {
             Row(
                 modifier = Modifier.weight(1f),
                 verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(8.dp)
+                horizontalArrangement = Arrangement.spacedBy(7.dp)
             ) {
+                // Pin 1 brand anchor: ●MC02
                 Row(
                     verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                    horizontalArrangement = Arrangement.spacedBy(5.dp)
                 ) {
-                    Box(
-                        modifier = Modifier
-                            .size(6.dp)
-                            .background(linkDotColor)
+                    OrbitCircleAnchor(
+                        size = 10.dp,
+                        color = if (hasFault) p.danger else if (state.linkConnected) p.spot else p.ink
                     )
                     Text(
-                        text = linkLabel,
-                        color = if (state.linkConnected) p.ink else p.ink3,
-                        style = Mc02TextStyles.metricCompact.copy(fontSize = 11.5.sp),
+                        text = "MC02",
+                        color = p.ink,
+                        style = Mc02TextStyles.metricCompact.copy(
+                            fontSize = 13.sp,
+                            fontWeight = FontWeight.Black,
+                            letterSpacing = 0.6.sp
+                        ),
                         maxLines = 1,
                         softWrap = false
                     )
@@ -149,30 +160,29 @@ fun SafetyTopBar(
                 Box(
                     modifier = Modifier
                         .width(hairline)
-                        .height(14.dp)
+                        .height(16.dp)
                         .background(p.matrixLine)
                 )
 
-                Row(
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(5.dp)
-                ) {
-                    if (stateKind != StateKind.LOCKED) {
-                        Box(
-                            modifier = Modifier
-                                .size(6.dp)
-                                .background(stateDotColor)
-                        )
-                    }
-                    Text(
-                        text = "${state.activeProfileCode}·$stateLabel",
-                        color = stateTextColor,
-                        style = Mc02TextStyles.metricCompact.copy(fontSize = 11.sp, letterSpacing = 0.4.sp),
-                        maxLines = 1,
-                        softWrap = false,
-                        overflow = TextOverflow.Ellipsis
-                    )
-                }
+                WireframeGlobeMicroIcon(
+                    linkKind = linkKind,
+                    stale = state.isTelemetryStale,
+                    size = 17.dp
+                )
+
+                Text(
+                    text = linkLabel,
+                    color = if (state.linkConnected) p.ink else p.ink3,
+                    style = Mc02TextStyles.metricCompact.copy(fontSize = 10.5.sp),
+                    maxLines = 1,
+                    softWrap = false,
+                    overflow = TextOverflow.Ellipsis
+                )
+
+                VerticalStatusStripBadge(
+                    label = stateShort,
+                    tone = stateTone
+                )
             }
 
             PadLaunchCell(onClick = onOpenVirtualPad)
@@ -181,7 +191,7 @@ fun SafetyTopBar(
                 onClick = onEmergencyStop,
                 compact = compact,
                 modifier = Modifier
-                    .widthIn(min = 72.dp)
+                    .widthIn(min = 74.dp)
                     .height(if (compact) 36.dp else 40.dp)
             )
         }
@@ -218,21 +228,22 @@ private fun PadLaunchCell(onClick: () -> Unit, modifier: Modifier = Modifier) {
     val haptics = LocalHapticFeedback.current
     Box(
         modifier = modifier
-            .heightIn(min = 40.dp)
-            .background(p.surface)
-            .border(1.dp, p.matrixLine)
+            .heightIn(min = 38.dp)
+            .clip(Mc02ShapeTokens.PillActionShape)
+            .background(p.surfaceRaised, Mc02ShapeTokens.PillActionShape)
+            .border(1.dp, p.matrixStrong, Mc02ShapeTokens.PillActionShape)
             .semantics { contentDescription = "虚拟手柄 PAD" }
             .clickable(role = Role.Button) {
                 Mc02Haptics.tap(context, view, haptics)
                 onClick()
             }
-            .padding(horizontal = 12.dp),
+            .padding(horizontal = 13.dp),
         contentAlignment = Alignment.Center
     ) {
         Text(
             text = "手柄",
             color = p.ink,
-            style = Mc02TextStyles.labelUi.copy(fontSize = 12.5.sp),
+            style = Mc02TextStyles.labelUi.copy(fontSize = 12.sp),
             maxLines = 1,
             softWrap = false
         )
@@ -264,7 +275,8 @@ fun EmergencyStopKey(
 
     Box(
         modifier = modifier
-            .background(if (flashActive) p.ink else p.danger)
+            .clip(Mc02ShapeTokens.ChamferBadgeShape)
+            .background(if (flashActive) p.ink else p.danger, Mc02ShapeTokens.ChamferBadgeShape)
             .clickable(
                 interactionSource = interactionSource,
                 indication = null,

@@ -49,12 +49,16 @@ import com.mc02.balance.ui.canvas.MIN_POSE_ZOOM
 import com.mc02.balance.ui.canvas.Pose3dScene
 import com.mc02.balance.ui.canvas.PoseDrawCache
 import com.mc02.balance.ui.canvas.rememberPoseDrawCache
+import com.mc02.balance.ui.components.ChamferStageContainer
+import com.mc02.balance.ui.components.HardwareOledCard
 import com.mc02.balance.ui.components.HipDifferentialGuardBar
 import com.mc02.balance.ui.components.MatrixCell
+import com.mc02.balance.ui.components.MicroAccentKind
 import com.mc02.balance.ui.components.ModuleIndexBand
 import com.mc02.balance.ui.components.Panel
 import com.mc02.balance.ui.components.SecondaryKey
 import com.mc02.balance.ui.components.SegmentedKeyChip
+import com.mc02.balance.ui.components.SegmentedMatrixBar
 import com.mc02.balance.ui.components.StatusBlock
 import com.mc02.balance.ui.components.exposedMatrix
 import com.mc02.balance.ui.shell.LocalMc02WidthClass
@@ -87,7 +91,8 @@ fun Pose3dAndLegsScreen(state: BalanceUiState) {
         ModuleIndexBand(
             index = "03",
             title = "姿态与轮腿",
-            tag = "50HZ QUATERNION PFD // O-A-C-E-F-Q-K-W"
+            tag = "50HZ QUATERNION PFD // O-A-C-E-F-Q-K-W",
+            microAccent = MicroAccentKind.ORBITAL_SPRING
         )
 
         if (widthClass == Mc02WidthClass.COMPACT) {
@@ -167,6 +172,7 @@ private fun PosePfdPanel(
     cache: PoseDrawCache,
     modifier: Modifier = Modifier
 ) {
+    val p = Mc02Theme.palette
     val t = state.telemetry
     val ext = state.telemetryExt
     var showCad by remember { mutableStateOf(true) }
@@ -183,26 +189,52 @@ private fun PosePfdPanel(
         tag = source,
         modifier = modifier
     ) {
-        Pose3dScene(
-            cad = showCad,
-            frameMs = if (state.linkConnected && !state.isTelemetryStale) state.lastTelemetryEpochMs else 0L,
-            telemetry = t,
-            leftPose = state.leftLegPose,
-            rightPose = state.rightLegPose,
-            camAzimuthDeg = camAzimuthDeg,
-            camElevationDeg = camElevationDeg,
-            zoom = camZoom,
-            onAzimuthChange = onAzimuthChange,
-            onElevationChange = onElevationChange,
-            onZoomChange = onZoomChange,
-            cache = cache,
-            gimbalYawRad = ext.gimbalYawRad,
-            gimbalPitchRad = ext.gimbalPitchRad,
-            modifier = Modifier
-                .fillMaxWidth()
-                .aspectRatio(1.45f)
-                .heightIn(min = 220.dp)
-        )
+        ChamferStageContainer(
+            watermarkText = if (t.isArmed) "RL-RUN" else "POSE 3D",
+            contentPadding = 6.dp
+        ) {
+            Pose3dScene(
+                cad = showCad,
+                frameMs = if (state.linkConnected && !state.isTelemetryStale) state.lastTelemetryEpochMs else 0L,
+                telemetry = t,
+                leftPose = state.leftLegPose,
+                rightPose = state.rightLegPose,
+                camAzimuthDeg = camAzimuthDeg,
+                camElevationDeg = camElevationDeg,
+                zoom = camZoom,
+                onAzimuthChange = onAzimuthChange,
+                onElevationChange = onElevationChange,
+                onZoomChange = onZoomChange,
+                cache = cache,
+                gimbalYawRad = ext.gimbalYawRad,
+                gimbalPitchRad = ext.gimbalPitchRad,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .aspectRatio(1.45f)
+                    .heightIn(min = 220.dp)
+            )
+        }
+
+        // Pin 2 OLED attitude & virtual leg length 3-row matrix strip
+        val maxTiltDeg = maxOf(abs(t.rollDeg), abs(t.pitchDeg))
+        val tiltFrac = (maxTiltDeg / 45f).coerceIn(0f, 1f)
+        HardwareOledCard(
+            dotTitle = "POSE 3D",
+            leftMeta = "R %+.1f° · P %+.1f°".format(t.rollDeg, t.pitchDeg),
+            rightMeta = "L0 %.2f / %.2f M".format(state.leftLegPose.virtualLengthM, state.rightLegPose.virtualLengthM),
+            accentColor = if (maxTiltDeg >= 30f) p.danger else if (maxTiltDeg >= 20f) p.amber else p.spot
+        ) {
+            SegmentedMatrixBar(
+                fraction = tiltFrac,
+                columns = 28,
+                rows = 3,
+                activeColor = Color.White,
+                warnFraction = 0.45f,
+                dangerFraction = 0.72f,
+                onOledSurface = true,
+                barHeight = 14.dp
+            )
+        }
 
         // Quick-view camera SegmentedKeyChip strip (ISO / 侧视 / 正视 / 俯视 / 复位)
         val isIso = abs(camAzimuthDeg - DEFAULT_POSE_AZ_DEG) < 2f && abs(camElevationDeg - DEFAULT_POSE_EL_DEG) < 2f

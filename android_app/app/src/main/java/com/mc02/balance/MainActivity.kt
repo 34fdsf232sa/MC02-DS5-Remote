@@ -34,8 +34,8 @@ class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge(
-            statusBarStyle = SystemBarStyle.dark(0xFF0A0C10.toInt()),
-            navigationBarStyle = SystemBarStyle.dark(0xFF0A0C10.toInt())
+            statusBarStyle = SystemBarStyle.dark(0xFF121316.toInt()),
+            navigationBarStyle = SystemBarStyle.dark(0xFF050505.toInt())
         )
         setContent {
             val themeMode by viewModel.themeMode.collectAsState()
@@ -44,18 +44,18 @@ class MainActivity : ComponentActivity() {
             LaunchedEffect(themeMode) {
                 if (themeMode == Mc02ThemeMode.VOID) {
                     enableEdgeToEdge(
-                        statusBarStyle = SystemBarStyle.dark(0xFF0A0C10.toInt()),
-                        navigationBarStyle = SystemBarStyle.dark(0xFF0A0C10.toInt())
+                        statusBarStyle = SystemBarStyle.dark(0xFF121316.toInt()),
+                        navigationBarStyle = SystemBarStyle.dark(0xFF050505.toInt())
                     )
                 } else {
                     enableEdgeToEdge(
                         statusBarStyle = SystemBarStyle.light(
                             0xFFFFFFFF.toInt(),
-                            0xFFEAECEF.toInt()
+                            0xFFEFF1F5.toInt()
                         ),
                         navigationBarStyle = SystemBarStyle.light(
                             0xFFFFFFFF.toInt(),
-                            0xFFEAECEF.toInt()
+                            0xFFEFF1F5.toInt()
                         )
                     )
                 }
@@ -104,6 +104,7 @@ private fun Mc02CompanionApp(viewModel: BalanceViewModel, themeMode: Mc02ThemeMo
 
     Mc02AdaptiveScaffold(
         topBarStateFlow = viewModel.topBarState,
+        orbitHeaderStatusFlow = viewModel.orbitHeaderStatus,
         currentTab = safeTab,
         onSelectTab = viewModel::selectTab,
         onEmergencyStop = viewModel::triggerEmergencyStop,

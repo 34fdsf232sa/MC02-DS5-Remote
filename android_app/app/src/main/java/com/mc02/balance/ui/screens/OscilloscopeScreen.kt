@@ -52,12 +52,15 @@ import com.mc02.balance.ui.canvas.ScopeTraceSpec
 import com.mc02.balance.ui.canvas.scopeTraceColor
 import com.mc02.balance.ui.canvas.scopeTraceDashIntervals
 import com.mc02.balance.ui.canvas.scopeValue
+import com.mc02.balance.ui.components.HardwareOledCard
 import com.mc02.balance.ui.components.Mc02Haptics
+import com.mc02.balance.ui.components.MicroAccentKind
 import com.mc02.balance.ui.components.ModuleIndexBand
 import com.mc02.balance.ui.components.Panel
 import com.mc02.balance.ui.components.PrimaryKey
 import com.mc02.balance.ui.components.SecondaryKey
 import com.mc02.balance.ui.components.SegmentedKeyChip
+import com.mc02.balance.ui.components.SegmentedMatrixBar
 import com.mc02.balance.ui.components.StatusBlock
 import com.mc02.balance.ui.components.ToggleKey
 import com.mc02.balance.ui.components.exposedMatrix
@@ -117,7 +120,8 @@ fun OscilloscopeScreen(
         ModuleIndexBand(
             index = "04",
             title = "多通道示波器",
-            tag = "实时预览 · 25 Hz"
+            tag = "实时预览 · 25 Hz",
+            microAccent = MicroAccentKind.WAVE_TICKS
         )
 
         Panel(
@@ -308,26 +312,23 @@ private fun SampleBufferBar(
     fillColor: Color
 ) {
     val p = Mc02Theme.palette
-    val segments = 24
-    val lit = ceil((sampleCount.toFloat() / maxSamples.coerceAtLeast(1)) * segments)
-        .toInt()
-        .coerceIn(0, segments)
-
-    Canvas(
-        modifier = Modifier
-            .fillMaxWidth()
-            .height(6.dp)
+    val frac = (sampleCount.toFloat() / maxSamples.coerceAtLeast(1)).coerceIn(0f, 1f)
+    HardwareOledCard(
+        dotTitle = "SCOPE",
+        leftMeta = "BUFFER %03d / %d".format(sampleCount, maxSamples),
+        rightMeta = "%.0f%%".format(frac * 100f),
+        accentColor = fillColor
     ) {
-        val gap = 2.dp.toPx()
-        val cellW = ((size.width - gap * (segments - 1)) / segments).coerceAtLeast(1f)
-        for (i in 0 until segments) {
-            val x = i * (cellW + gap)
-            drawRect(
-                color = if (i < lit) fillColor else p.matrixFaint,
-                topLeft = Offset(x, 0f),
-                size = Size(cellW, size.height)
-            )
-        }
+        SegmentedMatrixBar(
+            fraction = frac,
+            columns = 28,
+            rows = 3,
+            activeColor = if (fillColor == p.magenta) p.magenta else p.spot,
+            warnFraction = 1.05f,
+            dangerFraction = 1.1f,
+            onOledSurface = true,
+            barHeight = 16.dp
+        )
     }
 }
 

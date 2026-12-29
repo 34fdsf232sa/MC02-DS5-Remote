@@ -18,6 +18,7 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
@@ -30,6 +31,7 @@ import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.drawBehind
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
@@ -52,6 +54,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import com.mc02.balance.ui.theme.Mc02Dimens
+import com.mc02.balance.ui.theme.Mc02ShapeTokens
 import com.mc02.balance.ui.theme.Mc02TextStyles
 import com.mc02.balance.ui.theme.Mc02Theme
 import kotlinx.coroutines.delay
@@ -118,6 +121,7 @@ private fun KeyBody(
             Box(
                 modifier = Modifier
                     .size(8.dp)
+                    .clip(CircleShape)
                     .background(if (enabled) ledColor else p.ink3)
             )
         }
@@ -169,19 +173,28 @@ fun PrimaryKey(
     val context = LocalContext.current
     val view = LocalView.current
     val haptics = LocalHapticFeedback.current
-    val bg = if (enabled) p.knockout else p.surfaceRaised
-    val fg = if (enabled) p.onKnockout else p.ink3
-    val border = if (enabled) p.matrixStrong else p.matrixLine
+    val bg = when {
+        !enabled -> p.surfaceRaised
+        ledColor == p.mint || ledColor == p.spot -> p.spot
+        else -> p.knockout
+    }
+    val fg = when {
+        !enabled -> p.ink3
+        ledColor == p.mint || ledColor == p.spot -> p.spotInk
+        else -> p.onKnockout
+    }
+    val border = if (enabled) bg else p.matrixLine
     val interactionSource = remember { MutableInteractionSource() }
 
     Box(
         modifier = modifier
             .heightIn(min = minHeight)
-            .background(bg)
-            .border(1.dp, border)
+            .clip(Mc02ShapeTokens.PillActionShape)
+            .background(bg, Mc02ShapeTokens.PillActionShape)
+            .border(1.dp, border, Mc02ShapeTokens.PillActionShape)
             .clickable(
                 interactionSource = interactionSource,
-                indication = PressInvertIndication(p.cobalt),
+                indication = PressInvertIndication(p.spot),
                 enabled = enabled,
                 role = Role.Button,
                 onClick = {
@@ -189,7 +202,7 @@ fun PrimaryKey(
                     onClick()
                 }
             )
-            .padding(horizontal = 12.dp, vertical = 8.dp),
+            .padding(horizontal = 16.dp, vertical = 9.dp),
         contentAlignment = Alignment.Center
     ) {
         KeyBody(
@@ -197,7 +210,7 @@ fun PrimaryKey(
             sublabel = sublabel,
             textColor = fg,
             sublabelColor = fg.copy(alpha = 0.72f),
-            ledColor = ledColor,
+            ledColor = if (bg == p.spot) p.spotInk else ledColor,
             enabled = enabled,
             trailing = trailing
         )
@@ -224,14 +237,15 @@ fun SecondaryKey(
     val view = LocalView.current
     val haptics = LocalHapticFeedback.current
     val fg = if (enabled) (accent ?: p.ink) else p.ink3
-    val border = if (enabled) (accent ?: p.matrixLine) else p.matrixLine
+    val border = if (enabled) (accent ?: p.matrixStrong) else p.matrixLine
     val interactionSource = remember { MutableInteractionSource() }
 
     Box(
         modifier = modifier
             .heightIn(min = minHeight)
-            .background(if (enabled) p.surface else p.surfaceRaised)
-            .border(1.dp, border)
+            .clip(Mc02ShapeTokens.PillActionShape)
+            .background(if (enabled) p.surfaceRaised else p.surface, Mc02ShapeTokens.PillActionShape)
+            .border(1.dp, border, Mc02ShapeTokens.PillActionShape)
             .clickable(
                 interactionSource = interactionSource,
                 indication = PressInvertIndication(p.ink),
@@ -242,7 +256,7 @@ fun SecondaryKey(
                     onClick()
                 }
             )
-            .padding(horizontal = 10.dp, vertical = 8.dp),
+            .padding(horizontal = 14.dp, vertical = 8.dp),
         contentAlignment = Alignment.Center
     ) {
         KeyBody(
@@ -280,8 +294,9 @@ fun DangerKey(
     Box(
         modifier = modifier
             .heightIn(min = minHeight)
-            .background(bg)
-            .border(1.dp, if (enabled) p.danger else p.matrixLine)
+            .clip(Mc02ShapeTokens.PillActionShape)
+            .background(bg, Mc02ShapeTokens.PillActionShape)
+            .border(1.dp, if (enabled) p.danger else p.matrixLine, Mc02ShapeTokens.PillActionShape)
             .clickable(
                 interactionSource = interactionSource,
                 indication = PressInvertIndication(Color.Black),
@@ -292,7 +307,7 @@ fun DangerKey(
                     onClick()
                 }
             )
-            .padding(horizontal = 12.dp, vertical = 8.dp),
+            .padding(horizontal = 16.dp, vertical = 8.dp),
         contentAlignment = Alignment.Center
     ) {
         KeyBody(
@@ -355,8 +370,9 @@ fun ToggleKey(
     Box(
         modifier = modifier
             .heightIn(min = minHeight)
-            .background(bg)
-            .border(1.dp, border)
+            .clip(Mc02ShapeTokens.KeyChipShape)
+            .background(bg, Mc02ShapeTokens.KeyChipShape)
+            .border(1.dp, border, Mc02ShapeTokens.KeyChipShape)
             .clickable(
                 interactionSource = interactionSource,
                 indication = PressInvertIndication(p.ink),
@@ -367,7 +383,7 @@ fun ToggleKey(
                     onCheckedChange(!checked)
                 }
             )
-            .padding(horizontal = 10.dp, vertical = 6.dp),
+            .padding(horizontal = 12.dp, vertical = 6.dp),
         contentAlignment = Alignment.Center
     ) {
         KeyBody(
@@ -406,7 +422,7 @@ fun HoldToConfirmKey(
     val latestOnConfirm by rememberUpdatedState(onConfirm)
     val latestEnabled by rememberUpdatedState(enabled)
     val safeDuration = durationMs.coerceAtLeast(200)
-    val barColor = fillColor ?: p.cobalt
+    val barColor = fillColor ?: p.spot
 
     var holding by remember { mutableStateOf(false) }
     var progress by remember { mutableFloatStateOf(0f) }
@@ -452,8 +468,9 @@ fun HoldToConfirmKey(
     Box(
         modifier = modifier
             .heightIn(min = minHeight)
-            .background(if (enabled) p.surfaceRaised else p.surface)
-            .border(1.dp, if (enabled) (if (holding) barColor else p.matrixStrong) else p.matrixLine)
+            .clip(Mc02ShapeTokens.OledSubCardShape)
+            .background(if (enabled) p.surfaceRaised else p.surface, Mc02ShapeTokens.OledSubCardShape)
+            .border(1.dp, if (enabled) (if (holding) barColor else p.matrixStrong) else p.matrixLine, Mc02ShapeTokens.OledSubCardShape)
             .semantics(mergeDescendants = true) {
                 role = Role.Button
                 if (enabled) {

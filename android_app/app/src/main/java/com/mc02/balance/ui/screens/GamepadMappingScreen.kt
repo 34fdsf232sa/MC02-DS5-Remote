@@ -77,6 +77,7 @@ import com.mc02.balance.ui.components.InstrumentViewport
 import com.mc02.balance.ui.components.InterlockStrip
 import com.mc02.balance.ui.components.MatrixCell
 import com.mc02.balance.ui.components.Mc02Haptics
+import com.mc02.balance.ui.components.MicroAccentKind
 import com.mc02.balance.ui.components.ModuleIndexBand
 import com.mc02.balance.ui.components.Panel
 import com.mc02.balance.ui.components.PressInvertIndication
@@ -311,7 +312,8 @@ fun GamepadMappingScreen(
         ModuleIndexBand(
             index = "02",
             title = "手柄映射与预设",
-            tag = "DS5 KEYMAP // 6-AXIS // 12-ACTION // 0x04"
+            tag = "DS5 KEYMAP // 6-AXIS // 12-ACTION // 0x04",
+            microAccent = MicroAccentKind.DOT_ARRAY
         )
 
         if (widthClass == Mc02WidthClass.COMPACT) {
