@@ -1,0 +1,601 @@
+import struct
+import sys
+import unittest
+from dataclasses import replace
+from pathlib import Path
+
+PC_CONSOLE_DIR = Path(__file__).resolve().parents[1]
+if str(PC_CONSOLE_DIR) not in sys.path:
+    sys.path.insert(0, str(PC_CONSOLE_DIR))
+
+from mc02_console import keymap as km
+from mc02_console import protocol as proto
+
+
+class ProtocolAndKeymapTest(unittest.TestCase):
+    def test_app_hello_and_cmd_encoding_crc(self):
+        hello = proto.encode_app_hello(seq=5, subscribe_telemetry=True)
+        self.assertEqual(len(hello), proto.SIZE_APP_HELLO)
+        decoded_hello = proto.decode_app_hello(hello)
+        self.assertIsNotNone(decoded_hello)
+        self.assertEqual(decoded_hello["seq"], 5)
+        self.assertEqual(decoded_hello["client_caps"], 0x01)
+
+        cmd = proto.encode_app_command(
+            seq=19,
+            cmd_id=proto.ACT_SET_TELEOP_LIMITS,
+            arg_u8=1,
+            arg_i16=(2, 4, 1, -1),
+            arg_f32=(0.45, 1.8, 0.03),
+        )
+        self.assertEqual(len(cmd), proto.SIZE_APP_CMD_UP)
+        decoded_cmd = proto.decode_app_command(cmd)
+        self.assertIsNotNone(decoded_cmd)
+        self.assertEqual(decoded_cmd["seq"], 19)
+        self.assertEqual(decoded_cmd["cmd_id"], proto.ACT_SET_TELEOP_LIMITS)
+        self.assertEqual(decoded_cmd["arg_i16"], [2, 4, 1, -1])
+        self.assertAlmostEqual(decoded_cmd["arg_f32"][0], 0.45, places=5)
+
+    def test_stream_parser_chunked_resync_with_fake_prefix(self):
+        tlm = proto.TelemetryFrame(
+            seq=42,
+            uptime_ms=88000,
+            rl_mode=2,
+            rl_fault=0,
+            status_flags=proto.TLM_STATUS_ARMED | proto.TLM_STATUS_IMU_ONLINE,
+            torque_scale_pct=65,
+            loop_hz=500,
+            infer_last_us=58,
+            infer_max_us=74,
+            motor_online_mask=0x3F,
+            max_motor_temp_c=36,
+            ds5_battery=200,
+            link_meta=1,
+        )
+        tlm_bytes = proto.encode_telemetry(tlm)
+        self.assertEqual(len(tlm_bytes), proto.SIZE_TELEMETRY_DOWN)
+
+        ack_bytes = proto.encode_ack(
+            proto.AckFrame(seq=9, cmd_id=proto.ACT_RUN_BENCHMARK, status=proto.ACK_OK, result_i16=(52, 58, 71, 100))
+        )
+        self.assertEqual(len(ack_bytes), proto.SIZE_ACK_DOWN)
+
+        fake_prefix = bytes([0x99, proto.SOF0, proto.SOF1, proto.MSG_ACK_DOWN, 0x11])
+        stream = fake_prefix + tlm_bytes + ack_bytes
+
+        parser = proto.StreamFrameParser()
+        decoded = []
+        for off in range(0, len(stream), 20):
+            decoded.extend(parser.feed(stream[off : off + 20]))
+
+        self.assertEqual(len(decoded), 2)
+        self.assertIsInstance(decoded[0], proto.TelemetryFrame)
+        self.assertEqual(decoded[0].seq, 42)
+        self.assertEqual(decoded[0].loop_hz, 500)
+        self.assertEqual(decoded[0].infer_last_us, 58)
+        self.assertTrue(decoded[0].is_armed)
+
+        self.assertIsInstance(decoded[1], proto.AckFrame)
+        self.assertEqual(decoded[1].seq, 9)
+        self.assertEqual(decoded[1].result_i16[1], 58)
+
+    def test_telemetry_ext_full_96b_roundtrip(self):
+        ext = proto.TelemetryExtFrame(
+            seq=171,
+            uptime_ms=0x12345678,
+            dq_hip_rad_s=(-1.25, 2.34, -0.512, 0.89),
+            q_hip_target_rad=(0.425, -0.225, 0.41, -0.24),
+            hip_temp_c=(35, 38, 36, 41),
+            wheel_temp_c=(31, 33),
+            hip_fault_state=(0, 1, 0, 2),
+            gimbal_yaw_rad=-0.314,
+            gimbal_pitch_rad=0.157,
+            gimbal_dyaw_rad_s=1.2,
+            gimbal_dpitch_rad_s=-0.85,
+            gimbal_tau_nm=(-1.45, 2.20),
+            head_imu_rpy_deg=(-12.34, 5.67, -89.01),
+            rl_action=(-1.0, 0.5, -0.25, 1.0, 0.0, -0.75),
+            l0_m=(0.362, 0.358),
+            v_est_mps=-0.45,
+            stagger_mm=-6.5,
+            battery_v=24.15,
+            bus_current_a=-3.25,
+            handoff_dwell_ms=280,
+            standup_mode=proto.STANDUP_MODE_LEGACY_DIRECT,
+            standup_phase=proto.STANDUP_PHASE_BLEND,
+            chassis_mode=proto.CHASSIS_MODE_CROUCH,
+            blend_weight_pct=75,
+            guard_flags=(
+                proto.GUARD_PITCH_OK
+                | proto.GUARD_ROLL_OK
+                | proto.GUARD_STAGGER_OK
+                | proto.GUARD_HIP_DIFF_TRIPPED
+                | proto.GUARD_GIMBAL_HOLD_ACTIVE
+            ),
+            active_keymap_id=3,
+            active_keymap_hash=0x8E6C,
+        )
+        raw = proto.encode_telemetry_ext(ext)
+        self.assertEqual(len(raw), proto.SIZE_TELEMETRY_EXT_DOWN)
+
+        parser = proto.StreamFrameParser()
+        decoded = []
+        for off in range(0, len(raw), 19):
+            decoded.extend(parser.feed(raw[off : off + 19]))
+        self.assertEqual(len(decoded), 1)
+        self.assertEqual(parser.crc_errors, 0)
+        d = decoded[0]
+        self.assertIsInstance(d, proto.TelemetryExtFrame)
+        self.assertEqual(d.seq, 171)
+        self.assertEqual(d.uptime_ms, 0x12345678)
+        self.assertAlmostEqual(d.battery_v, 24.15, places=3)
+        self.assertAlmostEqual(d.bus_current_a, -3.25, places=2)
+        self.assertAlmostEqual(d.stagger_mm, -6.5, places=1)
+        self.assertTrue(d.is_pitch_gate_ok)
+        self.assertTrue(d.is_hip_diff_guard_tripped)
+        self.assertTrue(d.is_gimbal_hold_active)
+        self.assertEqual(d.active_keymap_hash, 0x8E6C)
+
+    def test_five_team_presets_match_pico_firmware_hashes_and_crcs(self):
+        expected_hashes = [0x15F3, 0x9918, 0xE54E, 0x8E6C, 0x01F8]
+        expected_down_crcs = [0xD623, 0x36DD, 0x4171, 0x1888, 0x8FC7]
+
+        for idx, preset in enumerate(km.TEAM_PRESETS):
+            fw_preset = replace(preset, persist_to_flash=False, deadman_latch_mode=False)
+            self.assertEqual(fw_preset.compute_hash(), expected_hashes[idx])
+            down = fw_preset.encode_wire_frame(proto.MSG_KEYMAP_CFG_DOWN, seq=0)
+            self.assertEqual(len(down), 64)
+            down_crc = struct.unpack_from("<H", down, 62)[0]
+            self.assertEqual(down_crc, expected_down_crcs[idx])
+
+            roundtrip = km.GamepadProfile.from_wire_frame(down, km.TEAM_PRESETS)
+            self.assertIsNotNone(roundtrip)
+            self.assertEqual(roundtrip.id, preset.id)
+            self.assertFalse(roundtrip.persist_to_flash)
+
+    def test_keymap_conflict_detection_and_json_roundtrip(self):
+        base = km.MC02_DEFAULT
+        unbound_dm = replace(base, action_masks=(0,) + base.action_masks[1:])
+        self.assertTrue(any(c.severity == "ERROR" for c in unbound_dm.detect_conflicts()))
+
+        overlap = replace(
+            base,
+            action_masks=(proto.BTN_L1, proto.BTN_L1 | proto.BTN_OPTIONS) + base.action_masks[2:],
+        )
+        self.assertTrue(any(c.severity == "ERROR" for c in overlap.detect_conflicts()))
+
+        raw_json = km.YUELU_RM.to_json()
+        import json
+
+        parsed = km.GamepadProfile.from_dict(json.loads(raw_json))
+        self.assertEqual(parsed.compute_hash(), km.YUELU_RM.compute_hash())
+
+    def test_v63_contract_ids_standup_model_faults_and_ack_details(self):
+        self.assertEqual(proto.ACT_PICO_ENTER_BOOTSEL, 0x23)
+        self.assertEqual(proto.PICO_BOOTSEL_MAGIC, 0xB0)
+        self.assertEqual(proto.ACT_PICO_GET_KEYMAP, 0x24)
+
+        self.assertEqual(len(proto.STANDUP_MODES), 5)
+        self.assertEqual(proto.STANDUP_MODE_MAX, 4)
+        self.assertEqual([m[0] for m in proto.STANDUP_MODES], [0, 1, 2, 3, 4])
+        self.assertEqual(proto.standup_mode_code(0), "rl_unified_headless")
+        self.assertEqual(proto.standup_mode_code(1), "lqr_headless")
+        self.assertEqual(proto.standup_mode_code(2), "rl_unified_full")
+        self.assertEqual(proto.standup_mode_code(3), "lqr_to_rl_full")
+        self.assertEqual(proto.standup_mode_code(4), "legacy_direct")
+
+        # 0x09 bitmask decoding & precedence (legacy_direct overrides lqr_route)
+        self.assertEqual(proto.resolve_standup_from_0x09(0x00), (0, 0, 0))
+        self.assertEqual(proto.resolve_standup_from_0x09(0x01), (1, 0, 2))
+        self.assertEqual(proto.resolve_standup_from_0x09(0x04), (0, 0, 1))
+        self.assertEqual(proto.resolve_standup_from_0x09(0x07), (1, 1, 3))
+        self.assertEqual(proto.resolve_standup_from_0x09(0x08), (0, 0, 4))
+        self.assertEqual(proto.resolve_standup_from_0x09(0x0D), (1, 0, 4))
+        self.assertEqual(proto.resolve_standup_from_0x09(0x0F), (1, 1, 4))
+
+        # RlFault 7 & 8
+        self.assertIn("StandupTimeout", proto.rl_fault_name(7))
+        self.assertIn("CanTxFailed", proto.rl_fault_name(8))
+
+        # 0x0C / 0x0D detail_u32 decoding on ACK_ERR_SENSOR_OFFLINE
+        ack_imu = proto.AckFrame(
+            seq=1,
+            cmd_id=proto.ACT_ARM_TELEOP,
+            status=proto.ACK_ERR_SENSOR_OFFLINE,
+            detail_u32=proto.ACK_DETAIL_IMU_OFFLINE,
+        ).to_dict()
+        self.assertIn("0x100", ack_imu["detail_message"])
+        self.assertIn("IMU", ack_imu["detail_message"])
+
+        ack_stop = proto.AckFrame(
+            seq=2,
+            cmd_id=proto.ACT_TIMED_RUN,
+            status=proto.ACK_ERR_SENSOR_OFFLINE,
+            detail_u32=proto.ACK_DETAIL_STOP_INCOMPLETE,
+        ).to_dict()
+        self.assertIn("0x200", ack_stop["detail_message"])
+        self.assertIn("StopIncomplete", ack_stop["detail_message"])
+
+        # OK ACK result summaries for 0x0F and 0x09
+        ack_0f = proto.AckFrame(
+            seq=3,
+            cmd_id=proto.ACT_SET_STANDUP_MODE,
+            status=proto.ACK_OK,
+            result_i16=(3, 1, 0, 0),
+        ).to_dict()
+        self.assertIn("lqr_to_rl_full", ack_0f["detail_message"])
+        self.assertIn("kFullVehicle", ack_0f["detail_message"])
+
+        ack_09 = proto.AckFrame(
+            seq=4,
+            cmd_id=proto.ACT_SET_MODEL_AND_MIT,
+            status=proto.ACK_OK,
+            result_i16=(1, 1, 4, 0),
+        ).to_dict()
+        self.assertIn("PureTorque", ack_09["detail_message"])
+        self.assertIn("legacy_direct", ack_09["detail_message"])
+
+    def test_round1_ground_profiles_and_screening(self):
+        self.assertEqual(len(proto.GROUND_PROFILES), 6)
+        by_id = {p["id"]: p for p in proto.GROUND_PROFILES}
+        self.assertEqual([p["id"] for p in proto.GROUND_PROFILES], ["p0", "p1", "p2", "p3", "p4", "p5"])
+        self.assertEqual(by_id["p0"]["name"], "dry6")
+        self.assertAlmostEqual(by_id["p1"]["torque_scale"], 0.35)
+        self.assertAlmostEqual(by_id["p2"]["start_up_z"], 0.940)
+        self.assertEqual(by_id["p3"]["duration_s"], 8)
+        self.assertAlmostEqual(by_id["p4"]["wheel_limit_nm"], 4.1633)
+        self.assertEqual(by_id["p5"]["standup_mode"], proto.STANDUP_MODE_LQR_HEADLESS)
+
+        # Clean frame -> PASS overall (wpm_sag NA when offline)
+        clean_tlm = proto.TelemetryFrame(
+            loop_hz=500,
+            infer_last_us=61,
+            infer_max_us=85,
+            roll_deg=2.0,
+            pitch_deg=-3.5,
+            q_hip_rad=(0.42, -0.22, 0.43, -0.23),
+            max_motor_temp_c=38,
+        )
+        res_ok = proto.evaluate_screening(clean_tlm, wpm_status=None)
+        self.assertEqual(res_ok["overall"], "PASS")
+        self.assertEqual(res_ok["checks"]["wpm_sag"]["status"], "NA")
+
+        # Warning band: infer=1600, q=0.785, sag=8.0%
+        warn_tlm = proto.TelemetryFrame(
+            loop_hz=500,
+            infer_last_us=1600,
+            infer_max_us=1650,
+            roll_deg=1.0,
+            pitch_deg=2.0,
+            q_hip_rad=(0.785, -0.20, 0.78, -0.20),
+            max_motor_temp_c=40,
+        )
+        res_warn = proto.evaluate_screening(warn_tlm, wpm_status={"max_sag_pct": 8.0})
+        self.assertEqual(res_warn["overall"], "WARN")
+        self.assertEqual(res_warn["checks"]["infer"]["status"], "WARN")
+        self.assertEqual(res_warn["checks"]["hip_q"]["status"], "WARN")
+        self.assertEqual(res_warn["checks"]["wpm_sag"]["status"], "WARN")
+
+        # Hard failure: tilt 15 deg, sym 0.12 rad, temp 52 C, sag 11.2%
+        fail_tlm = proto.TelemetryFrame(
+            loop_hz=450,
+            infer_last_us=2100,
+            infer_max_us=2200,
+            roll_deg=15.0,
+            pitch_deg=1.0,
+            q_hip_rad=(0.60, -0.57, 0.48, -0.20),
+            max_motor_temp_c=52,
+        )
+        res_fail = proto.evaluate_screening(fail_tlm, wpm_status={"max_sag_pct": 11.2})
+        self.assertEqual(res_fail["overall"], "FAIL")
+        for key in ("loop", "infer", "tilt", "pair_diff", "lr_sym", "temp", "wpm_sag"):
+            self.assertEqual(res_fail["checks"][key]["status"], "FAIL")
+
+    def test_v63_constants_and_0x17_preflight_exact_wire_vectors(self):
+        self.assertEqual(proto.ACT_ZERO_HIPS_FLOOR, 0x12)
+        self.assertEqual(proto.ACT_READ_HIP_DIAG, 0x13)
+        self.assertEqual(proto.ACT_ZERO_HIPS_MEASURED, 0x14)
+        self.assertEqual(proto.ACT_CLEAR_HIP_ERROR, 0x15)
+        self.assertEqual(proto.ACT_SET_IDLE_HIP_POLL, 0x16)
+        self.assertEqual(proto.ACT_STAND_PREFLIGHT, 0x17)
+        self.assertEqual(proto.STAND_PREFLIGHT_V1_P2, 0x5102)
+        self.assertEqual(proto.ZERO_FLOOR_OP_CHECK, 0)
+        self.assertEqual(proto.ZERO_FLOOR_OP_COMMIT, 1)
+        self.assertEqual(proto.ZERO_FLOOR_OP_SHOW, 2)
+        self.assertEqual(proto.FIRMWARE_SYNC_TAG, "v6.3 vNext · 289eb3a · v3b best")
+        self.assertEqual(proto.ACK_DETAIL_HIP_ONLINE_HEALTHY, 0x1501)
+        ack_1501 = proto.AckFrame(
+            seq=80,
+            cmd_id=proto.ACT_CLEAR_HIP_ERROR,
+            status=proto.ACK_ERR_UNSUPPORTED,
+            detail_u32=0x1501,
+        ).to_dict()
+        self.assertIn(
+            "target hip is online and healthy; MCU refused MIT 0xFB clear",
+            ack_1501["detail_message"],
+        )
+        self.assertIn("0x1501", ack_1501["detail_message"])
+        self.assertIn("FDCAN1", proto.BUS_FDCAN1_SUMMARY)
+        self.assertIn("FDCAN2", proto.BUS_FDCAN2_SUMMARY)
+
+        # Exact C++/Kotlin cross-language byte vectors
+        vec1 = proto.encode_stand_preflight(seq=0x2A, nonce=0x12345678)
+        self.assertEqual(vec1.hex(), "a55a022a17017856341200000000000000000000000000000000a4fe")
+        vec2 = proto.encode_stand_preflight(seq=0x2B, nonce=0xFFFEFFFF)
+        self.assertEqual(vec2.hex(), "a55a022b1701fffffeff00000000000000000000000000000000c7b8")
+
+        for bad_nonce in (0, -1, 0x100000000, True):
+            with self.assertRaises(ValueError):
+                proto.encode_stand_preflight(seq=1, nonce=bad_nonce)
+
+        # 0x17 ACK decode + reserved_u32 roundtrip + unsigned config_version reconstruction
+        raw_ok = proto.encode_ack(
+            proto.AckFrame(
+                seq=0x2B,
+                cmd_id=proto.ACT_STAND_PREFLIGHT,
+                status=proto.ACK_OK,
+                result_i16=(0, proto.STAND_PREFLIGHT_V1_P2, -1, -32768),
+                detail_u32=0xFFFEFFFF,
+                reserved_u32=0,
+            )
+        )
+        decoded_ok = proto.decode_ack(raw_ok)
+        self.assertIsNotNone(decoded_ok)
+        self.assertEqual(decoded_ok.reserved_u32, 0)
+        parsed_ok = proto.parse_stand_preflight_ack(decoded_ok, expected_nonce=0xFFFEFFFF)
+        self.assertTrue(parsed_ok["passed"])
+        self.assertTrue(parsed_ok["schema_ok"])
+        self.assertEqual(parsed_ok["config_version"], 0x8000FFFF)
+
+        # Reject malformed reserved_u32 / wrong nonce / fault code 10 (START_FOLD)
+        bad_rsv = proto.decode_ack(
+            proto.encode_ack(
+                proto.AckFrame(
+                    seq=0x2B,
+                    cmd_id=proto.ACT_STAND_PREFLIGHT,
+                    status=proto.ACK_OK,
+                    result_i16=(0, proto.STAND_PREFLIGHT_V1_P2, 1, 0),
+                    detail_u32=0xFFFEFFFF,
+                    reserved_u32=1,
+                )
+            )
+        )
+        parsed_bad_rsv = proto.parse_stand_preflight_ack(bad_rsv, expected_nonce=0xFFFEFFFF)
+        self.assertFalse(parsed_bad_rsv["passed"])
+        self.assertFalse(parsed_bad_rsv["schema_ok"])
+        self.assertIsNone(parsed_bad_rsv["config_version"])
+
+        bad_nonce_ack = proto.AckFrame(
+            seq=0x2B,
+            cmd_id=proto.ACT_STAND_PREFLIGHT,
+            status=proto.ACK_OK,
+            result_i16=(0, proto.STAND_PREFLIGHT_V1_P2, 1, 0),
+            detail_u32=0x12345678,
+            reserved_u32=0,
+        )
+        self.assertFalse(proto.parse_stand_preflight_ack(bad_nonce_ack, expected_nonce=0xFFFEFFFF)["passed"])
+
+        fold_fault_ack = proto.AckFrame(
+            seq=0x2C,
+            cmd_id=proto.ACT_STAND_PREFLIGHT,
+            status=proto.ACK_ERR_NOT_STATIONARY,
+            result_i16=(10, proto.STAND_PREFLIGHT_V1_P2, 5, 2),
+            detail_u32=0x01020304,
+            reserved_u32=0,
+        )
+        parsed_fault = proto.parse_stand_preflight_ack(fold_fault_ack, expected_nonce=0x01020304)
+        self.assertFalse(parsed_fault["passed"])
+        self.assertTrue(parsed_fault["schema_ok"])
+        self.assertEqual(parsed_fault["config_version"], 0x00020005)
+        self.assertIn("START_FOLD", parsed_fault["fault_message"])
+        self.assertIn("START_FOLD", fold_fault_ack.to_dict()["detail_message"])
+
+    def test_v63_diag_and_measured_zero_encoders(self):
+        # 0x14
+        for op in range(4):
+            raw = proto.encode_zero_hips_measured(seq=10 + op, op=op)
+            dec = proto.decode_app_command(raw)
+            self.assertEqual(dec["cmd_id"], proto.ACT_ZERO_HIPS_MEASURED)
+            self.assertEqual(dec["arg_u8"], op)
+            self.assertEqual(dec["arg_i16"], [0, 0, 0, 0])
+            self.assertEqual(dec["arg_f32"], [0.0, 0.0, 0.0])
+        with self.assertRaises(ValueError):
+            proto.encode_zero_hips_measured(seq=1, op=4)
+
+        # 0x13
+        raw13 = proto.encode_read_hip_diag(seq=20, subcode=3)
+        dec13 = proto.decode_app_command(raw13)
+        self.assertEqual(dec13["cmd_id"], proto.ACT_READ_HIP_DIAG)
+        self.assertEqual(dec13["arg_u8"], 3)
+        self.assertEqual(dec13["arg_i16"], [0, 0, 0, 0])
+        with self.assertRaises(ValueError):
+            proto.encode_read_hip_diag(seq=20, subcode=256)
+
+        # 0x15
+        for idx in (0, 1, 2, 3, 0xFF):
+            raw15 = proto.encode_clear_hip_error(seq=30, hip_index=idx)
+            dec15 = proto.decode_app_command(raw15)
+            self.assertEqual(dec15["cmd_id"], proto.ACT_CLEAR_HIP_ERROR)
+            self.assertEqual(dec15["arg_u8"], idx)
+            self.assertEqual(dec15["arg_i16"], [0, 0, 0, 0])
+        with self.assertRaises(ValueError):
+            proto.encode_clear_hip_error(seq=30, hip_index=4)
+
+        # 0x16
+        raw16 = proto.encode_set_idle_hip_poll(seq=40, mask=0x0F, duration_ms=5000, interval_ms=200)
+        dec16 = proto.decode_app_command(raw16)
+        self.assertEqual(dec16["cmd_id"], proto.ACT_SET_IDLE_HIP_POLL)
+        self.assertEqual(dec16["arg_u8"], 0x0F)
+        self.assertEqual(dec16["arg_i16"], [5000, 200, 0, 0])
+        self.assertEqual(dec16["arg_f32"], [0.0, 0.0, 0.0])
+        with self.assertRaises(ValueError):
+            proto.encode_set_idle_hip_poll(seq=40, mask=0x10, duration_ms=1000, interval_ms=100)
+        with self.assertRaises(ValueError):
+            proto.encode_set_idle_hip_poll(seq=40, mask=0x01, duration_ms=40000, interval_ms=100)
+
+    def test_vnext_0x05_cli_tx_0x18_0x19_0x25_and_0x12_retired(self):
+        # Frame sizes & reserved blocks
+        self.assertEqual(proto.MSG_CLI_TX_UP, 0x05)
+        self.assertEqual(proto.SIZE_CLI_TX_UP, 64)
+        self.assertEqual(proto.EXPECTED_FRAME_SIZES[proto.MSG_CLI_TX_UP], 64)
+        self.assertEqual(proto.DEFAULT_PICO_CLI_TCP_PORT, 2323)
+        self.assertEqual(proto.RESERVED_UPLINK_MSG_RANGE, (0x06, 0x07))
+        self.assertEqual(proto.MSG_TELEMETRY_GIMBAL_RESERVED, 0x88)
+        self.assertEqual(proto.MSG_PICO_DIAG_RESERVED, 0x89)
+        self.assertEqual(proto.RESERVED_GIMBAL_CMD_RANGE, (0x30, 0x3F))
+
+        # 0x12 retired
+        self.assertIn(proto.ACT_ZERO_HIPS_FLOOR, proto.RETIRED_ACT_IDS)
+        self.assertIn("已退役", proto.cmd_name(proto.ACT_ZERO_HIPS_FLOOR))
+        self.assertIn("HZC1", proto.cmd_name(proto.ACT_ZERO_HIPS_FLOOR))
+
+        # 0x05 CLI TX encode/decode + zero padding + seq wrapping
+        raw_tx = proto.encode_cli_tx_chunk(seq=0xFE, payload=b"rl status\r\n")
+        self.assertEqual(len(raw_tx), 64)
+        self.assertEqual(raw_tx[2], proto.MSG_CLI_TX_UP)
+        self.assertEqual(raw_tx[4], len(b"rl status\r\n"))
+        self.assertEqual(raw_tx[5 + len(b"rl status\r\n") : 62], b"\x00" * (57 - len(b"rl status\r\n")))
+        dec_tx = proto.decode_cli_tx_chunk(raw_tx)
+        self.assertIsNotNone(dec_tx)
+        self.assertEqual(dec_tx.seq, 0xFE)
+        self.assertEqual(dec_tx.data, b"rl status\r\n")
+        with self.assertRaises(ValueError):
+            proto.encode_cli_tx_chunk(seq=1, payload=b"x" * 58)
+        chunks = proto.encode_cli_tx_text("a" * 70, seq_start=255, append_newline=True)
+        self.assertEqual(len(chunks), 2)
+        self.assertEqual(chunks[0][0], 255)
+        self.assertEqual(chunks[1][0], 0)
+        self.assertEqual(
+            proto.decode_cli_tx_chunk(chunks[0][1]).data + proto.decode_cli_tx_chunk(chunks[1][1]).data,
+            b"a" * 70 + b"\r\n",
+        )
+
+        # 0x18 SET_SAFE_PROFILE: strict zero bytes [6..25] + ACK parser (raw limits)
+        for pidx in range(6):
+            raw18 = proto.encode_set_safe_profile(seq=50 + pidx, profile_idx=pidx)
+            self.assertEqual(len(raw18), 28)
+            self.assertEqual(raw18[4], 0x18)
+            self.assertEqual(raw18[5], pidx)
+            self.assertEqual(raw18[6:26], b"\x00" * 20)
+        for bad_idx in (-1, 6, True):
+            with self.assertRaises(ValueError):
+                proto.encode_set_safe_profile(seq=1, profile_idx=bad_idx)
+        ack18 = proto.AckFrame(
+            seq=53,
+            cmd_id=proto.ACT_SET_SAFE_PROFILE,
+            status=proto.ACK_OK,
+            result_i16=(3, 0, 1550, 380),
+            detail_u32=0x20261218,
+            reserved_u32=1400 | (2000 << 16),
+        )
+        p18 = proto.parse_safe_profile_ack(ack18)
+        self.assertTrue(p18["ok"])
+        self.assertEqual(p18["profile_id"], "p3")
+        self.assertAlmostEqual(p18["hw_hip_limit_nm"], 15.5, places=2)
+        self.assertAlmostEqual(p18["hw_wheel_limit_nm"], 3.8, places=2)
+        self.assertEqual(p18["config_version"], 0x20261218)
+        self.assertAlmostEqual(p18["start_tilt_deg"], 14.0, places=2)
+        self.assertAlmostEqual(p18["run_tilt_deg"], 20.0, places=2)
+        self.assertIn("profile=p3", ack18.to_dict()["detail_message"])
+
+        # 0x19 SET_BUZZER_CFG: strict zero bytes + op 0..3 validation
+        for op in (0, 1, 2):
+            raw19 = proto.encode_set_buzzer_cfg(seq=60 + op, op=op)
+            self.assertEqual(raw19[4], 0x19)
+            self.assertEqual(raw19[5], op)
+            self.assertEqual(raw19[6:26], b"\x00" * 20)
+        with self.assertRaises(ValueError):
+            proto.encode_set_buzzer_cfg(seq=60, op=1, tone_id=2)
+        raw19t = proto.encode_set_buzzer_cfg(seq=63, op=3, tone_id=15)
+        self.assertEqual(raw19t[5], 3)
+        self.assertEqual(struct.unpack_from("<h", raw19t, 6)[0], 15)
+        self.assertEqual(raw19t[8:26], b"\x00" * 18)
+        for bad_op, bad_tone in ((4, 0), (-1, 0), (3, 16), (3, -1), (3, True)):
+            with self.assertRaises(ValueError):
+                proto.encode_set_buzzer_cfg(seq=63, op=bad_op, tone_id=bad_tone)
+        ack19 = proto.AckFrame(seq=63, cmd_id=proto.ACT_SET_BUZZER_CFG, status=proto.ACK_OK, result_i16=(0, 1, 15, 1))
+        p19 = proto.parse_buzzer_cfg_ack(ack19)
+        self.assertTrue(p19["ok"])
+        self.assertFalse(p19["muted"])
+        self.assertTrue(p19["playing"])
+        self.assertEqual(p19["last_tone_id"], 15)
+        self.assertEqual(p19["tier_label"], "NPWM")
+        self.assertIn("NPWM", ack19.to_dict()["detail_message"])
+
+        # 0x25 PICO_GET_VERSION: bytes [5..25] strictly zero + capability flags
+        raw25 = proto.encode_pico_get_version(seq=70)
+        self.assertEqual(raw25[4], 0x25)
+        self.assertEqual(raw25[5:26], b"\x00" * 21)
+        caps = (
+            proto.PICO_CAP_CLI_0X05
+            | proto.PICO_CAP_PROFILE_0X18
+            | proto.PICO_CAP_SWD_STAGE
+            | proto.PICO_CAP_SELF_OTA
+        )
+        ack25 = proto.AckFrame(
+            seq=70,
+            cmd_id=proto.ACT_PICO_GET_VERSION,
+            status=proto.ACK_OK,
+            result_i16=(3, 3, 1, 2),
+            detail_u32=0x0ABCDEF1,
+            reserved_u32=caps,
+        )
+        p25 = proto.parse_pico_version_ack(ack25)
+        self.assertTrue(p25["ok"])
+        self.assertEqual(p25["version"], "3.3.1")
+        self.assertEqual(p25["proto_ver"], 2)
+        self.assertEqual(p25["git_short_hash"], "0abcdef1")
+        self.assertEqual(p25["capabilities"], ["CLI_0x05", "PROFILE_0x18", "SWD_STAGE", "SELF_OTA"])
+        self.assertIn("v3.3.1", ack25.to_dict()["detail_message"])
+
+    def test_0x14_measured_zero_detail_and_sector7_reserved_bits(self):
+        self.assertEqual(proto.ZERO_MEASURED_NS_HIP_MOVING, 1 << 0)
+        self.assertEqual(proto.ZERO_MEASURED_NS_SAMPLE_SKEW, 1 << 1)
+        self.assertEqual(proto.ZERO_MEASURED_NS_GYRO_MOVING, 1 << 2)
+        self.assertEqual(proto.ZERO_MEASURED_NS_IMU_TILT_Z, 1 << 3)
+        self.assertEqual(proto.ZERO_MEASURED_NS_IMU_TILT_XY, 1 << 4)
+        self.assertEqual(proto.ZERO_MEASURED_OFFLINE_IMU, 0x10)
+        self.assertEqual(proto.ZERO_MEASURED_RSV_FLASH_OK, 1 << 0)
+        self.assertEqual(proto.ZERO_MEASURED_RSV_FLASH_ERR, 1 << 1)
+
+        ack_ns = proto.AckFrame(
+            seq=1,
+            cmd_id=proto.ACT_ZERO_HIPS_MEASURED,
+            status=proto.ACK_ERR_NOT_STATIONARY,
+            detail_u32=0x1F,
+        ).to_dict()
+        for name in ("hip_moving", "sample_skew", "gyro_moving", "imu_tilt_z", "imu_tilt_xy"):
+            self.assertIn(name, ack_ns["detail_message"])
+
+        ack_off = proto.AckFrame(
+            seq=2,
+            cmd_id=proto.ACT_ZERO_HIPS_MEASURED,
+            status=proto.ACK_ERR_SENSOR_OFFLINE,
+            detail_u32=0x11,
+        ).to_dict()
+        self.assertIn("0x11", ack_off["detail_message"])
+        self.assertIn("LF", ack_off["detail_message"])
+        self.assertIn("IMU", ack_off["detail_message"])
+
+        ack_ok_s7 = proto.AckFrame(
+            seq=3,
+            cmd_id=proto.ACT_ZERO_HIPS_MEASURED,
+            status=proto.ACK_OK,
+            result_i16=(724, 1188, 724, 1188),
+            reserved_u32=proto.ZERO_MEASURED_RSV_FLASH_OK,
+        ).to_dict()
+        self.assertIn("724/1188/724/1188 mrad", ack_ok_s7["detail_message"])
+        self.assertIn("Sector 7 Flash persisted OK", ack_ok_s7["detail_message"])
+
+        ack_ok_err = proto.AckFrame(
+            seq=4,
+            cmd_id=proto.ACT_ZERO_HIPS_MEASURED,
+            status=proto.ACK_OK,
+            result_i16=(724, 1188, 724, 1188),
+            reserved_u32=proto.ZERO_MEASURED_RSV_FLASH_ERR,
+        ).to_dict()
+        self.assertIn("Sector 7 Flash write error (RAM updated)", ack_ok_err["detail_message"])
+
+
+if __name__ == "__main__":
+    unittest.main()

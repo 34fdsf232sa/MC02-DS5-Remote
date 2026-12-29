@@ -1,0 +1,1339 @@
+/* UI View Builders & Targeted DOM Updaters for LabConsole v4 (ORBIT TERMINAL × LOSEVA.PRO) */
+"use strict";
+
+(function (global) {
+  const FONT_5X7 = {
+    A: ["01110", "10001", "10001", "11111", "10001", "10001", "10001"],
+    B: ["11110", "10001", "10001", "11110", "10001", "10001", "11110"],
+    C: ["01110", "10001", "10000", "10000", "10000", "10001", "01110"],
+    D: ["11110", "10001", "10001", "10001", "10001", "10001", "11110"],
+    E: ["11111", "10000", "10000", "11110", "10000", "10000", "11111"],
+    F: ["11111", "10000", "10000", "11110", "10000", "10000", "10000"],
+    G: ["01110", "10001", "10000", "10111", "10001", "10001", "01110"],
+    H: ["10001", "10001", "10001", "11111", "10001", "10001", "10001"],
+    I: ["01110", "00100", "00100", "00100", "00100", "00100", "01110"],
+    J: ["00111", "00010", "00010", "00010", "10010", "10010", "01100"],
+    K: ["10001", "10010", "10100", "11000", "10100", "10010", "10001"],
+    L: ["10000", "10000", "10000", "10000", "10000", "10000", "11111"],
+    M: ["10001", "11011", "10101", "10101", "10001", "10001", "10001"],
+    N: ["10001", "11001", "10101", "10011", "10001", "10001", "10001"],
+    O: ["01110", "10001", "10001", "10001", "10001", "10001", "01110"],
+    P: ["11110", "10001", "10001", "11110", "10000", "10000", "10000"],
+    Q: ["01110", "10001", "10001", "10001", "10101", "10010", "01101"],
+    R: ["11110", "10001", "10001", "11110", "10100", "10010", "10001"],
+    S: ["01111", "10000", "10000", "01110", "00001", "00001", "11110"],
+    T: ["11111", "00100", "00100", "00100", "00100", "00100", "00100"],
+    U: ["10001", "10001", "10001", "10001", "10001", "10001", "01110"],
+    V: ["10001", "10001", "10001", "10001", "10001", "01010", "00100"],
+    W: ["10001", "10001", "10001", "10101", "10101", "11011", "10001"],
+    X: ["10001", "10001", "01010", "00100", "01010", "10001", "10001"],
+    Y: ["10001", "10001", "01010", "00100", "00100", "00100", "00100"],
+    Z: ["11111", "00001", "00010", "00100", "01000", "10000", "11111"],
+    "0": ["01110", "10011", "10101", "10101", "11001", "10001", "01110"],
+    "1": ["00100", "01100", "00100", "00100", "00100", "00100", "01110"],
+    "2": ["01110", "10001", "00001", "00110", "01000", "10000", "11111"],
+    "3": ["11110", "00001", "00001", "01110", "00001", "00001", "11110"],
+    "4": ["00010", "00110", "01010", "10010", "11111", "00010", "00010"],
+    "5": ["11111", "10000", "10000", "11110", "00001", "00001", "11110"],
+    "6": ["01110", "10000", "10000", "11110", "10001", "10001", "01110"],
+    "7": ["11111", "00001", "00010", "00100", "01000", "01000", "01000"],
+    "8": ["01110", "10001", "10001", "01110", "10001", "10001", "01110"],
+    "9": ["01110", "10001", "10001", "01111", "00001", "00001", "01110"],
+    "-": ["00000", "00000", "00000", "11111", "00000", "00000", "00000"],
+    "/": ["00001", "00010", "00010", "00100", "01000", "01000", "10000"],
+    ".": ["00000", "00000", "00000", "00000", "00000", "01100", "01100"],
+    ":": ["00000", "01100", "01100", "00000", "01100", "01100", "00000"],
+    "+": ["00000", "00100", "00100", "11111", "00100", "00100", "00000"],
+    "!": ["00100", "00100", "00100", "00100", "00100", "00000", "00100"],
+    " ": ["000", "000", "000", "000", "000", "000", "000"],
+  };
+
+  function dotTextSvg(text, opts = {}) {
+    const clean = String(text || "").toUpperCase();
+    const pitch = Number(opts.pitch || 4.0);
+    const r = Number(opts.r || 1.38);
+    let xOff = 0;
+    let dots = "";
+    for (const ch of clean) {
+      const glyph = FONT_5X7[ch] || FONT_5X7[" "];
+      const cols = glyph[0].length;
+      for (let row = 0; row < 7; row++) {
+        const line = glyph[row];
+        for (let col = 0; col < cols; col++) {
+          if (line[col] === "1") {
+            const cx = (xOff + col * pitch + r).toFixed(1);
+            const cy = (row * pitch + r).toFixed(1);
+            dots += `<circle cx="${cx}" cy="${cy}" r="${r}"/>`;
+          }
+        }
+      }
+      xOff += (cols + 1.35) * pitch;
+    }
+    const vbW = Math.max(8, Math.ceil(xOff));
+    const vbH = Math.ceil(7 * pitch);
+    const cls = `dot-heading${opts.spot ? " spot" : ""}`;
+    return `<svg class="${cls}" viewBox="0 0 ${vbW} ${vbH}" fill="currentColor" role="img" aria-label="${esc(clean)}">${dots}</svg>`;
+  }
+
+  const SVG_ICONS = {
+    globeWire(mode = "offline") {
+      const dash = mode === "demo" ? ' stroke-dasharray="3 2.5"' : "";
+      const pulse = mode === "live"
+        ? '<circle cx="14" cy="14" r="2.2" fill="currentColor" stroke="none"/>'
+        : "";
+      return `<svg width="24" height="24" viewBox="0 0 28 28" fill="none" stroke="currentColor" stroke-width="1.3"${dash}><circle cx="14" cy="14" r="11"/><ellipse cx="14" cy="14" rx="5.5" ry="11"/><line x1="3" y1="14" x2="25" y2="14"/><path d="M5.2 8.2 Q14 11.2 22.8 8.2"/><path d="M5.2 19.8 Q14 16.8 22.8 19.8"/>${pulse}</svg>`;
+    },
+    dotArrowBlock() {
+      return '<svg width="26" height="26" viewBox="0 0 46 46" fill="currentColor"><circle cx="4" cy="4" r="2.2"/><circle cx="12" cy="4" r="2.2"/><circle cx="20" cy="4" r="2.2"/><circle cx="28" cy="4" r="2.2"/><circle cx="36" cy="4" r="2.2"/><circle cx="4" cy="12" r="2.2"/><circle cx="12" cy="12" r="2.2"/><circle cx="20" cy="12" r="2.2"/><circle cx="4" cy="20" r="2.2"/><circle cx="12" cy="20" r="2.2"/><circle cx="4" cy="28" r="2.2"/><circle cx="4" cy="36" r="2.2"/><path d="M26 26 L40 26 L40 40 M40 26 L23 43" stroke="currentColor" stroke-width="2.8" fill="none"/></svg>';
+    },
+    radarDome() {
+      return '<svg width="36" height="22" viewBox="0 0 44 24" fill="none" stroke="currentColor" stroke-width="1.35"><path d="M4 22 A18 18 0 0 1 40 22 Z"/><path d="M10 22 A12 12 0 0 1 34 22"/><line x1="22" y1="22" x2="22" y2="4"/><line x1="22" y1="22" x2="9" y2="9"/><line x1="22" y1="22" x2="35" y2="9"/></svg>';
+    },
+    orbitTarget() {
+      return '<svg width="24" height="24" viewBox="0 0 32 32" fill="none" stroke="currentColor" stroke-width="1.35"><circle cx="16" cy="16" r="12"/><circle cx="16" cy="16" r="4.2" fill="currentColor" stroke="none"/><circle cx="24.5" cy="24.5" r="1.8" fill="currentColor" stroke="none"/><line x1="2" y1="16" x2="6" y2="16"/><line x1="26" y1="16" x2="30" y2="16"/></svg>';
+    },
+    coilSpring() {
+      return '<svg width="30" height="20" viewBox="0 0 36 24" fill="none" stroke="currentColor" stroke-width="1.3"><ellipse cx="10" cy="12" rx="5.5" ry="8.5" transform="rotate(-18 10 12)"/><ellipse cx="15.5" cy="12" rx="5.5" ry="8.5" transform="rotate(-18 15.5 12)"/><ellipse cx="21" cy="12" rx="5.5" ry="8.5" transform="rotate(-18 21 12)"/><ellipse cx="26.5" cy="12" rx="5.5" ry="8.5" transform="rotate(-18 26.5 12)"/></svg>';
+    },
+    checkerStrip() {
+      return '<svg width="44" height="12" viewBox="0 0 80 20" fill="currentColor"><rect x="0" y="0" width="10" height="10"/><rect x="20" y="0" width="10" height="10"/><rect x="40" y="0" width="10" height="10"/><rect x="60" y="0" width="10" height="10"/><rect x="10" y="10" width="10" height="10"/><rect x="30" y="10" width="10" height="10"/><rect x="50" y="10" width="10" height="10"/><rect x="70" y="10" width="10" height="10"/></svg>';
+    },
+    dotArray(rows = 3, cols = 12) {
+      let out = "";
+      for (let r = 0; r < rows; r++) {
+        for (let c = 0; c < cols; c++) {
+          out += `<circle cx="${3 + c * 6.5}" cy="${3 + r * 6}" r="1.45"/>`;
+        }
+      }
+      return `<svg width="${Math.ceil(cols * 6.5)}" height="${rows * 6}" viewBox="0 0 ${Math.ceil(cols * 6.5)} ${rows * 6}" fill="currentColor">${out}</svg>`;
+    },
+    renderVBadge(label, tone = "") {
+      const cls = tone ? `status-vbadge ${tone}` : "status-vbadge";
+      return `<span class="${cls}">${esc(label)}</span>`;
+    },
+  };
+
+  function computeOrbitStatus(st) {
+    const status = (st && st.status) || {};
+    const tlm = st && st.tlm;
+    const ext = st && st.ext;
+    const online = Boolean(status.link_connected);
+    const stale = Boolean(status.is_stale);
+    const recActive = Boolean(status.recorder && status.recorder.active);
+    const mode = String(status.link_mode || "");
+    const linkState = !online ? "offline" : (mode === "demo" ? "demo" : "live");
+    const sm = ext && typeof ext.standup_mode === "number" ? ext.standup_mode : (st ? st.uiStandupMode : 0);
+    const isLqr = sm === 1 || sm === 3;
+
+    let ghostText = "STANDBY";
+    let badgeText = "UNIT 04";
+    let badgeTone = "";
+
+    if (tlm && tlm.rl_fault) {
+      ghostText = "FAULT";
+      badgeText = "FAULT";
+      badgeTone = "fail";
+    } else if (!online) {
+      ghostText = "NO LINK";
+      badgeText = "OFFLINE";
+      badgeTone = "offline";
+    } else if (stale) {
+      ghostText = "STALE";
+      badgeText = "STALE";
+      badgeTone = "warn";
+    } else if (recActive) {
+      ghostText = "REC 148";
+      badgeText = "REC";
+      badgeTone = "fail";
+    } else if (tlm && tlm.is_hw_enabled) {
+      ghostText = isLqr ? "LQR 04" : "RL-RUN";
+      badgeText = isLqr ? "LQR 04" : "RL RUN";
+      badgeTone = "";
+    } else if (tlm && tlm.is_armed) {
+      ghostText = "ARMED 04";
+      badgeText = "ARMED";
+      badgeTone = "warn";
+    }
+
+    return { ghostText, badgeText, badgeTone, linkState };
+  }
+
+  function renderMatrixBar(id, opts = {}) {
+    const cols = Number(opts.cols || 36);
+    const cells = [];
+    for (let i = 0; i < cols; i++) {
+      cells.push('<span class="seg-col"><span class="seg-cell"></span><span class="seg-cell"></span><span class="seg-cell"></span></span>');
+    }
+    const head = (opts.labelLeft || opts.labelRightId || opts.labelRight)
+      ? `<div class="seg-head"><span>${esc(opts.labelLeft || "")}</span><output${opts.labelRightId ? ` id="${esc(opts.labelRightId)}"` : ""}>${esc(opts.labelRight || "--")}</output></div>`
+      : "";
+    const ticks = Array.isArray(opts.ticks) && opts.ticks.length
+      ? `<div class="seg-ticks">${opts.ticks.map((t) => `<span>${esc(t)}</span>`).join("")}</div>`
+      : "";
+    return `<div class="seg-wrap">${head}<div id="${esc(id)}" class="seg-matrix" data-cols="${cols}">${cells.join("")}</div>${ticks}</div>`;
+  }
+
+  function updateMatrixBar(elOrId, frac, opts = {}) {
+    const el = typeof elOrId === "string" ? document.getElementById(elOrId) : elOrId;
+    if (!el || !el.children) return;
+    const cols = el.children.length;
+    if (!cols) return;
+    const clamped = Number.isFinite(frac) ? Math.max(0, Math.min(1, frac)) : 0;
+    const litCount = Math.round(clamped * cols);
+    const warnAt = typeof opts.warnFrac === "number" ? Math.floor(opts.warnFrac * cols) : cols + 1;
+    const dangerAt = typeof opts.dangerFrac === "number" ? Math.floor(opts.dangerFrac * cols) : cols + 1;
+    const peakCol = (typeof opts.peakFrac === "number" && opts.peakFrac > 0)
+      ? Math.min(cols - 1, Math.max(0, Math.round(Math.min(1, opts.peakFrac) * cols) - 1))
+      : -1;
+    const useSpot = Boolean(opts.spot);
+
+    for (let i = 0; i < cols; i++) {
+      let cls = "seg-col";
+      if (i < litCount) {
+        if (i >= dangerAt) cls += " danger";
+        else if (i >= warnAt) cls += " warn";
+        else if (useSpot) cls += " spot";
+        else cls += " lit";
+      } else if (i === peakCol) {
+        cls += " peak";
+      }
+      if (el.children[i].className !== cls) {
+        el.children[i].className = cls;
+      }
+    }
+  }
+
+  function esc(s) {
+    return String(s ?? "")
+      .replace(/&/g, "&amp;")
+      .replace(/</g, "&lt;")
+      .replace(/>/g, "&gt;")
+      .replace(/"/g, "&quot;");
+  }
+
+  function fmtBytes(b) {
+    const n = Number(b || 0);
+    if (n < 1024) return `${n} B`;
+    if (n < 1048576) return `${(n / 1024).toFixed(1)} KB`;
+    if (n < 1073741824) return `${(n / 1048576).toFixed(2)} MB`;
+    return `${(n / 1073741824).toFixed(2)} GB`;
+  }
+
+  function fmtClockMs(ms) {
+    const total = Math.max(0, Math.floor((ms || 0) / 1000));
+    const h = String(Math.floor(total / 3600)).padStart(2, "0");
+    const m = String(Math.floor((total % 3600) / 60)).padStart(2, "0");
+    const s = String(total % 60).padStart(2, "0");
+    return `${h}:${m}:${s}`;
+  }
+
+  function panel(idx, title, tag, body, full = false, opts = {}) {
+    const dotHtml = opts.dotTitle ? dotTextSvg(opts.dotTitle, { spot: Boolean(opts.spotTitle) }) : "";
+    const ghostHtml = opts.ghost ? `<div class="panel-ghost" aria-hidden="true">${esc(opts.ghost)}</div>` : "";
+    const cls = `panel${full ? " full" : ""}${opts.oledAccent ? " oled-accent" : ""}`;
+    return `<article class="${cls}">
+      ${ghostHtml}
+      <header><output class="idx">${String(idx).padStart(2, "0")}</output><div class="panel-head-titles">${dotHtml}<h3>${esc(title)}</h3></div><code>${esc(tag)}</code></header>
+      <section>${body}</section>
+    </article>`;
+  }
+
+  function bandHtml(idx, title, tag, rightHtml = "", st = null, extraGlyph = "") {
+    const orbit = computeOrbitStatus(st);
+    return `<div id="band">
+      <div class="band-idx">${String(idx).padStart(2, "0")}</div>
+      <div class="band-meta">
+        <div class="band-title-row"><span class="band-dot-o" aria-hidden="true"></span><h2>${esc(title)}</h2></div>
+        <code>${esc(tag)}</code>
+      </div>
+      <div class="band-right">
+        ${rightHtml}
+        <div class="micro-cluster" aria-hidden="true">
+          ${extraGlyph ? `<span class="micro-glyph">${extraGlyph}</span>` : ""}
+          <span id="band-globe" class="micro-globe ${orbit.linkState}">${SVG_ICONS.globeWire(orbit.linkState)}</span>
+          <span class="micro-glyph">${SVG_ICONS.dotArrowBlock()}</span>
+          <span id="band-vbadge" class="status-vbadge${orbit.badgeTone ? ` ${orbit.badgeTone}` : ""}">${esc(orbit.badgeText)}</span>
+        </div>
+      </div>
+    </div>`;
+  }
+
+  // ---- 01 LINK ----
+  function renderLinkTab(st) {
+    const status = st.status || {};
+    const mode = st.uiLinkMode || (status.link_mode === "disconnected" ? "udp" : status.link_mode) || "udp";
+    const connected = Boolean(status.link_connected);
+    const activeMode = status.link_mode || "disconnected";
+    const pyserialOk = Boolean(status.pyserial_available);
+
+    let modeForm = "";
+    if (mode === "udp") {
+      modeForm = `<div class="grid-2">
+        <label class="stack"><small>PICO 2 W HOST IP</small><input type="text" id="inp-pico-host" value="${esc(st.picoHostInput)}"></label>
+        <label class="stack"><small>UDP PORT</small><input type="number" id="inp-pico-port" value="${esc(st.picoPortInput)}" min="1" max="65535"></label>
+      </div>
+      <p>Pico 2 W SoftAP 預設熱點 <code>MC02-RL-XXXX</code>，密碼 <code>mc02balance</code>，閘道 <code>192.168.4.1:14550</code>。</p>`;
+    } else if (mode === "demo") {
+      const scen = st.demoScenario || "nominal";
+      modeForm = `<div class="stack">
+        <small>OFFLINE PHYSICS SCENARIO // 50HZ</small>
+        <div class="grid-2">
+          <button type="button" data-act="demo-scen:nominal" aria-pressed="${scen === "nominal"}">NOMINAL STAND</button>
+          <button type="button" data-act="demo-scen:step" aria-pressed="${scen === "step"}">STEP DISTURBANCE</button>
+          <button type="button" data-act="demo-scen:limit" aria-pressed="${scen === "limit"}">JOINT LIMIT TEST</button>
+          <button type="button" data-act="demo-scen:v63_mcu" aria-pressed="${scen === "v63_mcu"}">v6.3 MCU (0x82 ONLY)</button>
+        </div>
+      </div>`;
+    } else {
+      const opts = (st.serialPorts || []).map((p) =>
+        `<option value="${esc(p.device)}" ${p.device === st.serialPortInput ? "selected" : ""}>${esc(p.device)} ${p.description ? "- " + esc(p.description) : ""}</option>`
+      ).join("");
+      modeForm = `<div class="stack">
+        ${pyserialOk
+          ? `<span class="badge">PYSERIAL READY</span>`
+          : `<span class="badge warn">未安裝 pyserial (可選依賴)</span><p>UDP 與 Demo 模式無需安裝任何套件；若需有線 USB-UART 調試，請執行 <code>pip install pyserial</code>。</p>`}
+        <div class="row">
+          <select id="inp-serial-port" aria-label="串口裝置">${opts || '<option value="">-- 未偵測到串口裝置 --</option>'}</select>
+          <button type="button" data-act="refresh-serial" style="flex:0 0 110px">重新掃描</button>
+        </div>
+        <label class="stack"><small>BAUDRATE</small><input type="number" id="inp-serial-baud" value="${esc(st.serialBaudInput || 921600)}"></label>
+      </div>`;
+    }
+
+    const transportBody = `
+      <div class="group">
+        <button type="button" data-act="link-mode:udp" aria-pressed="${mode === "udp"}">Wi-Fi UDP 14550</button>
+        <button type="button" data-act="link-mode:demo" aria-pressed="${mode === "demo"}">Demo 物理模擬</button>
+        <button type="button" data-act="link-mode:serial" aria-pressed="${mode === "serial"}">USB-UART 串口</button>
+      </div>
+      ${modeForm}
+      <div class="row">
+        <button type="button" data-act="connect-link" class="primary">${activeMode === mode && (connected || mode === "udp") ? "重新連線" : "啟動連線"}</button>
+        <button type="button" data-act="disconnect-link" ${activeMode === "disconnected" ? "disabled" : ""}>斷開連線</button>
+      </div>
+      <div class="well mono" id="link-msg-box">${esc(status.link_message || "待命")}</div>
+    `;
+
+    const healthBody = `
+      <div class="matrix" style="--cols:3">
+        <div><label>遙測速率</label><output id="lk-hz">-- Hz</output></div>
+        <div><label>累計遙測幀</label><output id="lk-rx">0</output></div>
+        <div><label>累計下發指令</label><output id="lk-tx">0</output></div>
+        <div><label>CRC / 幀錯</label><output id="lk-crc">0</output></div>
+        <div><label>CLI 分片/行</label><output id="lk-cli">0 / 0</output></div>
+        <div><label>WS 客戶端</label><output id="lk-ws">1</output></div>
+      </div>
+      <canvas id="link-beat-bar" class="strip"></canvas>
+      ${renderMatrixBar("mb-link-hz", { labelLeft: "TELEMETRY RATE (0..50 HZ)", labelRightId: "mb-link-hz-lbl", ticks: ["0", "25%", "50%", "75%", "50Hz"] })}
+      <div class="between">
+        <span class="badge ${st.ext ? "" : "warn"}" id="lk-ext-badge">${st.ext ? "0x82 + 0x86 FULL" : "0x82 ONLY (v6.3)"}</span>
+        <small id="lk-proto">${esc(status.protocol || "MC02-V4")}</small>
+      </div>
+    `;
+
+    const ds5Body = `
+      <div class="matrix" style="--cols:2">
+        <div><label>藍牙狀態</label><output id="ds5-bt">--</output></div>
+        <div><label>手柄電量</label><output id="ds5-bat">--%</output></div>
+        <div><label>DS5 MAC</label><output id="ds5-mac" style="font-size:13px">--</output></div>
+        <div><label>Pico Uptime / MC02</label><output id="ds5-up" style="font-size:13px">--</output></div>
+      </div>
+      ${renderMatrixBar("mb-ds5-bat", { labelLeft: "DUALSENSE BATTERY", labelRightId: "mb-ds5-bat-lbl" })}
+      <div class="grid-3">
+        <button type="button" data-act="pico-mac-lock:1">鎖定當前 MAC (0x21)</button>
+        <button type="button" data-act="pico-mac-lock:0">解除 MAC 白名單</button>
+        <button type="button" data-act="pico-forget-bt" class="caution-btn">清除藍牙金鑰 (0x22)</button>
+      </div>
+      <div class="well stack">
+        <small>DS5 燈條與雙馬達震動測試 (0x20) / BOOTSEL 刷機 (0x23)</small>
+        <div class="grid-4">
+          <label class="stack"><small>R</small><input type="number" id="led-r" min="0" max="255" value="0"></label>
+          <label class="stack"><small>G</small><input type="number" id="led-g" min="0" max="255" value="200"></label>
+          <label class="stack"><small>B</small><input type="number" id="led-b" min="0" max="255" value="255"></label>
+          <label class="stack"><small>RUMBLE</small><input type="number" id="led-rumble" min="0" max="255" value="120"></label>
+        </div>
+        <div class="row">
+          <button type="button" data-act="pico-led-test">發送燈條與震動測試</button>
+          <button type="button" data-act="pico-bootsel" class="${st.pendingBootsel ? "danger" : "caution-btn"}">${st.pendingBootsel ? "再次點擊確認重啟進 BOOTSEL (0x23/0xB0)" : "進入 BOOTSEL 刷機 (0x23)"}</button>
+          <button type="button" data-act="pico-get-version">查詢 Pico 版本 (0x25)</button>
+        </div>
+        <div class="well mono v63-echo" id="pico-ver-box">${st.picoVersion ? esc(`v${st.picoVersion.version} | proto=${st.picoVersion.proto_ver} | hash=0x${st.picoVersion.git_short_hash} | caps=${(st.picoVersion.capabilities || []).join(", ") || "NONE"} (0x${Number(st.picoVersion.capability_flags || 0).toString(16).toUpperCase()})`) : "尚未查詢 Pico 韌體版本 (0x25)"}</div>
+      </div>
+    `;
+
+    const prefBody = `
+      <div class="stack">
+        <small>介面色板 (LABCONSOLE V3)</small>
+        <div class="group">
+          <button type="button" data-act="theme:0" aria-pressed="${!st.daylight}">VOID LAB (深色)</button>
+          <button type="button" data-act="theme:1" aria-pressed="${st.daylight}">PAPER DAYLIGHT (高對比白底)</button>
+        </div>
+        <small>HUD 重繪更新率</small>
+        <div class="group">
+          <button type="button" data-act="hud:50" aria-pressed="${st.hudHz === 50}">50 Hz (實時)</button>
+          <button type="button" data-act="hud:20" aria-pressed="${st.hudHz === 20}">20 Hz (省電)</button>
+        </div>
+        <div class="row">
+          <button type="button" data-act="toggle-sound" aria-pressed="${st.sound}">按鍵提示音: ${st.sound ? "開" : "關"}</button>
+        </div>
+      </div>
+    `;
+
+    const wpm = st.wpm || status.wpm_pro || {};
+    const wpmEnabled = Boolean(wpm.enabled);
+    const wpmConnected = Boolean(wpm.connected);
+    const wpmDiscovering = Boolean(wpm.discovering);
+    const wpmSample = wpm.sample || {};
+    const fmtW = (v, unit, d = 2) => (v !== null && v !== undefined && Number.isFinite(Number(v))) ? `${Number(v).toFixed(d)} ${unit}` : `-- ${unit}`;
+    const sagTxt = wpm.max_sag_pct != null ? `${Number(wpm.sag_pct ?? wpm.max_sag_pct).toFixed(1)}% (max ${Number(wpm.max_sag_pct).toFixed(1)}%)` : "-- %";
+    const tempsTxt = (wpmSample.board_temp_c != null || wpmSample.chip_temp_c != null)
+      ? `${wpmSample.board_temp_c != null ? Number(wpmSample.board_temp_c).toFixed(1) : "--"} / ${wpmSample.chip_temp_c != null ? Number(wpmSample.chip_temp_c).toFixed(1) : "--"} C`
+      : "-- / -- C";
+    const prot = wpmSample.protect || {};
+    const tripped = ["otp", "ovp", "uvp", "ocp"].filter((k) => prot[k]).map((k) => k.toUpperCase());
+    const iTxt = wpmSample.current_a != null
+      ? `${Number(wpmSample.current_a).toFixed(2)} A${wpm.i_peak_abs_a != null ? ` (|pk| ${Number(wpm.i_peak_abs_a).toFixed(2)})` : ""}`
+      : "-- A";
+    const netExtra = [
+      wpmSample.wifi_ap_ssid ? `SSID:${wpmSample.wifi_ap_ssid}` : "",
+      wpmSample.wifi_ip ? `IP:${wpmSample.wifi_ip}` : "",
+    ].filter(Boolean).join(" | ");
+    const metaTxt = wpmSample.voltage_v != null
+      ? `OUT:${wpmSample.output_on === false ? "OFF" : "ON"} | BYPASS:${wpmSample.protect_bypassed ? "YES" : "NO"} | PROT:${tripped.length ? tripped.join("+") : "OK"} | WiFi:${wpmSample.wifi_mode || "--"}${netExtra ? ` | ${netExtra}` : ""} | meter:${wpmSample.meter_time_ms ?? "--"}ms`
+      : "尚未取得 WPM-PRO 狀態";
+    const wpmBody = `
+      <div class="between">
+        <small>主機側零代理只讀 HTTP GET /api/state (timeout ≤ 4.0s / poll 3.5s，不經 Pico/MCU)</small>
+        <span id="wpm-badge" class="badge ${wpmConnected ? "" : ((wpmEnabled || wpmDiscovering) ? "warn" : "outline")}">${wpmDiscovering ? "SCANNING" : (wpmConnected ? "LIVE" : (wpmEnabled ? (wpm.stale ? "STALE" : "POLLING") : "STOPPED"))}</span>
+      </div>
+      <div class="row" style="flex-wrap:wrap">
+        <label class="stack" style="flex:2"><small>WPM-PRO URL (/api/state)</small><input type="text" id="inp-wpm-url" placeholder="http://192.168.4.1/api/state (或點擊右側自動掃描)" value="${esc(st.wpmUrlInput || wpm.url || "")}"></label>
+        <label class="stack" style="flex:0 0 90px"><small>POLL HZ</small><input type="number" id="inp-wpm-hz" min="0.5" max="10" step="0.5" value="${esc(st.wpmHzInput || wpm.poll_hz || 2)}"></label>
+        <button type="button" data-act="wpm-discover" style="flex:0 0 210px;align-self:end" ${wpmDiscovering ? "disabled" : ""}>${wpmDiscovering ? "掃描中..." : "自動掃描 192.168.4.1 / .100..107"}</button>
+        <button type="button" data-act="wpm-toggle" class="${wpmEnabled ? "danger" : "primary"}" style="flex:0 0 140px;align-self:end">${wpmEnabled ? "停止輪詢" : "啟動輪詢"}</button>
+        <button type="button" data-act="wpm-reset-sag" style="flex:0 0 115px;align-self:end">重置壓降基準</button>
+      </div>
+      <div class="matrix" style="--cols:7">
+        <div><label>Voltage</label><output id="wpm-v">${fmtW(wpmSample.voltage_v, "V", 2)}</output></div>
+        <div><label>Current</label><output id="wpm-i">${esc(iTxt)}</output></div>
+        <div><label>Power</label><output id="wpm-p">${fmtW(wpmSample.power_w, "W", 1)}</output></div>
+        <div><label>Bus Sag (&lt;10%)</label><output id="wpm-sag">${esc(sagTxt)}</output></div>
+        <div><label>Energy</label><output id="wpm-e">${fmtW(wpmSample.energy_mwh, "mWh", 1)}</output></div>
+        <div><label>Charge</label><output id="wpm-q">${fmtW(wpmSample.charge_mah, "mAh", 1)}</output></div>
+        <div><label>Board / Chip °C</label><output id="wpm-temps">${esc(tempsTxt)}</output></div>
+      </div>
+      ${renderMatrixBar("mb-wpm-pwr", { labelLeft: "WPM-PRO POWER LOAD (0..300 W)", labelRightId: "mb-wpm-pwr-lbl", ticks: ["0W", "75W", "150W", "225W", "300W"] })}
+      <div class="well"><small id="wpm-meta" class="mono">${esc(metaTxt)}</small></div>
+      <div class="between"><small id="wpm-err">${esc(wpm.last_error || "待命 (零代理 GET /api/state，AP 192.168.4.1 / STA 192.168.4.100..107)")}</small><small id="wpm-cnt">RX ${wpm.rx_count || 0} / ERR ${wpm.error_count || 0}</small></div>
+    `;
+
+    return bandHtml(1, "無線鏈路與手柄橋接", "TRANSPORT // UDP-14550 // SERIAL // SIM", "", st, SVG_ICONS.dotArray(3, 10))
+      + `<div class="panels">
+        ${panel(1, "傳輸模式選擇", activeMode.toUpperCase(), transportBody, false, { dotTitle: "TRANSPORT" })}
+        ${panel(2, "鏈路健康與統計", "RX // 50HZ", healthBody, false, { dotTitle: "LINK HZ", spotTitle: true })}
+        ${panel(3, "Pico 2 W 與 DualSense", "0x84 // 0x20..0x25", ds5Body, false, { dotTitle: "PICO DS5" })}
+        ${panel(4, "工作站偏好設定", "HUD // THEME", prefBody, false, { dotTitle: "SYSTEM" })}
+        ${panel(5, "WPM-PRO 無線功率計 (選配 / HTTP GET)", "HTTP /api/state", wpmBody, true, { dotTitle: "WPM PWR", ghost: "POWER", oledAccent: true })}
+      </div>`;
+  }
+
+  // ---- 02 INPUT (KEYMAP) ----
+  function renderInputTab(st) {
+    const km = global.MC02Keymap;
+    const draft = st.keymapDraft;
+    if (!draft) {
+      return bandHtml(2, "DualSense 動態鍵位與曲線", "0x04 // 0x87 KEYMAP") + `<div class="well">等待鍵位資料初始化…</div>`;
+    }
+    const conflicts = km.detectConflicts(draft);
+    const hasErr = conflicts.some((c) => c.severity === "ERROR");
+
+    const presetBtns = (st.presets || []).map((p) =>
+      `<button type="button" data-act="km-preset:${p.presetId}" aria-pressed="${draft.presetId === p.presetId && !st.keymapDirty}">
+        <div>${esc(p.name)}</div><small>${esc(p.teamTag)}</small>
+      </button>`
+    ).join("");
+
+    const presetBody = `
+      <div class="grid-3">${presetBtns}</div>
+      <div class="row">
+        <button type="button" data-act="km-pull">從 Pico 讀取 (0x24)</button>
+        <button type="button" data-act="km-push" class="primary" ${hasErr ? "disabled" : ""}>下發並同步至 Pico (0x04)</button>
+      </div>
+      <div class="row">
+        <button type="button" data-act="km-toggle-persist" aria-pressed="${draft.persistToFlash}">寫入 Pico Flash: ${draft.persistToFlash ? "開" : "關"}</button>
+        <button type="button" data-act="km-toggle-latch" aria-pressed="${draft.deadmanLatchMode}">Deadman 鎖存 (Latch): ${draft.deadmanLatchMode ? "開" : "關"}</button>
+      </div>
+      <div class="row">
+        <button type="button" data-act="km-export">匯出 JSON</button>
+        <button type="button" data-act="km-import-toggle">匯入 JSON</button>
+      </div>
+      <div id="km-json-box" ${st.kmJsonOpen ? "" : "hidden"} class="stack">
+        <textarea id="km-json-text" rows="5" placeholder="貼上 Android / PC 匯出之 Keymap JSON">${esc(st.kmJsonText || "")}</textarea>
+        <button type="button" data-act="km-import-apply">套用匯入 JSON</button>
+      </div>
+    `;
+
+    const btnPills = km.DS5_BUTTONS.map((b) =>
+      `<button type="button" class="btn-pill" id="ds5-btn-${b.bit}" disabled>${esc(b.short)}</button>`
+    ).join("");
+
+    const radarBody = `
+      <canvas id="ds5-radar" class="stage"></canvas>
+      <div class="grid-4">${btnPills}</div>
+      <small>即時顯示 Pico 0x84 回報之 DualSense 原始輸入，支援於右側按「抓包」直接重綁。</small>
+    `;
+
+    const axesHtml = km.ROBOT_AXES.map((ax) => {
+      const bind = draft.axes[ax.idx] || { sourceId: 0, invert: false, deadzonePct: 0, expoPct: 0, scalePct: 100 };
+      const srcOpts = km.PHYSICAL_SOURCES.map((s) =>
+        `<option value="${s.id}" ${s.id === bind.sourceId ? "selected" : ""}>${esc(s.label)}</option>`
+      ).join("");
+      return `<details class="axis-card" data-axis-idx="${ax.idx}" ${st.openedAxes.has(ax.idx) ? "open" : ""}>
+        <summary>
+          <div><strong>AX0${ax.idx + 1} ${esc(ax.code)}</strong><br><small>${esc(ax.label)}</small></div>
+          <div class="stack" style="gap:4px">
+            <div class="between"><small>RAW</small><output id="ax-raw-${ax.idx}">0.00</output></div>
+            <div class="between"><small>OUT</small><output id="ax-out-${ax.idx}">0.00</output></div>
+          </div>
+          <canvas id="ax-curve-${ax.idx}" class="curve-mini stage"></canvas>
+        </summary>
+        <div class="axis-body">
+          <div class="row">
+            <label class="stack"><small>物理輸入源</small><select data-km-axis="${ax.idx}" data-km-field="sourceId">${srcOpts}</select></label>
+            <button type="button" data-act="km-invert:${ax.idx}" aria-pressed="${bind.invert}">極性反轉: ${bind.invert ? "是 (-1)" : "否 (+1)"}</button>
+          </div>
+          <div class="grid-3">
+            <label class="fader-row"><div class="between"><small>死區 Deadzone</small><output id="ax-dzv-${ax.idx}">${bind.deadzonePct}%</output></div>
+              <input type="range" min="0" max="40" step="1" value="${bind.deadzonePct}" data-km-axis="${ax.idx}" data-km-field="deadzonePct"></label>
+            <label class="fader-row"><div class="between"><small>指數 Expo</small><output id="ax-exv-${ax.idx}">${bind.expoPct}%</output></div>
+              <input type="range" min="0" max="100" step="2" value="${bind.expoPct}" data-km-axis="${ax.idx}" data-km-field="expoPct"></label>
+            <label class="fader-row"><div class="between"><small>倍率 Scale</small><output id="ax-scv-${ax.idx}">${bind.scalePct}%</output></div>
+              <input type="range" min="0" max="200" step="5" value="${bind.scalePct}" data-km-axis="${ax.idx}" data-km-field="scalePct"></label>
+          </div>
+        </div>
+      </details>`;
+    }).join("");
+
+    const conflictHtml = conflicts.length
+      ? conflicts.map((c) => `<div class="${c.severity === "ERROR" ? "failText" : "warnText"}">[${c.severity}] ${esc(c.message)}</div>`).join("")
+      : `<div class="passText">無按鍵安全衝突，可安全下發至 Pico 2 W</div>`;
+
+    const bindingsHtml = km.ROBOT_ACTIONS.map((act) => {
+      const mask = draft.actionMasks[act.idx] || 0;
+      const isArmed = st.captureActionIdx === act.idx;
+      const pickerOpen = st.editingMaskIdx === act.idx;
+      const errCls = conflicts.some((c) => c.severity === "ERROR" && (act.idx === 0 || act.idx === 1))
+        ? "conflict-err"
+        : (mask !== 0 && draft.actionMasks.filter((m) => m === mask).length > 1 ? "conflict-warn" : "");
+
+      const maskChecks = pickerOpen ? `<div class="grid-4 well" style="grid-column:1/-1">${km.DS5_BUTTONS.map((b) =>
+        `<label class="row" style="gap:4px;cursor:pointer"><input type="checkbox" data-km-mask="${act.idx}" data-btn-mask="${b.mask}" ${(mask & b.mask) ? "checked" : ""}><span>${esc(b.short)}</span></label>`
+      ).join("")}</div>` : "";
+
+      return `<div class="binding-row ${errCls}">
+        <div><strong>${esc(act.label)}</strong><br><small>${esc(act.code)}</small></div>
+        <output class="mono">${esc(km.formatButtonMask(mask))}</output>
+        <button type="button" data-act="km-edit-mask:${act.idx}" aria-pressed="${pickerOpen}">勾選組合</button>
+        <button type="button" data-act="km-capture:${act.idx}" aria-pressed="${isArmed}">${isArmed ? "等待按下手柄..." : "抓包綁定"}</button>
+        ${maskChecks}
+      </div>`;
+    }).join("");
+
+    const tagRight = `HASH #${esc(draft.hashHex || "----")} ${st.keymapDirty ? "// 已修改未下發" : "// 已同步"}`;
+    return bandHtml(2, "DualSense 動態鍵位與 6 軸曲率", "0x04 // 0x87 // 0x24 // PICO-LOCAL", `<span class="badge ${st.keymapDirty ? "warn" : ""}">${esc(tagRight)}</span>`, st, SVG_ICONS.checkerStrip())
+      + `<div class="panels">
+        ${panel(1, "戰隊預設與 Pico 雙向同步", draft.teamTag || "CUSTOM", presetBody, false, { dotTitle: "KEYMAP" })}
+        ${panel(2, "DualSense 原始輸入雷達", "0x84 LIVE", radarBody, false, { dotTitle: "DS5 RADAR", spotTitle: true })}
+        ${panel(3, "6 軸死區 / Expo / 倍率編輯器", "AX01..06", `<div class="stack">${axesHtml}</div>`, true, { dotTitle: "AX01-06" })}
+        ${panel(4, "12 路數位動作與安全衝突檢查", "12-CH BINDINGS", `<div class="well">${conflictHtml}</div><div class="stack">${bindingsHtml}</div>`, true, { dotTitle: "BINDINGS" })}
+      </div>`;
+  }
+
+  // ---- 03 POSE ----
+  function renderPoseTab(st) {
+    const tare = st.cadTare || "none";
+    const cam = st.cadCam || "iso";
+    const g = st.guide || {};
+    const clips = g.clips || {};
+    const clipDefs = [
+      { id: "calibrate", label: "calibrate", sub: "垂直标定" },
+      { id: "manual", label: "manual", sub: "手工摆放" },
+      { id: "stand", label: "stand", sub: "v3b 起身" },
+      { id: "stand_p5", label: "stand_p5", sub: "P5 LQR" },
+    ];
+    const activeRows = clips[g.clip] || [];
+    const maxIdx = Math.max(0, activeRows.length - 1);
+    const frameIdx = Math.min(g.frameIdx || 0, maxIdx);
+    const curRow = activeRows[frameIdx] || null;
+    const tlm = st.tlm || {};
+    const disarmed = !tlm.is_armed && !tlm.is_hw_enabled && !tlm.is_ds5_deadman;
+    const specs = st.v63Specs || {};
+    const syncTag = specs.firmware_sync_tag || "v6.3 vNext · 289eb3a · v3b best";
+    const bus1 = specs.bus_fdcan1_summary || "FDCAN1: 四髖 CyberGear (LF=5, LR=3, RF=4, RR=2) · 獨立匯流排";
+    const bus2 = specs.bus_fdcan2_summary || "FDCAN2: 雙輪電調 / 雲台 (與四髖 FDCAN1 硬隔離)";
+    const guideBadge = g.loaded
+      ? (Object.keys(clips).length >= 4 ? "GUIDE V2 · 4-CLIP" : `GUIDE V${g.version || 1} · ${Object.keys(clips).length}-CLIP`)
+      : (g.statusCode === 404 ? "GUIDE 404 · 待同步" : (g.loading ? "GUIDE LOADING..." : "GUIDE STANDBY"));
+    const pf = st.lastPreflight || null;
+    const pfBadgeCls = !pf ? "outline" : (pf.passed ? "" : "fail");
+    const pfBadgeTxt = !pf ? "WAIT" : (pf.passed ? "PASS · V1 P2" : "REJECT");
+    const mMask = g.pollMask ?? 0x0F;
+    const clrLock = evalClearHipLock(tlm, st.ext, Boolean(st.status?.is_stale), g.clearHipIdx ?? 255);
+
+    const cadBody = `
+      <div class="cad-viewport-wrap">
+        <canvas id="cad-canvas" class="stage"></canvas>
+        <div class="cad-overlay-legend mono">
+          <span class="leg-chip passText">━ +X FRONT</span>
+          <span class="leg-chip accentText">━ +Y LEFT</span>
+          <span class="leg-chip">Z=0 · 0.10m GRID</span>
+          <span class="leg-chip warnText" id="cad-ghost-chip" ${g.showGhost && activeRows.length ? "" : "hidden"}>┆ TARGET GHOST</span>
+          <span class="leg-chip" id="cad-z-chip">base_z -- m</span>
+        </div>
+      </div>
+      <div class="between" style="flex-wrap:wrap;gap:8px">
+        <div class="group" style="flex:1">
+          <button type="button" data-act="cad-cam:iso" aria-pressed="${cam === "iso"}">ISO</button>
+          <button type="button" data-act="cad-cam:side" aria-pressed="${cam === "side"}">SIDE</button>
+          <button type="button" data-act="cad-cam:front" aria-pressed="${cam === "front"}">FRONT</button>
+          <button type="button" data-act="cad-cam:top" aria-pressed="${cam === "top"}">TOP</button>
+          <button type="button" data-act="cad-cam:reset">RESET</button>
+        </div>
+        <div class="group" style="flex:1">
+          <button type="button" data-act="cad-tare:none" aria-pressed="${tare === "none"}">原始姿態</button>
+          <button type="button" data-act="cad-tare:yaw" aria-pressed="${tare === "yaw"}">UI 航向歸零</button>
+          <button type="button" data-act="cad-tare:full" aria-pressed="${tare === "full"}">UI 全姿態歸零</button>
+        </div>
+      </div>
+      <div class="well stack" style="gap:8px">
+        <div class="between" style="flex-wrap:wrap;gap:6px">
+          <span class="badge ${g.activePreview ? "warn" : "outline"}" id="guide-mode-badge">${g.activePreview ? `PREVIEW · ${esc(g.clip)}` : "LIVE TELEMETRY"}</span>
+          <span class="badge outline" id="guide-stage-badge">${esc(st.guideStageLabel || "待命")}</span>
+          <output id="guide-time-out" class="mono">${curRow ? `${curRow[0]} ms / base_z ${Number(curRow[3]).toFixed(3)} m` : "-- ms"}</output>
+        </div>
+        <div class="row" style="flex-wrap:wrap">
+          <button type="button" data-act="guide-play" class="${g.playing ? "caution-btn" : "primary"}" ${activeRows.length ? "" : "disabled"} style="min-height:36px">${g.playing ? "暫停" : "播放"}</button>
+          <button type="button" data-act="guide-replay" ${activeRows.length ? "" : "disabled"} style="min-height:36px">重播</button>
+          <button type="button" data-act="guide-live" aria-pressed="${!g.activePreview}" style="min-height:36px">實時遙測</button>
+          <button type="button" data-act="guide-ghost" aria-pressed="${Boolean(g.showGhost)}" ${activeRows.length ? "" : "disabled"} style="min-height:36px">琥珀虛影</button>
+        </div>
+        <input type="range" id="guide-scrubber" min="0" max="${maxIdx}" step="1" value="${frameIdx}" ${activeRows.length ? "" : "disabled"} aria-label="動畫進度條">
+      </div>
+      <small>左鍵拖曳旋轉、滾輪縮放。已啟用 Z=0 地面網格（0.10 m）與動態 base_z 取景，避免起立至 0.41 m 截頂。</small>
+    `;
+
+    const legsBody = `
+      <div class="grid-2">
+        <div class="stack">
+          <div class="between"><strong>左腿閉鏈 (O-A-C-E-F-Q-K-W)</strong><small id="leg-valid-0">--</small></div>
+          <canvas id="leg-canvas-0" class="stage leg-canvas"></canvas>
+          <div class="matrix" style="--cols:2">
+            <div><label>q_LF / q_LR</label><output id="leg-q-0">--</output></div>
+            <div><label>虛擬腿長 L0</label><output id="leg-l0-0">--</output></div>
+            <div><label>髖差角 (LF-LR)</label><output id="leg-diff-0">--</output></div>
+            <div><label>輪速 / 力矩</label><output id="leg-w-0">--</output></div>
+          </div>
+        </div>
+        <div class="stack">
+          <div class="between"><strong>右腿閉鏈 (O-A-C-E-F-Q-K-W)</strong><small id="leg-valid-1">--</small></div>
+          <canvas id="leg-canvas-1" class="stage leg-canvas"></canvas>
+          <div class="matrix" style="--cols:2">
+            <div><label>q_RF / q_RR</label><output id="leg-q-1">--</output></div>
+            <div><label>虛擬腿長 L0</label><output id="leg-l0-1">--</output></div>
+            <div><label>髖差角 (RF-RR)</label><output id="leg-diff-1">--</output></div>
+            <div><label>輪速 / 力矩</label><output id="leg-w-1">--</output></div>
+          </div>
+        </div>
+      </div>
+    `;
+
+    const guardsBody = `
+      <div class="stack">
+        <div class="between"><strong>左髖差動限位 (-1.16 .. +1.06 rad)</strong><output id="guard-txt-0">--</output></div>
+        <canvas id="guard-bar-0" class="bar stage"></canvas>
+        ${renderMatrixBar("mb-guard-0", { ticks: ["-1.16", "-0.60", "0", "+0.50", "+1.06"] })}
+        <div class="between"><strong>右髖差動限位 (-1.16 .. +1.06 rad)</strong><output id="guard-txt-1">--</output></div>
+        <canvas id="guard-bar-1" class="bar stage"></canvas>
+        ${renderMatrixBar("mb-guard-1", { ticks: ["-1.16", "-0.60", "0", "+0.50", "+1.06"] })}
+        <div class="matrix" style="--cols:4">
+          <div><label>max |q_hip| (&lt;0.78 / 0.80)</label><output id="pose-maxq">--</output></div>
+          <div><label>L/R 對稱差 (&lt;0.08 rad)</label><output id="pose-sym">--</output></div>
+          <div><label>max |τ_hip| (≤18.0 Nm)</label><output id="pose-tauhip">--</output></div>
+          <div><label>max |τ_wheel| (≤4.16 Nm)</label><output id="pose-tauwheel">--</output></div>
+        </div>
+        <small>Round 1 篩查/硬限位：|q|&lt;0.78 (硬 0.80)、差角 (-1.14,+1.04) / 硬 (-1.16,+1.06) rad、對稱差 &lt;0.08 rad。</small>
+      </div>
+    `;
+
+    const adiBody = `
+      <canvas id="adi-canvas" class="stage"></canvas>
+      <div class="matrix" style="--cols:3">
+        <div><label>Pitch</label><output id="pose-pitch">--</output></div>
+        <div><label>Roll</label><output id="pose-roll">--</output></div>
+        <div><label>Yaw</label><output id="pose-yaw">--</output></div>
+        <div><label>Gimbal Yaw/Pitch</label><output id="pose-gimbal">--</output></div>
+        <div><label>Est VX / Stagger</label><output id="pose-vest">--</output></div>
+        <div><label>Bus V / I / P</label><output id="pose-pwr">--</output></div>
+      </div>
+    `;
+
+    const v63Body = `
+      <div class="v63-sync-strip">
+        <span class="badge knock">${esc(syncTag)}</span>
+        <div class="bus-iso-chip"><strong>FDCAN1</strong><span>${esc(bus1)}</span></div>
+        <div class="bus-iso-chip"><strong>FDCAN2</strong><span>${esc(bus2)}</span></div>
+        <span class="badge ${g.loaded ? "" : "warn"}" id="guide-asset-badge">${esc(guideBadge)}</span>
+      </div>
+      <div class="v63-grid">
+        <div class="well stack">
+          <div class="between">
+            <strong>机器人摆放与 v3b 动画预览 (p2_guide.json)</strong>
+            <button type="button" data-act="guide-reload" style="flex:0 0 110px;min-height:30px">重新載入</button>
+          </div>
+          <div class="group">
+            ${clipDefs.map((c) => {
+              const has = Array.isArray(clips[c.id]) && clips[c.id].length > 0;
+              return `<button type="button" data-act="guide-clip:${c.id}" aria-pressed="${g.clip === c.id}" ${has ? "" : "disabled"} title="${has ? `${clips[c.id].length} 幀` : "當前 p2_guide.json 尚未包含此段"}">
+                <div>${esc(c.label)}</div><small>${esc(c.sub)}${has ? ` (${clips[c.id].length})` : " [待同步]"}</small>
+              </button>`;
+            }).join("")}
+          </div>
+          <div class="group">
+            <button type="button" data-act="cad-cam:iso" aria-pressed="${cam === "iso"}" style="min-height:34px">ISO</button>
+            <button type="button" data-act="cad-cam:side" aria-pressed="${cam === "side"}" style="min-height:34px">SIDE</button>
+            <button type="button" data-act="cad-cam:front" aria-pressed="${cam === "front"}" style="min-height:34px">FRONT</button>
+            <button type="button" data-act="cad-cam:top" aria-pressed="${cam === "top"}" style="min-height:34px">TOP</button>
+            <button type="button" data-act="cad-cam:reset" style="min-height:34px">RESET</button>
+          </div>
+          <small class="mono" id="guide-pose-summary">${curRow ? `frame=${frameIdx + 1}/${activeRows.length} | q=[${Number(curRow[11]).toFixed(3)}, ${Number(curRow[8]).toFixed(3)}, ${Number(curRow[18]).toFixed(3)}, ${Number(curRow[15]).toFixed(3)}] rad` : esc(g.error || "等待 /assets/chassis/p2_guide.json 就緒…")}</small>
+        </div>
+
+        <div class="well stack">
+          <div class="between">
+            <strong>0x14 垂直 / 实测髋零点标定 (RAM + Sector 7 Flash)</strong>
+            <span class="badge ${disarmed ? "" : "fail"}">${disarmed ? "DISARMED OK" : "LOCKED · ARMED"}</span>
+          </div>
+          <small>模型垂直小腿參考角：前髖 ≈ +0.724 rad、後髖 ≈ +1.188 rad。寫入 RAM 前請確認機腹導輪與雙主輪貼地並使用直角尺對齊。</small>
+          <small class="warnText">註：舊版 <code>0x12</code> 已退役（<code>STM32H723xG_flash.ld</code> 無 <code>HZC1</code> Flash 分區），請統一使用 <code>0x14</code>。</small>
+          <div class="grid-2">
+            <button type="button" data-act="v63-zero:0" style="min-height:36px">平地實測預覽 (op=0)</button>
+            <button type="button" data-act="v63-zero:1" class="${st.pendingZeroOp === 1 ? "danger" : "caution-btn"}" ${disarmed ? "" : "disabled"} style="min-height:36px">${st.pendingZeroOp === 1 ? "再點確認寫 RAM (op=1)" : "平地寫入 RAM (op=1)"}</button>
+            <button type="button" data-act="v63-zero:2" style="min-height:36px">小腿垂直預覽 (op=2)</button>
+            <button type="button" data-act="v63-zero:3" class="${st.pendingZeroOp === 3 ? "danger" : "caution-btn"}" ${disarmed ? "" : "disabled"} style="min-height:36px">${st.pendingZeroOp === 3 ? "再點確認寫 RAM (op=3)" : "小腿垂直寫入 RAM (op=3)"}</button>
+          </div>
+          <div class="well mono v63-echo" id="v63-zero-echo">${esc(st.lastZeroEcho || "尚未收到 0x14 標定應答")}</div>
+        </div>
+
+        <div class="well stack">
+          <div class="between">
+            <strong>0x17 V1 P2 只读预检 (0x5102 · 500 ms)</strong>
+            <span class="badge ${pfBadgeCls}" id="v63-pf-badge">${esc(pfBadgeTxt)}</span>
+          </div>
+          <small>嚴格編碼 <code>arg_u8=1</code> 與有符號 16-bit 隨機數低/高半字；核對 <code>0x5102</code>、<code>nonce</code>、<code>reserved_u32==0</code>。</small>
+          <div class="row">
+            <button type="button" data-act="v63-preflight" class="primary" style="min-height:38px">執行 0x17 只讀預檢</button>
+          </div>
+          <div class="well mono v63-echo" id="v63-pf-echo">${pf ? esc(`cfg=0x${pf.config_version != null ? Number(pf.config_version).toString(16).padStart(8, "0").toUpperCase() : "--------"} | nonce=0x${Number(pf.nonce || 0).toString(16).padStart(8, "0").toUpperCase()} | rsv=${pf.reserved_u32}\n${pf.detail}`) : "尚未執行 0x17 V1 P2 預檢"}</div>
+        </div>
+
+        <div class="well stack">
+          <div class="between">
+            <strong>0x13 / 0x15 / 0x16 失能诊断控制</strong>
+            <span class="badge outline">BUS ISOLATED</span>
+          </div>
+          <div class="row">
+            <label class="stack" style="flex:0 0 92px"><small>0x13 SUB</small><input type="number" id="v63-diag-sub" min="0" max="255" value="${esc(g.diagSubcode ?? 0)}"></label>
+            <button type="button" data-act="v63-hip-diag" style="align-self:end;min-height:40px">讀取四髖診斷 (0x13)</button>
+          </div>
+          <div class="row">
+            <label class="stack" style="flex:1"><small>0x15 清除故障目標</small>
+              <select id="v63-clr-hip">
+                <option value="255" ${(g.clearHipIdx ?? 255) === 255 ? "selected" : ""}>ALL 四髖 (0xFF)</option>
+                <option value="0" ${g.clearHipIdx === 0 ? "selected" : ""}>LF 左前 (0 / ID5)</option>
+                <option value="1" ${g.clearHipIdx === 1 ? "selected" : ""}>LR 左後 (1 / ID3)</option>
+                <option value="2" ${g.clearHipIdx === 2 ? "selected" : ""}>RF 右前 (2 / ID4)</option>
+                <option value="3" ${g.clearHipIdx === 3 ? "selected" : ""}>RR 右後 (3 / ID2)</option>
+              </select>
+            </label>
+            <button type="button" id="v63-clear-hip-btn" data-act="v63-clear-hip" class="caution-btn" ${clrLock.locked ? "disabled" : ""} style="align-self:end;min-height:40px">清除髖故障 (0x15)</button>
+          </div>
+          <small id="v63-clear-hip-hint" class="${clrLock.locked ? "warnText" : "passText"}">${esc(clrLock.reason)}</small>
+          <div class="row" style="flex-wrap:wrap">
+            <div class="hip-mask-row" style="flex:1.2">
+              ${["LF", "LR", "RF", "RR"].map((lbl, i) => `<label class="hip-chk"><input type="checkbox" data-v63-poll-bit="${i}" ${(mMask & (1 << i)) ? "checked" : ""}><span>${lbl}</span></label>`).join("")}
+            </div>
+            <label class="stack" style="flex:0 0 86px"><small>時長 ms</small><input type="number" id="v63-poll-dur" min="0" max="32767" value="${esc(g.pollDurMs ?? 5000)}"></label>
+            <label class="stack" style="flex:0 0 86px"><small>間隔 ms</small><input type="number" id="v63-poll-int" min="0" max="32767" value="${esc(g.pollIntMs ?? 200)}"></label>
+          </div>
+          <button type="button" data-act="v63-idle-poll" ${disarmed ? "" : "disabled"} style="min-height:36px">設定失能限時輪詢 (0x16)</button>
+          <div class="well mono v63-echo" id="v63-diag-echo">${esc(st.lastDiagEcho || "尚未收到 0x13 / 0x15 / 0x16 診斷應答")}</div>
+        </div>
+      </div>
+    `;
+
+    return bandHtml(3, "38 連桿全車 3D 姿態與閉鏈運動學", "3D CAD // SAGITTAL // ADI // V6.3 GUIDE", "", st, SVG_ICONS.orbitTarget() + SVG_ICONS.coilSpring())
+      + `<div class="panels">
+        ${panel(1, "全車 3D CAD 實時視口", "38-LINK WEBGL · Z=0 GRID", cadBody, false, { dotTitle: "POSE 3D", spotTitle: true })}
+        ${panel(2, "左右閉鏈矢狀面解算", "O-A-C-E-F-Q-K-W", legsBody, false, { dotTitle: "CLOSED LEG" })}
+        ${panel(3, "關節與力矩限位守衛", "|q|<0.80 // (-1.16,+1.06) // 18Nm", guardsBody, false, { dotTitle: "HIP GUARD" })}
+        ${panel(4, "姿態儀 (ADI) 與雲台/供電遙測", "IMU // GIMBAL // POWER", adiBody, false, { dotTitle: "ADI IMU" })}
+        ${panel(5, "v6.3 总线硬隔离 / 0x14 垂直标定 / 0x17 只读预检 / 机器人摆放与 v3b 动画预览", syncTag, v63Body, true, { dotTitle: "V6.3 GUIDE", ghost: "CALIB" })}
+      </div>`;
+  }
+
+  // ---- 04 SCOPE ----
+  function renderScopeTab(st) {
+    const sc = global.MC02Scope;
+    const eng = st.scope;
+    const gBtns = sc.PRESET_GROUPS.map((g, i) =>
+      `<button type="button" data-act="sc-group:${i}" aria-pressed="${eng.groupIdx === i}">${esc(g.name)}</button>`
+    ).join("");
+
+    const customPickers = eng.groupIdx === 5
+      ? `<div class="grid-4 well">${[0, 1, 2, 3].map((slot) =>
+          `<select data-sc-custom="${slot}">${sc.CHANNELS.map((c, ci) =>
+            `<option value="${ci}" ${eng.customCols[slot] === ci ? "selected" : ""}>CH${slot + 1}: ${esc(c.label)} (${esc(c.unit)})</option>`
+          ).join("")}</select>`
+        ).join("")}</div>`
+      : "";
+
+    const winBtns = [2, 5, 10, 20].map((sec) =>
+      `<button type="button" data-act="sc-win:${sec}" aria-pressed="${eng.windowSec === sec}">${sec}s</button>`
+    ).join("");
+
+    const toolbar = `
+      <div class="group">${gBtns}</div>
+      ${customPickers}
+      <div class="row" style="flex-wrap:wrap">
+        <div class="group" style="flex:1.2">${winBtns}</div>
+        <button type="button" data-act="sc-autoscale" aria-pressed="${eng.autoScale}">Tek 1-2-5 自動量程</button>
+        <button type="button" data-act="sc-ema" aria-pressed="${eng.emaEnabled}">EMA 低通: ${eng.emaEnabled ? "開" : "關"}</button>
+        <label class="row" style="flex:0 0 170px;gap:6px"><small>α=${eng.emaAlpha.toFixed(2)}</small>
+          <input type="range" id="sc-alpha" min="0.10" max="0.98" step="0.02" value="${eng.emaAlpha}" style="min-height:24px"></label>
+      </div>
+      <div class="row">
+        <button type="button" data-act="sc-freeze" aria-pressed="${eng.frozen}">${eng.frozen ? "恢復取樣 (LIVE)" : "凍結波形 (FREEZE)"}</button>
+        <button type="button" data-act="sc-follow" aria-pressed="${eng.follow}">跟隨最新 (FOLLOW)</button>
+        <button type="button" data-act="sc-clear">清屏 (CLEAR)</button>
+      </div>
+    `;
+
+    const specs = eng.activeSpecs();
+    const traceColors = ["var(--trace1)", "var(--trace2)", "var(--trace3)", "var(--trace4)"];
+    const legendHtml = specs.map((sp, i) => {
+      const muted = (eng.mutedMask & (1 << i)) !== 0;
+      return `<div class="legend-row ${muted ? "muted" : ""}" data-act="sc-mute:${i}" title="點擊靜音/顯示通道">
+        <span style="width:12px;height:12px;background:${traceColors[i]};display:inline-block"></span>
+        <div><strong>CH${i + 1} ${esc(sp.label)}</strong><br><small>${esc(sp.unit)}</small></div>
+        <canvas id="sc-swatch-${i}"></canvas>
+        <output id="sc-cur-${i}" class="mono">--</output>
+        <small id="sc-stats-${i}" class="stats-col mono">MIN -- / MAX --</small>
+      </div>`;
+    }).join("");
+
+    const recActive = Boolean(st.status?.recorder?.active);
+    const markerStrip = `
+      <div class="grid-4">
+        <button type="button" data-act="rec-mark:M1 標稱" ${recActive ? "" : "disabled"}>+M1 標稱</button>
+        <button type="button" data-act="rec-mark:M2 階躍" ${recActive ? "" : "disabled"}>+M2 階躍</button>
+        <button type="button" data-act="rec-mark:M3 打滑" ${recActive ? "" : "disabled"}>+M3 打滑</button>
+        <button type="button" data-act="rec-mark:M4 異常" ${recActive ? "" : "disabled"}>+M4 異常</button>
+      </div>
+      ${recActive ? "" : `<div class="between"><small>目前未在錄製中，可點擊右側快速開錄</small><button type="button" data-act="rec-start">立即開始 148 欄融合錄製</button></div>`}
+    `;
+
+    return bandHtml(4, "Tek 1-2-5 多通道即時示波器", "50HZ // EMA // RING-1000 // CURSOR", "", st, SVG_ICONS.checkerStrip())
+      + `<div class="panels">
+        ${panel(1, "通道群組與濾波控制", "CONTROL", toolbar, true, { dotTitle: "SCOPE CTL" })}
+        ${panel(2, "即時波形繪圖區", eng.frozen ? "FROZEN" : "LIVE // 50HZ",
+          `<div class="between"><output id="sc-div">-- /div</output><output id="sc-cursor">點擊或左右鍵量測游標；雙擊回 Follow</output><span class="badge ${eng.frozen ? "ble" : ""}" id="sc-badge">${eng.frozen ? "FROZEN" : "NOW"}</span></div>
+          <canvas id="scope-canvas" class="stage" tabindex="0"></canvas>`, true, { dotTitle: "SCOPE", spotTitle: true })}
+        ${panel(3, "通道讀數與統計 (CUR / MIN / MAX / AVG / STD)", "STATS", `<div id="sc-legend">${legendHtml}</div>`, false, { dotTitle: "CH STATS" })}
+        ${panel(4, "同步錄製打點標記", recActive ? "REC ACTIVE" : "IDLE", markerStrip, false, { dotTitle: "MARKERS" })}
+      </div>`;
+  }
+
+  // ---- 05 POLICY ----
+  function renderPolicyTab(st) {
+    const tlm = st.tlm || {};
+    const ext = st.ext || {};
+    const modes = st.standupModes || [];
+    const activeStandup = ext.standup_mode ?? st.uiStandupMode ?? 0;
+    const gimbalHold = ext.is_gimbal_hold_active ?? st.uiGimbalHold ?? true;
+    const chassisMode = ext.chassis_mode ?? st.uiChassisMode ?? 0;
+    const isFullModel = Boolean(tlm.is_full_model);
+    const isPureTorque = Boolean(tlm.is_pure_torque_mit);
+    const isArmed = Boolean(tlm.is_armed);
+    const routeMode = activeStandup === 4
+      ? "legacy"
+      : (activeStandup === 1 || activeStandup === 3 ? "lqr" : (st.uiRouteMode || "unified"));
+
+    const modeCards = modes.map((m) => `
+      <button type="button" class="mode-card" data-act="pol-standup:${m.id}" aria-pressed="${activeStandup === m.id}">
+        <div class="mc-left"><strong>[${m.id}] ${esc(m.label)}</strong><small>${esc(m.desc)}</small></div>
+        <div class="mc-right">${esc(m.code)}</div>
+      </button>
+    `).join("");
+
+    const standupBody = `
+      <div class="grid-3">${modeCards}</div>
+      <div class="row">
+        <button type="button" data-act="pol-gimbal-hold" aria-pressed="${gimbalHold}">主動雲台保持 PD (0x0F arg_i16[0]): ${gimbalHold ? "開啟" : "關閉"}</button>
+      </div>
+      <div class="well stack">
+        <div class="between"><strong>360° 倒地自扶正 [0x10 保留指令]</strong><span class="badge warn">v6.3 MCU 未啟用 (ACK 0x05)</span></div>
+        <div class="row">
+          <div class="group">
+            <button type="button" data-act="pol-rec-spring:0" aria-pressed="${!st.recovery250N}">0N 無氣彈簧</button>
+            <button type="button" data-act="pol-rec-spring:1" aria-pressed="${st.recovery250N}">250N 氣彈簧</button>
+          </div>
+          <button type="button" data-act="pol-recovery:1" class="caution-btn">觸發 360° 自扶正</button>
+          <button type="button" data-act="pol-recovery:0" class="danger">取消自扶正</button>
+        </div>
+      </div>
+    `;
+
+    const nodeNames = ["BMI088", "LF", "LR", "RF", "RR", "WL", "WR"];
+    const passiveBody = `
+      <div class="between">
+        <span class="badge ${st.ext ? "" : "warn"}" id="pol-ext-badge">${st.ext ? "0x82 + 0x86 LIVE" : "僅 0x82 模式 (0x86 選配)"}</span>
+        <span class="badge" id="pol-phase-badge">IDLE</span>
+        <output id="pol-blend-val">BLEND 0%</output>
+      </div>
+      <canvas id="pol-blend-bar" class="bar stage"></canvas>
+      ${renderMatrixBar("mb-blend", { labelLeft: "STANDUP -> RL BLEND WEIGHT", labelRightId: "mb-blend-lbl" })}
+      <small>7/7 被動總線節點狀態 (由 0x82 被動解析，絕不主動發送輪詢幀)</small>
+      <div class="grid-6" style="grid-template-columns:repeat(7,1fr)">
+        ${nodeNames.map((n, i) => `<div class="node-tile" id="pol-node-${i}"><span class="lamp"></span><span>${n}</span></div>`).join("")}
+      </div>
+      <div class="stack" id="pol-gates">
+        <div class="check-row"><span>|pitch| &lt; 5°</span><output id="gate-v-0">--</output><span class="badge" id="gate-b-0">--</span></div>
+        <div class="check-row"><span>|roll| &lt; 5°</span><output id="gate-v-1">--</output><span class="badge" id="gate-b-1">--</span></div>
+        <div class="check-row"><span>|gyro_xy| &lt; 0.40 rad/s</span><output id="gate-v-2">--</output><span class="badge" id="gate-b-2">--</span></div>
+        <div class="check-row"><span>|vEst| &lt; 0.25 m/s</span><output id="gate-v-3">--</output><span class="badge" id="gate-b-3">--</span></div>
+        <div class="check-row"><span>|q - nom| &lt; 0.08 rad</span><output id="gate-v-4">--</output><span class="badge" id="gate-b-4">--</span></div>
+        <div class="check-row"><span>stagger &lt; 9 mm</span><output id="gate-v-5">--</output><span class="badge" id="gate-b-5">--</span></div>
+      </div>
+      <div class="between"><small>HANDOFF DWELL</small><output id="pol-dwell">0 / 300 ms</output></div>
+      <div class="stack" id="pol-rl-bars">
+        ${[0,1,2,3,4,5].map((i) => `<div class="row"><small style="flex:0 0 56px">ACT ${i}</small><canvas id="rl-act-${i}" class="bar stage"></canvas><output id="rl-act-v-${i}" style="flex:0 0 56px;text-align:right">0.00</output></div>`).join("")}
+      </div>
+    `;
+
+    const chassisLabels = ["底盤跟隨", "小陀螺", "分離獨立", "低姿過洞"];
+    const modelBody = `
+      <small>RL POLICY NETWORK [0x09 bit0] — 雙模型皆為 145D (5×29D)</small>
+      <div class="group">
+        <button type="button" data-act="pol-model:0" aria-pressed="${!isFullModel}">kChassisOnly (145D)</button>
+        <button type="button" data-act="pol-model:1" aria-pressed="${isFullModel}">kFullVehicle (145D)</button>
+      </div>
+      <small>MIT 驅動模式 [0x09 bit1]</small>
+      <div class="group">
+        <button type="button" data-act="pol-mit:0" aria-pressed="${!isPureTorque}">Impedance 20kHz</button>
+        <button type="button" data-act="pol-mit:1" aria-pressed="${isPureTorque}">Pure Torque</button>
+      </div>
+      <small>控制路徑 [0x09 bit2=lqr_route / bit3=legacy_direct (覆蓋 bit2)]</small>
+      <div class="group">
+        <button type="button" data-act="pol-route:unified" aria-pressed="${routeMode === "unified"}">RL 一體 (0)</button>
+        <button type="button" data-act="pol-route:lqr" aria-pressed="${routeMode === "lqr"}">LQR-&gt;RL (bit2)</button>
+        <button type="button" data-act="pol-route:legacy" aria-pressed="${routeMode === "legacy"}">Legacy Direct (bit3)</button>
+      </div>
+      <small>物理限幅: |q|&lt;0.80 rad | 差角 (-1.16,+1.06) rad | τ_hip≤18.0 Nm | τ_wheel≤4.1633 Nm</small>
+      <div class="row">
+        <button type="button" data-act="pol-arm:1" class="${isArmed ? "" : "primary"}">解鎖遙控 (0x0C ARM)</button>
+        <button type="button" data-act="pol-arm:0" class="danger">上鎖停機 (0x0C DISARM)</button>
+      </div>
+      <small>CHASSIS MODE // 底盤運動模態 [0x11 保留 / v6.3 MCU 未啟用]</small>
+      <div class="group">
+        ${chassisLabels.map((lbl, i) => `<button type="button" data-act="pol-chassis:${i}" aria-pressed="${chassisMode === i}">${lbl}</button>`).join("")}
+      </div>
+    `;
+
+    const limitsBody = `
+      <div class="well stack">
+        <div class="between"><label for="pol-torque">安全力矩總增益 (0x0A)</label><output id="pol-torque-v">${st.uiTorquePct}%</output></div>
+        ${renderMatrixBar("mb-torque", { ticks: ["0%", "25%", "50%", "75%", "100%"] })}
+        <div class="row">
+          <input type="range" id="pol-torque" min="0" max="100" step="1" value="${st.uiTorquePct}">
+          <button type="button" data-act="pol-apply-torque" style="flex:0 0 110px">套用力矩</button>
+        </div>
+      </div>
+      <div class="grid-3">
+        <label class="stack"><small>MAX VX (m/s)</small><input type="number" id="pol-vx" step="0.05" min="0" max="3.0" value="${st.uiMaxVx}"></label>
+        <label class="stack"><small>MAX WZ (rad/s)</small><input type="number" id="pol-wz" step="0.1" min="0" max="6.0" value="${st.uiMaxWz}"></label>
+        <label class="stack"><small>MAX DZ (m)</small><input type="number" id="pol-dz" step="0.005" min="0" max="0.15" value="${st.uiMaxDz}"></label>
+      </div>
+      <button type="button" data-act="pol-apply-limits">下發遙控限幅 [0x0B]</button>
+    `;
+
+    const benchBody = `
+      <div class="grid-4">
+        <label class="stack"><small>時長 ms</small><input type="number" id="tr-dur" min="500" max="15000" step="100" value="3000"></label>
+        <label class="stack"><small>vx (m/s)</small><input type="number" id="tr-vx" step="0.05" value="0.00"></label>
+        <label class="stack"><small>wz (rad/s)</small><input type="number" id="tr-wz" step="0.1" value="0.0"></label>
+        <label class="stack"><small>dz (m)</small><input type="number" id="tr-dz" step="0.01" value="0.00"></label>
+      </div>
+      <div class="row" style="flex-wrap:wrap">
+        <button type="button" data-act="tr-preset:3000">3s 吊架</button>
+        <button type="button" data-act="tr-preset:6000">6s 地面檔位</button>
+        <button type="button" data-act="tr-preset:8000">8s 地面檔位</button>
+      </div>
+      <div class="row">
+        <button type="button" data-act="pol-timed-run" class="caution-btn">吊架定時試運行 [0x0D]</button>
+        <button type="button" data-act="pol-bench" style="flex:0 0 180px">Cortex-M7 推論測試 [0x0E]</button>
+      </div>
+      <canvas id="pol-dwt-bar" class="bar stage"></canvas>
+      ${renderMatrixBar("mb-dwt", { labelLeft: "DWT INFER BUDGET (0..2000 US · PEAK HOLD)", labelRightId: "mb-dwt-lbl", ticks: ["0", "25%", "50%", "75%", "2000us"] })}
+      <div class="matrix" style="--cols:4">
+        <div><label>Last us</label><output id="dwt-last">--</output></div>
+        <div><label>Max us</label><output id="dwt-max">--</output></div>
+        <div><label>Loop Hz</label><output id="dwt-hz">--</output></div>
+        <div><label>Benchmark</label><output id="dwt-bench">--</output></div>
+      </div>
+    `;
+
+    const profiles = st.groundProfiles || [];
+    const activeProf = st.lastSafeProfile || null;
+    const profileCards = profiles.map((p, idx) => {
+      const upz = p.start_up_z != null ? `up_z ${Number(p.start_up_z).toFixed(3)}->${Number(p.run_up_z).toFixed(3)}` : "up_z --";
+      const isCur = p.id === st.rlDump?.profile || activeProf?.profile_idx === idx;
+      return `<div class="well stack" style="gap:6px">
+        <div class="between"><strong>${esc(p.id)} // ${esc(p.name)}</strong><span class="badge outline">${esc(p.standup_label)} / ${p.duration_s}s</span></div>
+        <small class="mono">scale=${p.torque_scale} | hip≤${p.hip_limit_nm}Nm | whl≤${p.wheel_limit_nm}Nm | ${esc(upz)}</small>
+        <div class="row" style="flex-wrap:wrap">
+          <button type="button" data-act="pol-profile-apply:${idx}" class="${isCur ? "primary" : "caution-btn"}">下發 0x18 切換</button>
+          <button type="button" data-act="pol-profile:${esc(p.id)}">預載 UI</button>
+          <button type="button" data-act="cli-copy:rl profile ${esc(p.id)}">複製 CLI</button>
+        </div>
+      </div>`;
+    }).join("") || "<small>載入中…</small>";
+
+    const screeningItems = [
+      "Loop 490..510 Hz",
+      "Infer <1500 / <2000 us",
+      "Tilt |R,P| <14°",
+      "|q_hip| <0.78 (0.80)",
+      "Pair (-1.14, +1.04)",
+      "L/R Sym <0.08 rad",
+      "Max Temp <50°C",
+      "WPM Sag <10%",
+    ];
+    const round1Body = `
+      <div class="between">
+        <strong>Round 1 即時 8 項安全篩查</strong>
+        <span class="badge outline" id="scr-overall">WAIT</span>
+      </div>
+      <div class="grid-4">
+        ${screeningItems.map((lbl, i) => `
+          <div class="well stack" style="gap:4px">
+            <div class="between"><small>${esc(lbl)}</small><span class="badge outline" id="scr-b-${i}">--</span></div>
+            <output id="scr-v-${i}" class="mono">--</output>
+          </div>
+        `).join("")}
+      </div>
+      <div class="well stack" style="gap:6px">
+        <div class="between"><strong>被動 0x85 CLI <code>rl dump</code> 快照</strong><button type="button" data-act="cli-copy:rl dump" style="flex:0 0 130px;min-height:28px">複製 rl dump</button></div>
+        <div id="pol-rl-dump" class="mono"><small>尚未收到 MCU 0x85 rl dump JSON（可於 USB CDC 輸入 <code>rl dump</code> 或在 Demo 注入測試）</small></div>
+      </div>
+      <div class="between"><strong>6s / 8s 地面安全配置檔 (p0..p5 · 0x18)</strong><small>點擊「下發 0x18 切換」由失能態 MCU 直接切換（ACK 回報原始電機硬限位）</small></div>
+      <div class="well mono v63-echo" id="pol-profile-echo">${activeProf ? esc(`ACTIVE ${activeProf.profile_id} (${activeProf.standup_code}) | raw_lim=${Number(activeProf.hw_hip_limit_nm).toFixed(2)}/${Number(activeProf.hw_wheel_limit_nm).toFixed(4)} Nm | cfg=0x${Number(activeProf.config_version || 0).toString(16).padStart(8, "0").toUpperCase()} | tilt=${Number(activeProf.start_tilt_deg).toFixed(2)}/${Number(activeProf.run_tilt_deg).toFixed(2)}°`) : "尚未收到 0x18 安全配置檔切換應答"}</div>
+      <div class="grid-3">${profileCards}</div>
+    `;
+
+    const specs = st.v63Specs || {};
+    const pf = st.lastPreflight || null;
+    const buz = st.lastBuzzer || null;
+    const disarmedNow = !tlm.is_armed && !tlm.is_hw_enabled && !tlm.is_ds5_deadman;
+    const v63QuickBody = `
+      <div class="v63-sync-strip">
+        <span class="badge knock">${esc(specs.firmware_sync_tag || "v6.3 vNext · 289eb3a · v3b best")}</span>
+        <div class="bus-iso-chip"><strong>FDCAN1</strong><span>${esc(specs.bus_fdcan1_summary || "FDCAN1: 四髖 CyberGear (LF=5, LR=3, RF=4, RR=2)")}</span></div>
+        <div class="bus-iso-chip"><strong>FDCAN2</strong><span>${esc(specs.bus_fdcan2_summary || "FDCAN2: 雙輪電調 / 雲台 (硬隔離)")}</span></div>
+      </div>
+      <div class="row" style="flex-wrap:wrap">
+        <button type="button" data-act="v63-preflight" class="primary">執行 0x17 只讀預檢 (0x5102)</button>
+        <button type="button" data-act="tab:2">前往 03 POSE · 0x14 標定 / 診斷 / 動畫預覽</button>
+      </div>
+      <div class="well mono v63-echo">${pf ? esc(`${pf.passed ? "PASS" : "REJECT"} | cfg=0x${pf.config_version != null ? Number(pf.config_version).toString(16).padStart(8, "0").toUpperCase() : "--------"} | ${pf.detail}`) : "尚未執行 0x17 V1 P2 只讀預檢"}</div>
+      <div class="well stack" style="gap:6px">
+        <div class="between"><strong>0x19 蜂鳴器控制 (TIM12_CH2 Tier 1)</strong><span class="badge outline">${buz ? esc(`${buz.muted ? "MUTED" : "UNMUTED"} · ${buz.tier_label}`) : "STANDBY"}</span></div>
+        <div class="row" style="flex-wrap:wrap">
+          <button type="button" data-act="v63-buz:0">查詢 (op=0)</button>
+          <button type="button" data-act="v63-buz:1">取消靜音 (op=1)</button>
+          <button type="button" data-act="v63-buz:2" class="caution-btn">靜音停止 (op=2)</button>
+          <label class="row" style="flex:0 0 130px;gap:6px"><small>TONE</small><input type="number" id="v63-buz-tone" min="0" max="15" value="${esc(st.buzzerToneId ?? 0)}"></label>
+          <button type="button" data-act="v63-buz:3" ${disarmedNow ? "" : "disabled"}>失能試音 (op=3)</button>
+        </div>
+        <div class="well mono v63-echo" id="v63-buz-echo">${buz ? esc(`muted=${buz.muted ? 1 : 0} | playing=${buz.playing ? 1 : 0} | last_tone=${buz.last_tone_id} | tier=${buz.tier_label} (${buz.tier})`) : "尚未查詢 0x19 蜂鳴器狀態"}</div>
+      </div>
+    `;
+
+    return bandHtml(5, "策略參數、模態與 Round 1 地面安全配置", "0x09..0x19 // P0..P5 // SCREENING // PASSIVE BUS", "", st, SVG_ICONS.radarDome())
+      + `<div class="panels">
+        ${panel(1, "起身模式與 360° 自扶正", "0x0F // 0x10", standupBody, true, { dotTitle: "POLICY", ghost: "RL-RUN", spotTitle: true })}
+        ${panel(2, "被動總線節點、門控與 6D 輸出", "0x82 + 0x86", passiveBody, false, { dotTitle: "BUS NODES" })}
+        ${panel(3, "底盤模態、網路模型與解鎖", "0x11 // 0x09 // 0x0C", modelBody, false, { dotTitle: "RL MODEL" })}
+        ${panel(4, "力矩縮放與遙控限幅", "0x0A // 0x0B", limitsBody, false, { dotTitle: "TORQUE" })}
+        ${panel(5, "定時試運行與 DWT 算力負載", "0x0D // 0x0E", benchBody, true, { dotTitle: "DWT CPU", oledAccent: true })}
+        ${panel(6, "Round 1 安全檔位 p0..p5、即時篩查與 rl dump", "ROUND1 // SCREENING // DUMP", round1Body, true, { dotTitle: "ROUND 1" })}
+        ${panel(7, "v6.3 总线硬隔离、0x17 只读预检与 0x19 蜂鸣器", "0x13..0x19 // BUS ISOLATION", v63QuickBody, true, { dotTitle: "PREFLIGHT" })}
+      </div>`;
+  }
+
+  // ---- 06 SERIAL & REC ----
+  function renderSerialRecTab(st) {
+    const status = st.status || {};
+    const rec = status.recorder || {};
+    const bridges = status.bridges || {};
+    const tcpCli = bridges.tcp_cli || {};
+    const pty = bridges.pty || {};
+    const vofa = bridges.vofa || {};
+    const pj = bridges.plotjuggler || {};
+
+    const cliPanel = `
+      <div class="row" style="flex-wrap:wrap">
+        <div class="group" style="flex:1.4">
+          ${["ALL", "CLI", "CAN", "DUMP", "ACK", "WARN"].map((lv) =>
+            `<button type="button" data-act="cli-filter:${lv}" aria-pressed="${st.cliFilter === lv}">${lv}</button>`
+          ).join("")}
+        </div>
+        <input type="text" id="cli-search" value="${esc(st.cliSearch || "")}" placeholder="關鍵字搜尋 (如 FDCAN / ACK / fault)" style="flex:1.2">
+      </div>
+      <div class="row" style="flex-wrap:wrap">
+        <button type="button" data-act="cli-pause" aria-pressed="${st.cliPaused}">${st.cliPaused ? "恢復捲動" : "暫停捲動"}</button>
+        <button type="button" data-act="cli-clear">清空終端視窗</button>
+        <a href="/api/cli/export" download="mc02_cli_log.txt" style="flex:1;text-decoration:none"><button type="button" style="width:100%">匯出文字日誌 (.txt)</button></a>
+        ${status.link_mode === "demo" ? `<button type="button" data-act="cli-demo-inj:fdcan_warn">FDCAN 告警</button><button type="button" data-act="cli-demo-inj:utf8_split">UTF-8 分片</button><button type="button" data-act="cli-demo-inj:rl_profile">rl profile</button><button type="button" data-act="cli-demo-inj:rl_dump">rl dump</button>` : ""}
+      </div>
+      <div class="well stack" style="gap:6px">
+        <div class="between"><small>雙向無線串口上行 (0x05 TX -> MCU，或 Pico 原始 TCP :2323)</small></div>
+        <div class="row" style="flex-wrap:wrap">
+          <input type="text" id="cli-tx-input" value="${esc(st.cliTxDraft || "")}" placeholder="輸入 CLI 指令後按 Enter 發送（如 rl status / rl dump）" style="flex:2">
+          <button type="button" data-act="cli-tx-send" class="primary" style="flex:0 0 118px">發送 (0x05)</button>
+        </div>
+        <div class="row" style="flex-wrap:wrap">
+          <button type="button" data-act="cli-tx:rl status">發送 rl status</button>
+          <button type="button" data-act="cli-tx:rl dump">發送 rl dump</button>
+          <button type="button" data-act="cli-copy:rl profile p0">複製 p0 dry6</button>
+          <button type="button" data-act="cli-copy:rl profile p1">複製 p1 probe6</button>
+          <button type="button" data-act="cli-copy:rl profile p2">複製 p2 stand6</button>
+          <button type="button" data-act="cli-copy:rl profile p3">複製 p3 stand8</button>
+          <button type="button" data-act="cli-copy:rl profile p4">複製 p4 full8</button>
+          <button type="button" data-act="cli-copy:rl profile p5">複製 p5 lqr8</button>
+        </div>
+      </div>
+      <div id="cli-rl-dump" class="well"></div>
+      <div id="cli-buses" class="grid-3"></div>
+      <div id="cli-terminal"></div>
+      <div class="between"><small id="cli-stats-line">Chunks: 0 | Lines: 0 | Seq Gaps: 0</small><small>0x05 TX / 0x85 RX (57 B/幀)</small></div>
+    `;
+
+    const vofaOpts = (vofa.presets || ["att_imu", "hips", "wheels_vel", "rl_gimbal", "all_core"]).map((p) =>
+      `<option value="${esc(p)}" ${p === vofa.preset ? "selected" : ""}>${esc(p)}</option>`
+    ).join("");
+
+    const bridgesPanel = `
+      <div class="stack">
+        <div class="well stack">
+          <div class="between"><strong>1. TCP 原始無線串口透傳 (0x85 / Pico :2323 雙向)</strong><span class="badge ${tcpCli.enabled ? "" : "outline"}">${tcpCli.enabled ? `LISTENING :${tcpCli.port}` : "STOPPED"}</span></div>
+          <div class="row">
+            <input type="number" id="br-tcp-port" value="${tcpCli.port || 14551}" style="flex:0 0 110px">
+            <button type="button" data-act="br-tcp-toggle" aria-pressed="${Boolean(tcpCli.enabled)}">${tcpCli.enabled ? "停止 TCP 橋接" : "啟動 TCP 串口"}</button>
+            <small>Clients: ${tcpCli.clients || 0} | TX: ${fmtBytes(tcpCli.bytes_sent)}</small>
+          </div>
+          <small>Pico 2 W 直連雙向通道：<code>nc 192.168.4.1 2323</code>（直接透傳 0x05 TX / 0x85 RX）</small>
+        </div>
+
+        <div class="well stack">
+          <div class="between"><strong>2. Linux POSIX PTY 虛擬串口</strong><span class="badge ${pty.enabled ? "" : (pty.supported ? "outline" : "warn")}">${pty.enabled ? esc(pty.symlink_path) : (pty.supported ? "IDLE" : "WINDOWS N/A")}</span></div>
+          <div class="row">
+            <button type="button" data-act="br-pty-toggle" aria-pressed="${Boolean(pty.enabled)}" ${pty.supported ? "" : "disabled"}>${pty.enabled ? "關閉 PTY" : "建立 /tmp/mc02-wireless-uart"}</button>
+            <small>${pty.enabled ? esc(`minicom -D ${pty.symlink_path}`) : esc(pty.error || "供 minicom / screen 直接開啟")}</small>
+          </div>
+        </div>
+
+        <div class="well stack">
+          <div class="between"><strong>3. VOFA+ 即時波形串流</strong><span class="badge ${vofa.enabled ? "" : "outline"}">${vofa.enabled ? `${String(vofa.protocol).toUpperCase()} :${vofa.tcp_port}` : "STOPPED"}</span></div>
+          <div class="row">
+            <select id="br-vofa-proto">
+              <option value="justfloat" ${vofa.protocol === "justfloat" ? "selected" : ""}>JustFloat (二進制浮點)</option>
+              <option value="firewater" ${vofa.protocol === "firewater" ? "selected" : ""}>FireWater (CSV 字串)</option>
+            </select>
+            <select id="br-vofa-preset">${vofaOpts}</select>
+            <input type="number" id="br-vofa-port" value="${vofa.tcp_port || 14552}" style="flex:0 0 96px">
+          </div>
+          <div class="row">
+            <button type="button" data-act="br-vofa-toggle" aria-pressed="${Boolean(vofa.tcp_enabled)}">${vofa.tcp_enabled ? "停止 VOFA+ TCP" : "啟動 VOFA+ TCP Server"}</button>
+            <small>通道: ${esc((vofa.channels || []).join(", "))}</small>
+          </div>
+        </div>
+
+        <div class="well stack">
+          <div class="between"><strong>4. PlotJuggler UDP JSON 推流</strong><span class="badge ${pj.enabled ? "" : "outline"}">${pj.enabled ? `UDP -> ${pj.host}:${pj.port}` : "STOPPED"}</span></div>
+          <div class="row">
+            <input type="text" id="br-pj-host" value="${esc(pj.host || "127.0.0.1")}">
+            <input type="number" id="br-pj-port" value="${pj.port || 9870}" style="flex:0 0 96px">
+            <button type="button" data-act="br-pj-toggle" aria-pressed="${Boolean(pj.enabled)}">${pj.enabled ? "停止推流" : "啟動 PlotJuggler UDP"}</button>
+          </div>
+        </div>
+      </div>
+    `;
+
+    const isRec = Boolean(rec.active);
+    const sessionsHtml = (rec.sessions || []).map((s) => `
+      <div class="well stack" style="gap:6px">
+        <div class="between">
+          <strong class="mono">${esc(s.id)}</strong>
+          ${s.active ? `<span class="badge fail">RECORDING</span>` : `<span class="badge outline">${s.rows} rows</span>`}
+        </div>
+        <div class="between">
+          <small>總大小 ${fmtBytes(s.bytes)} (CSV ${fmtBytes(s.csv_bytes)})</small>
+          <div class="row" style="flex:0 0 auto">
+            ${s.has_csv ? `<a href="/api/recordings/${encodeURIComponent(s.id)}/csv" download><button type="button">下載 CSV</button></a>` : ""}
+            <a href="/api/recordings/${encodeURIComponent(s.id)}/log" download><button type="button">下載 LOG</button></a>
+            <button type="button" data-act="rec-del:${esc(s.id)}" ${s.active ? "disabled" : ""} class="${st.pendingDel === s.id ? "danger" : ""}">${st.pendingDel === s.id ? "確認刪除" : "刪除"}</button>
+          </div>
+        </div>
+      </div>
+    `).join("") || "<p>尚無本機錄製檔案</p>";
+
+    const recPanel = `
+      <div class="between">
+        <span class="badge knock">148-COL SCHEMA (134+14 WPM)</span>
+        <span class="badge ${isRec ? "fail" : "warn"}">${isRec ? "REC STREAMING" : "IDLE"}</span>
+      </div>
+      <div class="matrix" style="--cols:5">
+        <div><label>錄製時長</label><output id="rc-elapsed">${fmtClockMs(rec.elapsed_ms)}</output></div>
+        <div><label>樣本列數</label><output id="rc-rows">${rec.samples || 0}</output></div>
+        <div><label>檔案大小</label><output id="rc-bytes">${fmtBytes(rec.bytes_written)}</output></div>
+        <div><label>寫盤速率</label><output id="rc-rate">${rec.write_hz || 0}Hz / ${fmtBytes(rec.write_bps)}/s</output></div>
+        <div><label>磁碟剩餘</label><output id="rc-free">${fmtBytes(rec.free_bytes)}</output></div>
+      </div>
+      ${renderMatrixBar("mb-rec", { labelLeft: "SESSION BUFFER / 100 MB SPLIT BUDGET", labelRightId: "mb-rec-lbl", ticks: ["0", "25MB", "50MB", "75MB", "100MB"] })}
+      <div class="row">
+        <button type="button" data-act="${isRec ? "rec-stop" : "rec-start"}" class="${isRec ? "danger" : "primary"}">${isRec ? "停止錄製並落盤 (STOP & FLUSH)" : "開始 148 欄融合錄製 (含 WPM-PRO)"}</button>
+      </div>
+      <div class="grid-4">
+        <button type="button" data-act="rec-opt:auto_record" aria-pressed="${Boolean(rec.auto_record)}">連線自動錄製: ${rec.auto_record ? "開" : "關"}</button>
+        <button type="button" data-act="rec-opt:record_sim" aria-pressed="${Boolean(rec.record_sim)}">錄製 Demo 模擬: ${rec.record_sim ? "開" : "關"}</button>
+        <button type="button" data-act="rec-opt:slim_log_only" aria-pressed="${Boolean(rec.slim_log_only)}">精簡 LOG 模式: ${rec.slim_log_only ? "開" : "關"}</button>
+        <button type="button" data-act="rec-opt:split_100mb" aria-pressed="${Boolean(rec.split_100mb)}">100 MB 自動切檔: ${rec.split_100mb ? "開" : "關"}</button>
+      </div>
+      <div class="row">
+        <button type="button" data-act="rec-mark:M1 標稱" ${isRec ? "" : "disabled"}>+M1 標稱</button>
+        <button type="button" data-act="rec-mark:M2 階躍" ${isRec ? "" : "disabled"}>+M2 階躍</button>
+        <button type="button" data-act="rec-mark:M3 打滑" ${isRec ? "" : "disabled"}>+M3 打滑</button>
+        <input type="text" id="rec-custom-mark" placeholder="自訂打點標籤...">
+        <button type="button" data-act="rec-mark-custom" ${isRec ? "" : "disabled"}>寫入打點</button>
+      </div>
+      <small>儲存目錄: <code>${esc(rec.recordings_dir || "pc_console/recordings")}</code></small>
+      <div class="stack" id="rec-sessions">${sessionsHtml}</div>
+    `;
+
+    return bandHtml(6, "無線串口中心、外部橋接與 148 欄融合錄製", "0x05/0x85 CLI // TCP :2323 // PTY // VOFA+ // 148-CSV", "", st, SVG_ICONS.dotArray(3, 12))
+      + `<div class="panels">
+        ${panel(1, "0x05 / 0x85 無線雙向串口終端與 FDCAN 總線監視", "0x05 TX / 0x85 RX // TCP :2323", cliPanel, false, { dotTitle: "CLI 0X05" })}
+        ${panel(2, "外部工具橋接中心 (VOFA+ / PTY / TCP / PlotJuggler)", "BRIDGE", bridgesPanel, false, { dotTitle: "BRIDGES" })}
+        ${panel(3, "148 欄本機磁碟無上限融合錄製 (含 WPM-PRO)", "UNLIMITED CSV // O(1) RAM", recPanel, true, { dotTitle: "REC 148", ghost: "REC", oledAccent: true, spotTitle: true })}
+      </div>`;
+  }
+
+  function renderHajimiTab(st) {
+    const board = st.hajimiBoard || "dm_mc02";
+    const boards = [
+      { id: "dm_mc02", label: "DM-MC02 (CMSIS-DAP)" },
+      { id: "robomaster_board_c", label: "RM Board C (ST-Link)" },
+      { id: "robomaster_board_a", label: "RM Board A (ST-Link)" },
+    ];
+    const url = `https://captainkaz.github.io/hajimi/?board=${encodeURIComponent(board)}${st.hajimiReloadSeq ? `&r=${st.hajimiReloadSeq}` : ""}`;
+    const controlsPanel = `
+      <div class="row wrap">
+        ${boards.map((b) => `<button type="button" data-act="hajimi-board:${b.id}" aria-pressed="${board === b.id}">${esc(b.label)}</button>`).join("")}
+      </div>
+      <div class="row wrap" style="margin-top:8px">
+        <button type="button" data-act="hajimi-load" class="primary">${st.hajimiLoaded ? "已載入工作台" : "載入 HAJIMI Web IDE"}</button>
+        <button type="button" data-act="hajimi-reload" ${st.hajimiLoaded ? "" : "disabled"}>重新載入</button>
+        <button type="button" data-act="hajimi-unload" ${st.hajimiLoaded ? "" : "disabled"}>卸載釋放</button>
+        <button type="button" data-act="hajimi-open">新分頁開啟 (推薦)</button>
+      </div>
+      <p class="dim" style="margin-top:8px">
+        目標網址: <code>${esc(url)}</code>。使用 WebUSB (ST-Link) / WebHID (CMSIS-DAP) 燒錄與 Web GDB 除錯時，建議桌面版 Chrome / Edge 並確保在 <code>http://localhost</code> 或 HTTPS 下開啟。
+        使用探針連接 MC02 前，請先確認底盤已失能，避免與本控制台搶佔同一除錯埠。
+      </p>
+    `;
+    const framePanel = st.hajimiLoaded
+      ? `<div class="hajimi-frame-wrap">
+          <iframe
+            id="hajimi-iframe"
+            class="hajimi-frame"
+            src="${esc(url)}"
+            title="HAJIMI Web IDE (${esc(board)})"
+            allow="usb; hid; serial; clipboard-read; clipboard-write; fullscreen"
+            allowfullscreen
+          ></iframe>
+        </div>`
+      : `<div class="hajimi-placeholder">
+          <strong>HAJIMI Web IDE (Mambo) 尚未載入</strong>
+          <p class="dim">為避免離線環境或賽場網路下出現空白畫面，此頁面採按需載入。點擊上方「載入 HAJIMI Web IDE」即可於本頁嵌入，或點擊「新分頁開啟」以取得完整 WebUSB / WebHID 授權體驗。</p>
+          <div class="hajimi-feature-grid">
+            <div><strong>Web GDB 17.2 + SVD</strong><small>硬體斷點、暫存器位域、Hex Memory 與 Live Watch</small></div>
+            <div><strong>Perfetto v60 / SystemView</strong><small>中斷與任務調度時序、棧水位分析</small></div>
+            <div><strong>ARES Plotter</strong><small>多通道 RTT / SWD / 串口波形與 FFT 頻譜</small></div>
+            <div><strong>Build Analyzer</strong><small>Flash / SRAM Treemap、Pinout &amp; DTS 檢查</small></div>
+          </div>
+        </div>`;
+    return bandHtml(7, "HAJIMI Web IDE (Mambo)", "WASM LLVM // WEB GDB // PERFETTO // ARES PLOTTER", `<span class="badge outline">Apache-2.0</span>`, st, SVG_ICONS.orbitTarget())
+      + `<div class="panels">
+        ${panel(1, "目標板卡與嵌入控制", "DM_MC02 // WEBUSB & WEBHID", controlsPanel, true, { dotTitle: "DEBUG", spotTitle: true })}
+        ${panel(2, "瀏覽器端除錯與分析工作台", st.hajimiLoaded ? "IFRAME LIVE" : "STANDBY", framePanel, true, { dotTitle: "HAJIMI IDE" })}
+      </div>`;
+  }
+
+  const HIP_LABELS = ["LF 左前 (ID5)", "LR 左後 (ID3)", "RF 右前 (ID4)", "RR 右後 (ID2)"];
+  function evalClearHipLock(tlm, ext, isStale, hipIdx) {
+    if (!tlm || isStale) {
+      return { locked: true, reason: "無新鮮遙測（未連線或 >500 ms 逾時），無法確認目標髖離線，安全鎖定 0x15" };
+    }
+    if (tlm.is_armed || tlm.is_hw_enabled || tlm.is_ds5_deadman) {
+      return { locked: true, reason: "底盤處於解鎖 / 使能 / L1 按下狀態，請先急停鎖定後再執行" };
+    }
+    const idx = Number(hipIdx);
+    const targets = idx === 255 ? [0, 1, 2, 3] : (idx >= 0 && idx <= 3 ? [idx] : []);
+    if (!targets.length) {
+      return { locked: true, reason: "無效的髖關節目標索引（僅允許 0..3 或 0xFF）" };
+    }
+    const mask = Number(tlm.motor_online_mask || 0);
+    const healthy = [];
+    for (const i of targets) {
+      const online = (mask & (1 << i)) !== 0;
+      const hasFault = Boolean(ext && Array.isArray(ext.hip_fault_state) && ext.hip_fault_state[i] !== 0);
+      if (online && !hasFault) healthy.push(HIP_LABELS[i]);
+    }
+    if (healthy.length) {
+      return {
+        locked: true,
+        reason: `目標髖在線且健康（${healthy.join("、")}），已鎖定 0x15（防 online MIT 0xFB 中斷小米 1.5 Hz 心跳）`,
+      };
+    }
+    return { locked: false, reason: "目標髖已確認離線或回報故障，允許執行 0x15 清故障" };
+  }
+
+  global.MC02Ui = {
+    esc,
+    fmtBytes,
+    fmtClockMs,
+    dotTextSvg,
+    SVG_ICONS,
+    computeOrbitStatus,
+    renderMatrixBar,
+    updateMatrixBar,
+    evalClearHipLock,
+    renderLinkTab,
+    renderInputTab,
+    renderPoseTab,
+    renderScopeTab,
+    renderPolicyTab,
+    renderSerialRecTab,
+    renderHajimiTab,
+  };
+})(window);

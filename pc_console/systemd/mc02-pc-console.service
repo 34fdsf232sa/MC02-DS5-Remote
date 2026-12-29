@@ -1,0 +1,20 @@
+[Unit]
+Description=MC02 Wheel-Leg Robot PC Web Debug Console
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+# Replace USER and WorkingDirectory with your NUC username and clone path
+User=nuc
+Group=nuc
+SupplementaryGroups=dialout
+WorkingDirectory=/opt/MC02-DS5-Remote/pc_console
+ExecStart=/usr/bin/python3 -m mc02_console --host 0.0.0.0 --port 8765 --no-browser --enable-pty --enable-tcp-cli --enable-vofa
+Restart=on-failure
+RestartSec=3
+StandardOutput=journal
+StandardError=journal
+
+[Install]
+WantedBy=multi-user.target

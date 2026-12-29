@@ -1,0 +1,1913 @@
+"""Binary wire protocol matching `protocol/include/ds5_remote/protocol.h` byte-for-byte."""
+
+from __future__ import annotations
+
+import math
+import struct
+from dataclasses import asdict, dataclass, field
+from typing import Dict, List, Optional, Sequence, Tuple, Union
+
+SOF0 = 0xA5
+SOF1 = 0x5A
+DEFAULT_WIFI_HOST = "192.168.4.1"
+DEFAULT_BROADCAST_HOST = "192.168.4.255"
+DEFAULT_UDP_PORT = 14550
+DEFAULT_PICO_CLI_TCP_PORT = 2323
+DEFAULT_BAUDRATE = 921600
+TIMEOUT_MS = 80
+MAX_FRAME_SIZE = 128
+
+# Message types
+MSG_CMD_UP = 0x01
+MSG_APP_CMD_UP = 0x02
+MSG_APP_HELLO = 0x03
+MSG_KEYMAP_CFG_UP = 0x04
+MSG_CLI_TX_UP = 0x05
+RESERVED_UPLINK_MSG_RANGE = (0x06, 0x07)
+MSG_FEEDBACK_DOWN = 0x81
+MSG_TELEMETRY_DOWN = 0x82
+MSG_ACK_DOWN = 0x83
+MSG_BRIDGE_STATUS_DOWN = 0x84
+MSG_CLI_RX_DOWN = 0x85
+MSG_TELEMETRY_EXT_DOWN = 0x86
+MSG_KEYMAP_CFG_DOWN = 0x87
+MSG_TELEMETRY_GIMBAL_RESERVED = 0x88
+MSG_PICO_DIAG_RESERVED = 0x89
+
+# Fixed frame sizes in bytes
+SIZE_CMD_UP = 22
+SIZE_APP_CMD_UP = 28
+SIZE_APP_HELLO = 8
+SIZE_KEYMAP_CFG = 64
+SIZE_CLI_TX_UP = 64
+SIZE_FEEDBACK_DOWN = 12
+SIZE_TELEMETRY_DOWN = 84
+SIZE_ACK_DOWN = 24
+SIZE_BRIDGE_STATUS_DOWN = 36
+SIZE_CLI_RX_DOWN = 64
+SIZE_TELEMETRY_EXT_DOWN = 96
+SIZE_KEYMAP_CFG_DOWN = 64
+
+EXPECTED_FRAME_SIZES: Dict[int, int] = {
+    MSG_CMD_UP: SIZE_CMD_UP,
+    MSG_APP_CMD_UP: SIZE_APP_CMD_UP,
+    MSG_APP_HELLO: SIZE_APP_HELLO,
+    MSG_KEYMAP_CFG_UP: SIZE_KEYMAP_CFG,
+    MSG_CLI_TX_UP: SIZE_CLI_TX_UP,
+    MSG_FEEDBACK_DOWN: SIZE_FEEDBACK_DOWN,
+    MSG_TELEMETRY_DOWN: SIZE_TELEMETRY_DOWN,
+    MSG_ACK_DOWN: SIZE_ACK_DOWN,
+    MSG_BRIDGE_STATUS_DOWN: SIZE_BRIDGE_STATUS_DOWN,
+    MSG_CLI_RX_DOWN: SIZE_CLI_RX_DOWN,
+    MSG_TELEMETRY_EXT_DOWN: SIZE_TELEMETRY_EXT_DOWN,
+    MSG_KEYMAP_CFG_DOWN: SIZE_KEYMAP_CFG_DOWN,
+}
+
+DOWNLINK_MSG_TYPES = frozenset({
+    MSG_TELEMETRY_DOWN,
+    MSG_ACK_DOWN,
+    MSG_BRIDGE_STATUS_DOWN,
+    MSG_CLI_RX_DOWN,
+    MSG_TELEMETRY_EXT_DOWN,
+    MSG_KEYMAP_CFG_DOWN,
+})
+
+# 0x02 command IDs (0x02..0x08 are deprecated reserved IDs kept only for wire compatibility)
+ACT_EMERGENCY_STOP = 0x01
+ACT_PING_SENSORS = 0x02
+ACT_CALIBRATE_IMU = 0x03
+ACT_SET_IMU_AXIS_MAP = 0x04
+ACT_ZERO_HIPS_NOMINAL = 0x05
+ACT_ZERO_HIPS_PRESET = 0x06
+ACT_SET_HIP_ZERO_CUSTOM = 0x07
+ACT_SET_WHEEL_MAP = 0x08
+ACT_SET_MODEL_AND_MIT = 0x09
+ACT_SET_TORQUE_SCALE = 0x0A
+ACT_SET_TELEOP_LIMITS = 0x0B
+ACT_ARM_TELEOP = 0x0C
+ACT_TIMED_RUN = 0x0D
+ACT_RUN_BENCHMARK = 0x0E
+ACT_SET_STANDUP_MODE = 0x0F
+ACT_TRIGGER_RECOVERY = 0x10
+ACT_SET_CHASSIS_MODE = 0x11
+ACT_ZERO_HIPS_FLOOR = 0x12
+ACT_READ_HIP_DIAG = 0x13
+ACT_ZERO_HIPS_MEASURED = 0x14
+ACT_CLEAR_HIP_ERROR = 0x15
+ACT_SET_IDLE_HIP_POLL = 0x16
+ACT_STAND_PREFLIGHT = 0x17
+ACT_SET_SAFE_PROFILE = 0x18
+ACT_SET_BUZZER_CFG = 0x19
+
+# 0x18 safe profile bounds (p0..p5)
+SAFE_PROFILE_MAX = 5
+
+# 0x19 buzzer control ops & tiers (Tier 1 TIM12_CH2 NPWM / Tier 2 ADPCM)
+BUZZER_OP_QUERY = 0
+BUZZER_OP_UNMUTE = 1
+BUZZER_OP_MUTE_STOP = 2
+BUZZER_OP_TEST_TONE = 3
+BUZZER_TONE_MAX = 15
+BUZZER_TIER_NPWM = 1
+BUZZER_TIER_ADPCM = 2
+
+# 0x17 read-only P2 preflight schema tag
+STAND_PREFLIGHT_V1_P2 = 0x5102
+
+# 0x12 floor zero ops
+ZERO_FLOOR_OP_CHECK = 0
+ZERO_FLOOR_OP_COMMIT = 1
+ZERO_FLOOR_OP_SHOW = 2
+
+# Firmware sync & bus isolation metadata
+FIRMWARE_SYNC_TAG = "v6.3 vNext · 289eb3a · v3b best"
+BUS_FDCAN1_SUMMARY = "FDCAN1: 四髖 CyberGear (LF=5, LR=3, RF=4, RR=2) · 獨立匯流排"
+BUS_FDCAN2_SUMMARY = "FDCAN2: 雙輪電調 / 雲台 (與四髖 FDCAN1 硬隔離)"
+
+# Command / observation physical limits (v6.3)
+OBS_DIM_V63 = 145
+OBS_STACK_V63 = 5
+OBS_STEP_DIM_V63 = 29
+HIP_Q_LIMIT_RAD = 0.80
+HIP_PAIR_DIFF_MIN_RAD = -1.16
+HIP_PAIR_DIFF_MAX_RAD = 1.06
+HIP_TORQUE_LIMIT_NM = 18.0
+WHEEL_TORQUE_LIMIT_NM = 4.1633
+
+# 0x09 SET_MODEL_AND_MIT bitmasks
+MODEL_MIT_BIT_FULL = 1 << 0
+MODEL_MIT_BIT_PURE_TORQUE = 1 << 1
+MODEL_MIT_BIT_LQR_ROUTE = 1 << 2
+MODEL_MIT_BIT_LEGACY_DIRECT = 1 << 3
+
+# 0x83 ACK detail codes for 0x0C / 0x0D / 0x15
+ACK_DETAIL_IMU_OFFLINE = 0x100
+ACK_DETAIL_STOP_INCOMPLETE = 0x200
+ACK_DETAIL_HIP_ONLINE_HEALTHY = 0x1501
+
+# 0x14 ZERO_HIPS_MEASURED ACK detail_u32 / reserved_u32 bitmasks
+ZERO_MEASURED_NS_HIP_MOVING = 1 << 0
+ZERO_MEASURED_NS_SAMPLE_SKEW = 1 << 1
+ZERO_MEASURED_NS_GYRO_MOVING = 1 << 2
+ZERO_MEASURED_NS_IMU_TILT_Z = 1 << 3
+ZERO_MEASURED_NS_IMU_TILT_XY = 1 << 4
+
+ZERO_MEASURED_OFFLINE_HIP_LF = 1 << 0
+ZERO_MEASURED_OFFLINE_HIP_LR = 1 << 1
+ZERO_MEASURED_OFFLINE_HIP_RF = 1 << 2
+ZERO_MEASURED_OFFLINE_HIP_RR = 1 << 3
+ZERO_MEASURED_OFFLINE_IMU = 1 << 4
+
+ZERO_MEASURED_RSV_FLASH_OK = 1 << 0
+ZERO_MEASURED_RSV_FLASH_ERR = 1 << 1
+
+ACT_PICO_RUMBLE_LED_TEST = 0x20
+ACT_PICO_LOCK_DS5_MAC = 0x21
+ACT_PICO_FORGET_BT_KEYS = 0x22
+ACT_PICO_ENTER_BOOTSEL = 0x23
+PICO_BOOTSEL_MAGIC = 0xB0
+ACT_PICO_GET_KEYMAP = 0x24
+ACT_PICO_GET_VERSION = 0x25
+
+# 0x25 Pico capability flags (reserved_u32)
+PICO_CAP_CLI_0X05 = 1 << 0
+PICO_CAP_PROFILE_0X18 = 1 << 1
+PICO_CAP_SWD_STAGE = 1 << 2
+PICO_CAP_SELF_OTA = 1 << 3
+
+# Reserved future gimbal/shoot/referee command ID block
+RESERVED_GIMBAL_CMD_RANGE = (0x30, 0x3F)
+
+DEPRECATED_ACT_IDS = frozenset(range(0x02, 0x09))
+RETIRED_ACT_IDS = frozenset({ACT_ZERO_HIPS_FLOOR})
+
+# 0x83 ACK status codes
+ACK_OK = 0x00
+ACK_ERR_ARMED = 0x01
+ACK_ERR_SENSOR_OFFLINE = 0x02
+ACK_ERR_INVALID_ARG = 0x03
+ACK_ERR_NOT_STATIONARY = 0x04
+ACK_ERR_UNSUPPORTED = 0x05
+
+# 0x82 status_flags bitmasks
+TLM_STATUS_ARMED = 1 << 0
+TLM_STATUS_HW_ENABLED = 1 << 1
+TLM_STATUS_IMU_ONLINE = 1 << 2
+TLM_STATUS_HIPS_ONLINE = 1 << 3
+TLM_STATUS_WHEELS_ONLINE = 1 << 4
+TLM_STATUS_DS5_ONLINE = 1 << 5
+TLM_STATUS_DS5_DEADMAN = 1 << 6
+TLM_STATUS_FULL_MODEL = 1 << 7
+
+# 0x82 config_flags bitmasks
+TLM_CFG_PURE_TORQUE = 1 << 0
+TLM_CFG_WL_ESC_SHIFT = 1
+TLM_CFG_WR_ESC_SHIFT = 3
+TLM_CFG_WL_SIGN_NEG = 1 << 5
+TLM_CFG_WR_SIGN_NEG = 1 << 6
+TLM_CFG_PICO_BT_ONLINE = 1 << 7
+
+# 0x82 motor_online_mask bitmasks
+MOTOR_MASK_HIP_LF = 1 << 0
+MOTOR_MASK_HIP_LR = 1 << 1
+MOTOR_MASK_HIP_RF = 1 << 2
+MOTOR_MASK_HIP_RR = 1 << 3
+MOTOR_MASK_WHEEL_L = 1 << 4
+MOTOR_MASK_WHEEL_R = 1 << 5
+
+# 0x84 bridge_flags bitmasks
+BRIDGE_FLAG_BT_CONNECTED = 1 << 0
+BRIDGE_FLAG_DEADMAN_L1 = 1 << 1
+BRIDGE_FLAG_MC02_ALIVE = 1 << 2
+BRIDGE_FLAG_MAC_LOCKED = 1 << 3
+BRIDGE_FLAG_BLE_CONNECTED = 1 << 4
+BRIDGE_FLAG_WIFI_AP_UP = 1 << 5
+
+# 0x86 guard_flags bitmasks
+GUARD_PITCH_OK = 1 << 0
+GUARD_ROLL_OK = 1 << 1
+GUARD_GYRO_OK = 1 << 2
+GUARD_V_EST_OK = 1 << 3
+GUARD_HIP_NOM_OK = 1 << 4
+GUARD_STAGGER_OK = 1 << 5
+GUARD_HIP_DIFF_TRIPPED = 1 << 6
+GUARD_GIMBAL_HOLD_ACTIVE = 1 << 7
+
+# DS5 physical buttons
+BTN_CROSS = 1 << 0
+BTN_CIRCLE = 1 << 1
+BTN_SQUARE = 1 << 2
+BTN_TRIANGLE = 1 << 3
+BTN_L1 = 1 << 4
+BTN_R1 = 1 << 5
+BTN_L2_DIG = 1 << 6
+BTN_R2_DIG = 1 << 7
+BTN_L3 = 1 << 8
+BTN_R3 = 1 << 9
+BTN_UP = 1 << 10
+BTN_DOWN = 1 << 11
+BTN_LEFT = 1 << 12
+BTN_RIGHT = 1 << 13
+BTN_CREATE = 1 << 14
+BTN_OPTIONS = 1 << 15
+
+# Dynamic keymap axis source IDs
+SRC_NONE = 0
+SRC_LX = 1
+SRC_LY = 2
+SRC_RX = 3
+SRC_RY = 4
+SRC_L2 = 5
+SRC_R2 = 6
+SRC_R2_MINUS_L2 = 7
+SRC_DPAD_Y = 8
+SRC_DPAD_X = 9
+SRC_R1_MINUS_L1 = 10
+
+# Keymap preset IDs
+KEYMAP_PRESET_MC02_DEFAULT = 0
+KEYMAP_PRESET_YUELU_RM = 1
+KEYMAP_PRESET_SCUT_FPS = 2
+KEYMAP_PRESET_SJTU_COMP = 3
+KEYMAP_PRESET_HKUST_WL = 4
+KEYMAP_PRESET_CUSTOM = 255
+
+# Keymap profile flags
+KEYMAP_FLAG_PERSIST_FLASH = 1 << 0
+KEYMAP_FLAG_DEADMAN_LATCH = 1 << 1
+
+# Standup mode / phase / chassis mode enums (0x0F strictly 0..4)
+STANDUP_MODE_RL_UNIFIED_HEADLESS = 0
+STANDUP_MODE_LQR_HEADLESS = 1
+STANDUP_MODE_RL_UNIFIED_FULL = 2
+STANDUP_MODE_LQR_TO_RL_FULL = 3
+STANDUP_MODE_LEGACY_DIRECT = 4
+STANDUP_MODE_MAX = 4
+
+STANDUP_PHASE_IDLE = 0
+STANDUP_PHASE_RAMP = 1
+STANDUP_PHASE_GATE_HOLD = 2
+STANDUP_PHASE_BLEND = 3
+STANDUP_PHASE_RL_ACTIVE = 4
+STANDUP_PHASE_RECOVERY = 5
+STANDUP_PHASE_FAULT = 6
+
+CHASSIS_MODE_FOLLOW = 0
+CHASSIS_MODE_SPIN = 1
+CHASSIS_MODE_INDEPENDENT = 2
+CHASSIS_MODE_CROUCH = 3
+
+NOMINAL_HIPS_RAD = (0.425, -0.225, 0.425, -0.225)
+PRESET_HIP_OFFSETS_RAD = (0.1679, -1.9874, -0.1683, 1.9870)
+HIP_NAMES = ("LF 左前 (ID5)", "LR 左後 (ID3)", "RF 右前 (ID4)", "RR 右後 (ID2)")
+
+_APP_HELLO_STRUCT = struct.Struct("<BBBBBBH")
+_APP_CMD_STRUCT = struct.Struct("<BBBBBB4h3fH")
+_CMD_UP_STRUCT = struct.Struct("<BBBBhhhhHHHBBH")
+_FEEDBACK_STRUCT = struct.Struct("<10BH")
+_TELEMETRY_STRUCT = struct.Struct("<BBBBI4B29h2B3H4BH")
+_ACK_STRUCT = struct.Struct("<6B4h2IH")
+_BRIDGE_STATUS_STRUCT = struct.Struct("<4BI2B6s4h6H")
+_CLI_RX_STRUCT = struct.Struct("<5B57sH")
+_CLI_TX_STRUCT = _CLI_RX_STRUCT
+_TELEMETRY_EXT_STRUCT = struct.Struct("<4BI8h4B2B4B19hHhH6BH8sH")
+
+assert _CMD_UP_STRUCT.size == SIZE_CMD_UP
+assert _APP_CMD_STRUCT.size == SIZE_APP_CMD_UP
+assert _APP_HELLO_STRUCT.size == SIZE_APP_HELLO
+assert _FEEDBACK_STRUCT.size == SIZE_FEEDBACK_DOWN
+assert _TELEMETRY_STRUCT.size == SIZE_TELEMETRY_DOWN
+assert _ACK_STRUCT.size == SIZE_ACK_DOWN
+assert _BRIDGE_STATUS_STRUCT.size == SIZE_BRIDGE_STATUS_DOWN
+assert _CLI_RX_STRUCT.size == SIZE_CLI_RX_DOWN
+assert _CLI_TX_STRUCT.size == SIZE_CLI_TX_UP
+assert _TELEMETRY_EXT_STRUCT.size == SIZE_TELEMETRY_EXT_DOWN
+
+
+def expected_frame_size(msg_type: int) -> int:
+    return EXPECTED_FRAME_SIZES.get(msg_type & 0xFF, 0)
+
+
+def crc16_ccitt(data: Union[bytes, bytearray, memoryview]) -> int:
+    """CRC-16/CCITT-FALSE (poly=0x1021, init=0xFFFF) matching protocol.h."""
+    crc = 0xFFFF
+    for b in data:
+        crc ^= (b & 0xFF) << 8
+        for _ in range(8):
+            if crc & 0x8000:
+                crc = ((crc << 1) ^ 0x1021) & 0xFFFF
+            else:
+                crc = (crc << 1) & 0xFFFF
+    return crc
+
+
+def rl_mode_name(mode: int) -> str:
+    return {
+        0: "Disabled (安全鎖定)",
+        1: "SoftStart (緩啟動)",
+        2: "Active (閉環平衡)",
+        3: "Fault (故障保護)",
+    }.get(mode, f"Unknown({mode})")
+
+
+def rl_fault_name(fault: int) -> str:
+    return {
+        0: "無故障",
+        1: "IMU 超時離線 (ImuTimeout)",
+        2: "髖關節超時離線 (HipTimeout)",
+        3: "驅動輪超時離線 (WheelTimeout)",
+        4: "機身傾角超限 (TiltExceeded)",
+        5: "髖角行程/差角超限 (JointLimitExceeded)",
+        6: "類神經網路推論異常 (InferenceFailed)",
+        7: "起身逾時 (StandupTimeout)",
+        8: "CAN 發送失敗 (CanTxFailed)",
+    }.get(fault, f"未知故障({fault})")
+
+
+def model_kind_name(kind: int) -> str:
+    return "kFullVehicle (145D)" if kind else "kChassisOnly (145D)"
+
+
+def resolve_standup_from_0x09(arg_u8: int) -> Tuple[int, int, int]:
+    """Decode 0x09 arg_u8 bits 0..3 into (model_kind, mit_target, standup_target)."""
+    model_kind = 1 if (arg_u8 & MODEL_MIT_BIT_FULL) != 0 else 0
+    mit_target = 1 if (arg_u8 & MODEL_MIT_BIT_PURE_TORQUE) != 0 else 0
+    legacy_direct = (arg_u8 & MODEL_MIT_BIT_LEGACY_DIRECT) != 0
+    lqr_route = (arg_u8 & MODEL_MIT_BIT_LQR_ROUTE) != 0
+    if legacy_direct:
+        standup_target = STANDUP_MODE_LEGACY_DIRECT
+    elif lqr_route:
+        standup_target = STANDUP_MODE_LQR_TO_RL_FULL if model_kind else STANDUP_MODE_LQR_HEADLESS
+    else:
+        standup_target = (
+            STANDUP_MODE_RL_UNIFIED_FULL if model_kind else STANDUP_MODE_RL_UNIFIED_HEADLESS
+        )
+    return (model_kind, mit_target, standup_target)
+
+
+def ack_status_message(status: int) -> str:
+    return {
+        ACK_OK: "執行成功",
+        ACK_ERR_ARMED: "底盤處於解鎖態，請先點擊【急停 / 鎖定】後再執行操作",
+        ACK_ERR_SENSOR_OFFLINE: "關鍵感測器或電機無回饋，請檢查 CAN / 24V 供電",
+        ACK_ERR_INVALID_ARG: "參數越界或格式非法",
+        ACK_ERR_NOT_STATIONARY: "取樣期間偵測到車身晃動，請保持靜止後重試",
+        ACK_ERR_UNSUPPORTED: "目標韌體不支援該指令",
+    }.get(status, f"未知應答狀態 ({status})")
+
+
+def preflight_fault_message(fault: int) -> str:
+    return {
+        0: "無故障",
+        4: "TILT_EXCEEDED · 啟動傾角超限",
+        5: "關節角或髖差超限",
+        9: "擺角超限",
+        10: "START_FOLD · 折疊量超限（以韌體拒絕為準）",
+        11: "左右腿不對稱",
+        12: "運動速度超限",
+        13: "缺少三輪新鮮有效 MIT 回饋",
+        14: "回饋幀異常",
+        15: "控制採樣間隙超限",
+        16: "急停狀態",
+    }.get(fault, f"韌體拒絕 fault={fault}")
+
+
+def ack_detail_message(
+    cmd_id: int,
+    status: int,
+    result_i16: Sequence[int],
+    detail_u32: int,
+    reserved_u32: int = 0,
+) -> str:
+    if cmd_id == ACT_STAND_PREFLIGHT:
+        fault_code = int(result_i16[0]) if len(result_i16) >= 1 else -1
+        schema_tag = (int(result_i16[1]) & 0xFFFF) if len(result_i16) >= 2 else 0
+        schema_ok = (
+            len(result_i16) >= 4
+            and schema_tag == STAND_PREFLIGHT_V1_P2
+            and reserved_u32 == 0
+        )
+        if status == ACK_ERR_UNSUPPORTED:
+            return "韌體不支援 0x17 V1 P2，或當前配置不符合 P2"
+        if not schema_ok:
+            return f"schema=0x{schema_tag:04X}, nonce=0x{detail_u32:08X}, rsv=0x{reserved_u32:X}"
+        cfg_ver = (int(result_i16[2]) & 0xFFFF) | ((int(result_i16[3]) & 0xFFFF) << 16)
+        if status == ACK_OK and fault_code == 0:
+            return f"P2 V1 通過 (0x5102), cfg=0x{cfg_ver:08X}, nonce=0x{detail_u32:08X}"
+        if status == ACK_ERR_NOT_STATIONARY:
+            return f"{preflight_fault_message(fault_code)} (cfg=0x{cfg_ver:08X}, nonce=0x{detail_u32:08X})"
+        return f"fault={fault_code} ({preflight_fault_message(fault_code)}), cfg=0x{cfg_ver:08X}, nonce=0x{detail_u32:08X}"
+    if cmd_id == ACT_ZERO_HIPS_FLOOR and len(result_i16) >= 4:
+        mrad = f"LF/LR/RF/RR={result_i16[0]}/{result_i16[1]}/{result_i16[2]}/{result_i16[3]} mrad"
+        if detail_u32 != 0:
+            return f"{mrad}, detail=0x{detail_u32:X}"
+        return mrad
+    if cmd_id == ACT_ZERO_HIPS_MEASURED:
+        parts = []
+        if len(result_i16) >= 4 and (status == ACK_OK or any(v != 0 for v in result_i16[:4])):
+            parts.append(
+                f"LF/LR/RF/RR={result_i16[0]}/{result_i16[1]}/{result_i16[2]}/{result_i16[3]} mrad"
+            )
+        if status == ACK_ERR_NOT_STATIONARY and detail_u32 != 0:
+            ns_bits = (
+                (ZERO_MEASURED_NS_HIP_MOVING, "hip_moving"),
+                (ZERO_MEASURED_NS_SAMPLE_SKEW, "sample_skew"),
+                (ZERO_MEASURED_NS_GYRO_MOVING, "gyro_moving"),
+                (ZERO_MEASURED_NS_IMU_TILT_Z, "imu_tilt_z"),
+                (ZERO_MEASURED_NS_IMU_TILT_XY, "imu_tilt_xy"),
+            )
+            flags = [name for bit, name in ns_bits if (detail_u32 & bit) != 0]
+            known_mask = sum(bit for bit, _ in ns_bits)
+            extra = detail_u32 & ~known_mask
+            if extra != 0:
+                flags.append(f"extra=0x{extra:X}")
+            parts.append(f"not_stationary(0x{detail_u32:X}: {', '.join(flags)})")
+        elif status == ACK_ERR_SENSOR_OFFLINE and detail_u32 != 0:
+            off_bits = (
+                (ZERO_MEASURED_OFFLINE_HIP_LF, "LF"),
+                (ZERO_MEASURED_OFFLINE_HIP_LR, "LR"),
+                (ZERO_MEASURED_OFFLINE_HIP_RF, "RF"),
+                (ZERO_MEASURED_OFFLINE_HIP_RR, "RR"),
+                (ZERO_MEASURED_OFFLINE_IMU, "IMU"),
+            )
+            flags = [name for bit, name in off_bits if (detail_u32 & bit) != 0]
+            known_mask = sum(bit for bit, _ in off_bits)
+            extra = detail_u32 & ~known_mask
+            if extra != 0:
+                flags.append(f"extra=0x{extra:X}")
+            parts.append(f"offline(0x{detail_u32:X}: {', '.join(flags)})")
+        elif detail_u32 != 0:
+            parts.append(f"detail=0x{detail_u32:X}")
+        if status == ACK_OK:
+            if (reserved_u32 & ZERO_MEASURED_RSV_FLASH_OK) != 0:
+                parts.append("Sector 7 Flash persisted OK")
+            if (reserved_u32 & ZERO_MEASURED_RSV_FLASH_ERR) != 0:
+                parts.append("Sector 7 Flash write error (RAM updated)")
+            extra_rsv = reserved_u32 & ~(ZERO_MEASURED_RSV_FLASH_OK | ZERO_MEASURED_RSV_FLASH_ERR)
+            if extra_rsv != 0:
+                parts.append(f"rsv=0x{reserved_u32:X}")
+        elif reserved_u32 != 0:
+            parts.append(f"rsv=0x{reserved_u32:X}")
+        return ", ".join(parts)
+    if (
+        cmd_id == ACT_CLEAR_HIP_ERROR
+        and status == ACK_ERR_UNSUPPORTED
+        and detail_u32 == ACK_DETAIL_HIP_ONLINE_HEALTHY
+    ):
+        return "target hip is online and healthy; MCU refused MIT 0xFB clear (0x1501)"
+    if cmd_id in (ACT_READ_HIP_DIAG, ACT_CLEAR_HIP_ERROR, ACT_SET_IDLE_HIP_POLL):
+        parts: List[str] = []
+        if len(result_i16) >= 4 and any(v != 0 for v in result_i16):
+            parts.append(f"r={result_i16[0]}/{result_i16[1]}/{result_i16[2]}/{result_i16[3]}")
+        if detail_u32 != 0:
+            parts.append(f"detail=0x{detail_u32:X}")
+        if reserved_u32 != 0:
+            parts.append(f"rsv=0x{reserved_u32:X}")
+        return ", ".join(parts)
+    if cmd_id in (ACT_ARM_TELEOP, ACT_TIMED_RUN) and status == ACK_ERR_SENSOR_OFFLINE:
+        parts = []
+        if (detail_u32 & ACK_DETAIL_IMU_OFFLINE) != 0:
+            parts.append("IMU 離線 (0x100)")
+        if (detail_u32 & ACK_DETAIL_STOP_INCOMPLETE) != 0:
+            parts.append("停機未完成 StopIncomplete (0x200)")
+        if parts:
+            rem = detail_u32 & ~(ACK_DETAIL_IMU_OFFLINE | ACK_DETAIL_STOP_INCOMPLETE)
+            if rem != 0:
+                parts.append(f"detail=0x{rem:X}")
+            return " / ".join(parts)
+        if detail_u32 != 0:
+            return f"detail=0x{detail_u32:X}"
+    if status == ACK_OK and cmd_id == ACT_SET_STANDUP_MODE and len(result_i16) >= 2:
+        return (
+            f"standup={standup_mode_code(result_i16[0])}({result_i16[0]}), "
+            f"model={model_kind_name(result_i16[1])}"
+        )
+    if status == ACK_OK and cmd_id == ACT_SET_MODEL_AND_MIT and len(result_i16) >= 3:
+        mit_lbl = "PureTorque" if result_i16[1] else "Impedance"
+        return (
+            f"model={model_kind_name(result_i16[0])}, mit={mit_lbl}, "
+            f"standup={standup_mode_code(result_i16[2])}({result_i16[2]})"
+        )
+    if status == ACK_OK and cmd_id == ACT_RUN_BENCHMARK and len(result_i16) >= 3:
+        return f"min/avg/max={result_i16[0]}/{result_i16[1]}/{result_i16[2]} us"
+    if status == ACK_OK and cmd_id == ACT_SET_SAFE_PROFILE and len(result_i16) >= 4:
+        pidx = int(result_i16[0])
+        sm = int(result_i16[1])
+        hip_nm = int(result_i16[2]) / 100.0
+        whl_nm = int(result_i16[3]) / 100.0
+        start_deg = (reserved_u32 & 0xFFFF) / 100.0
+        run_deg = ((reserved_u32 >> 16) & 0xFFFF) / 100.0
+        return (
+            f"profile=p{pidx} ({standup_mode_code(sm)}), raw_lim={hip_nm:.2f}/{whl_nm:.4f} Nm, "
+            f"cfg=0x{detail_u32:08X}, tilt={start_deg:.2f}/{run_deg:.2f}°"
+        )
+    if status == ACK_OK and cmd_id == ACT_SET_BUZZER_CFG and len(result_i16) >= 4:
+        tier_lbl = "ADPCM" if result_i16[3] == BUZZER_TIER_ADPCM else (
+            "NPWM" if result_i16[3] == BUZZER_TIER_NPWM else f"TIER({result_i16[3]})"
+        )
+        return (
+            f"muted={int(bool(result_i16[0]))}, playing={int(bool(result_i16[1]))}, "
+            f"tone={int(result_i16[2])}, tier={tier_lbl}"
+        )
+    if status == ACK_OK and cmd_id == ACT_PICO_GET_VERSION and len(result_i16) >= 4:
+        return (
+            f"v{int(result_i16[0])}.{int(result_i16[1])}.{int(result_i16[2])} "
+            f"proto={int(result_i16[3])} hash=0x{detail_u32:08X} caps=0x{reserved_u32:X}"
+        )
+    if status != ACK_OK and detail_u32 != 0:
+        return f"detail=0x{detail_u32:X}"
+    return ""
+
+
+def cmd_name(cmd_id: int) -> str:
+    return {
+        ACT_EMERGENCY_STOP: "緊急停機",
+        ACT_PING_SENSORS: "總線零增益體檢 [已棄用]",
+        ACT_CALIBRATE_IMU: "IMU 靜止校準 [已棄用]",
+        ACT_SET_IMU_AXIS_MAP: "寫入 IMU 軸映射 [已棄用]",
+        ACT_ZERO_HIPS_NOMINAL: "捕獲四髖零點 [已棄用]",
+        ACT_ZERO_HIPS_PRESET: "應用預設零點 [已棄用]",
+        ACT_SET_HIP_ZERO_CUSTOM: "微調四髖零點 [已棄用]",
+        ACT_SET_WHEEL_MAP: "更新雙輪映射 [已棄用]",
+        ACT_SET_MODEL_AND_MIT: "切換策略模型 / MIT 模式",
+        ACT_SET_TORQUE_SCALE: "更新力矩安全總增益",
+        ACT_SET_TELEOP_LIMITS: "更新遙控速度/高度限幅",
+        ACT_ARM_TELEOP: "切換遙控解鎖狀態",
+        ACT_TIMED_RUN: "吊架定時平衡試運行",
+        ACT_RUN_BENCHMARK: "Cortex-M7 推論基準測試",
+        ACT_SET_STANDUP_MODE: "切換起身模式 / 雲台保持",
+        ACT_TRIGGER_RECOVERY: "觸發 360° 倒地自扶正 [v6.3 保留]",
+        ACT_SET_CHASSIS_MODE: "切換底盤運動模態 [v6.3 保留]",
+        ACT_ZERO_HIPS_FLOOR: "平地髖關節歸零 [已退役 0x12 · 無 HZC1 Flash 區]",
+        ACT_READ_HIP_DIAG: "讀取四髖失能診斷 [0x13]",
+        ACT_ZERO_HIPS_MEASURED: "小腿垂直/實測髖歸零 [0x14]",
+        ACT_CLEAR_HIP_ERROR: "清除髖關節電機故障 [0x15]",
+        ACT_SET_IDLE_HIP_POLL: "設定失能髖關節限時輪詢 [0x16]",
+        ACT_STAND_PREFLIGHT: "P2 只讀起身預檢 V1 [0x17]",
+        ACT_SET_SAFE_PROFILE: "切換安全配置檔 p0..p5 [0x18]",
+        ACT_SET_BUZZER_CFG: "蜂鳴器靜音 / 測試控制 [0x19]",
+        ACT_PICO_RUMBLE_LED_TEST: "手柄燈條與震動測試",
+        ACT_PICO_LOCK_DS5_MAC: "手柄藍牙 MAC 白名單綁定",
+        ACT_PICO_FORGET_BT_KEYS: "清除 Pico 藍牙配對金鑰",
+        ACT_PICO_ENTER_BOOTSEL: "Pico 進入 BOOTSEL 刷機模式",
+        ACT_PICO_GET_KEYMAP: "讀取 Pico 當前鍵位配置",
+        ACT_PICO_GET_VERSION: "查詢 Pico 韌體版本 [0x25]",
+    }.get(cmd_id, f"指令 0x{cmd_id:02X}")
+
+
+STANDUP_MODES: Tuple[Tuple[int, str, str, str], ...] = (
+    (0, "rl_unified_headless", "無頭 RL v6.3", "裸底盤 kChassisOnly (145D) 一體起身與平衡行走"),
+    (1, "lqr_headless", "無頭 LQR->RL", "裸底盤 LQR+VMC 起身門控切換至 RL"),
+    (2, "rl_unified_full", "全車 RL v6.3", "全車 kFullVehicle (145D) 一體起身與平衡行走"),
+    (3, "lqr_to_rl_full", "全車 LQR->RL", "全車 LQR 起立門控融合切換至 RL"),
+    (4, "legacy_direct", "Legacy Direct", "直入 RL 舊版路徑（跳過站起階段機）"),
+)
+
+# Round 1 6s/8s ground self-standup safe profiles (MC02-Infantry p0..p5)
+GROUND_PROFILES: Tuple[Dict[str, object], ...] = (
+    {
+        "id": "p0",
+        "name": "dry6",
+        "standup_mode": STANDUP_MODE_RL_UNIFIED_HEADLESS,
+        "standup_label": "rl_headless",
+        "torque_scale": 0.0,
+        "hip_limit_nm": 0.0,
+        "wheel_limit_nm": 0.0,
+        "start_up_z": None,
+        "run_up_z": None,
+        "duration_s": 6,
+    },
+    {
+        "id": "p1",
+        "name": "probe6",
+        "standup_mode": STANDUP_MODE_RL_UNIFIED_HEADLESS,
+        "standup_label": "rl_headless",
+        "torque_scale": 0.35,
+        "hip_limit_nm": 10.0,
+        "wheel_limit_nm": 1.5,
+        "start_up_z": None,
+        "run_up_z": None,
+        "duration_s": 6,
+    },
+    {
+        "id": "p2",
+        "name": "stand6_safe",
+        "standup_mode": STANDUP_MODE_RL_UNIFIED_HEADLESS,
+        "standup_label": "rl_headless",
+        "torque_scale": 1.0,
+        "hip_limit_nm": 12.5,
+        "wheel_limit_nm": 3.0,
+        "start_up_z": 0.940,
+        "run_up_z": 0.800,
+        "duration_s": 6,
+    },
+    {
+        "id": "p3",
+        "name": "stand8_std",
+        "standup_mode": STANDUP_MODE_RL_UNIFIED_HEADLESS,
+        "standup_label": "rl_headless",
+        "torque_scale": 1.0,
+        "hip_limit_nm": 15.5,
+        "wheel_limit_nm": 3.8,
+        "start_up_z": 0.906,
+        "run_up_z": 0.766,
+        "duration_s": 8,
+    },
+    {
+        "id": "p4",
+        "name": "stand8_full",
+        "standup_mode": STANDUP_MODE_RL_UNIFIED_HEADLESS,
+        "standup_label": "rl_headless",
+        "torque_scale": 1.0,
+        "hip_limit_nm": 18.0,
+        "wheel_limit_nm": 4.1633,
+        "start_up_z": 0.866,
+        "run_up_z": 0.707,
+        "duration_s": 8,
+    },
+    {
+        "id": "p5",
+        "name": "lqr8_safe",
+        "standup_mode": STANDUP_MODE_LQR_HEADLESS,
+        "standup_label": "lqr_headless",
+        "torque_scale": 1.0,
+        "hip_limit_nm": 15.0,
+        "wheel_limit_nm": 3.5,
+        "start_up_z": 0.940,
+        "run_up_z": 0.766,
+        "duration_s": 8,
+    },
+)
+
+SCREENING_THRESHOLDS: Dict[str, float] = {
+    "loop_hz_min": 490.0,
+    "loop_hz_max": 510.0,
+    "infer_warn_us": 1500.0,
+    "infer_hard_us": 2000.0,
+    "tilt_max_deg": 14.0,
+    "q_screen_rad": 0.78,
+    "q_hard_rad": 0.80,
+    "pair_diff_screen_min_rad": -1.14,
+    "pair_diff_screen_max_rad": 1.04,
+    "pair_diff_hard_min_rad": -1.16,
+    "pair_diff_hard_max_rad": 1.06,
+    "lr_sym_max_rad": 0.08,
+    "temp_max_c": 50.0,
+    "wpm_sag_max_pct": 10.0,
+}
+
+STANDUP_PHASE_LABELS: Dict[int, str] = {
+    0: "IDLE",
+    1: "RAMP",
+    2: "GATE HOLD",
+    3: "BLEND",
+    4: "RL ACTIVE",
+    5: "RECOVERY",
+    6: "FAULT",
+}
+
+CHASSIS_MODE_LABELS: Dict[int, str] = {
+    0: "底盤跟隨",
+    1: "小陀螺",
+    2: "分離獨立",
+    3: "低姿過洞",
+}
+
+
+def standup_mode_code(mode_id: int) -> str:
+    for mid, code, _, _ in STANDUP_MODES:
+        if mid == mode_id:
+            return code
+    return "rl_unified_headless"
+
+
+def standup_phase_label(phase_id: int) -> str:
+    return STANDUP_PHASE_LABELS.get(phase_id, "IDLE")
+
+
+def chassis_mode_label(mode_id: int) -> str:
+    return CHASSIS_MODE_LABELS.get(mode_id, "底盤跟隨")
+
+
+def evaluate_screening(
+    tlm: "TelemetryFrame", wpm_status: Optional[Dict[str, object]] = None
+) -> Dict[str, object]:
+    """Evaluate Round 1 8-item ground screening criteria against live telemetry + WPM-PRO."""
+    th = SCREENING_THRESHOLDS
+
+    loop_hz = float(tlm.loop_hz)
+    if th["loop_hz_min"] <= loop_hz <= th["loop_hz_max"]:
+        loop_st = "PASS"
+    elif 470.0 <= loop_hz <= 530.0:
+        loop_st = "WARN"
+    else:
+        loop_st = "FAIL"
+
+    infer_peak = max(float(tlm.infer_last_us), float(tlm.infer_max_us))
+    if infer_peak >= th["infer_hard_us"]:
+        infer_st = "FAIL"
+    elif infer_peak >= th["infer_warn_us"]:
+        infer_st = "WARN"
+    else:
+        infer_st = "PASS"
+
+    tilt_deg = max(abs(tlm.roll_deg), abs(tlm.pitch_deg))
+    if tilt_deg >= th["tilt_max_deg"]:
+        tilt_st = "FAIL"
+    elif tilt_deg >= 11.0:
+        tilt_st = "WARN"
+    else:
+        tilt_st = "PASS"
+
+    max_q = max(abs(q) for q in tlm.q_hip_rad)
+    if max_q >= th["q_hard_rad"]:
+        q_st = "FAIL"
+    elif max_q >= th["q_screen_rad"]:
+        q_st = "WARN"
+    else:
+        q_st = "PASS"
+
+    diff_l = tlm.q_hip_rad[0] - tlm.q_hip_rad[1]
+    diff_r = tlm.q_hip_rad[2] - tlm.q_hip_rad[3]
+    if (
+        diff_l <= th["pair_diff_hard_min_rad"]
+        or diff_l >= th["pair_diff_hard_max_rad"]
+        or diff_r <= th["pair_diff_hard_min_rad"]
+        or diff_r >= th["pair_diff_hard_max_rad"]
+    ):
+        diff_st = "FAIL"
+    elif (
+        diff_l <= th["pair_diff_screen_min_rad"]
+        or diff_l >= th["pair_diff_screen_max_rad"]
+        or diff_r <= th["pair_diff_screen_min_rad"]
+        or diff_r >= th["pair_diff_screen_max_rad"]
+    ):
+        diff_st = "WARN"
+    else:
+        diff_st = "PASS"
+
+    lr_sym = max(
+        abs(tlm.q_hip_rad[0] - tlm.q_hip_rad[2]),
+        abs(tlm.q_hip_rad[1] - tlm.q_hip_rad[3]),
+    )
+    if lr_sym >= th["lr_sym_max_rad"]:
+        sym_st = "FAIL"
+    elif lr_sym >= 0.06:
+        sym_st = "WARN"
+    else:
+        sym_st = "PASS"
+
+    temp_c = float(tlm.max_motor_temp_c)
+    if temp_c >= th["temp_max_c"]:
+        temp_st = "FAIL"
+    elif temp_c >= 45.0:
+        temp_st = "WARN"
+    else:
+        temp_st = "PASS"
+
+    sag_val: Optional[float] = None
+    if isinstance(wpm_status, dict):
+        raw_sag = wpm_status.get("max_sag_pct")
+        if raw_sag is None:
+            raw_sag = wpm_status.get("sag_pct")
+        if isinstance(raw_sag, (int, float)) and math.isfinite(float(raw_sag)):
+            sag_val = float(raw_sag)
+    if sag_val is None:
+        sag_st = "NA"
+    elif sag_val >= th["wpm_sag_max_pct"]:
+        sag_st = "FAIL"
+    elif sag_val >= 7.0:
+        sag_st = "WARN"
+    else:
+        sag_st = "PASS"
+
+    checks = {
+        "loop": {"value": loop_hz, "status": loop_st},
+        "infer": {"value": infer_peak, "last_us": tlm.infer_last_us, "max_us": tlm.infer_max_us, "status": infer_st},
+        "tilt": {"value": round(tilt_deg, 2), "status": tilt_st},
+        "hip_q": {"value": round(max_q, 4), "status": q_st},
+        "pair_diff": {"left": round(diff_l, 4), "right": round(diff_r, 4), "status": diff_st},
+        "lr_sym": {"value": round(lr_sym, 4), "status": sym_st},
+        "temp": {"value": temp_c, "status": temp_st},
+        "wpm_sag": {"value": sag_val, "status": sag_st},
+    }
+    statuses = [c["status"] for c in checks.values() if c["status"] != "NA"]
+    if "FAIL" in statuses:
+        overall = "FAIL"
+    elif "WARN" in statuses:
+        overall = "WARN"
+    else:
+        overall = "PASS"
+    return {"overall": overall, "checks": checks}
+
+
+@dataclass
+class TelemetryFrame:
+    seq: int = 0
+    uptime_ms: int = 0
+    rl_mode: int = 0
+    rl_fault: int = 0
+    status_flags: int = 0
+    config_flags: int = 0
+    qw: float = 1.0
+    qx: float = 0.0
+    qy: float = 0.0
+    qz: float = 0.0
+    roll_deg: float = 0.0
+    pitch_deg: float = 0.0
+    yaw_deg: float = 0.0
+    up_in_body: Tuple[float, float, float] = (0.0, 0.0, 1.0)
+    gyro_rad_s: Tuple[float, float, float] = (0.0, 0.0, 0.0)
+    acc_mps2: Tuple[float, float, float] = (0.0, 0.0, 9.81)
+    q_hip_rad: Tuple[float, float, float, float] = NOMINAL_HIPS_RAD
+    p_hip_raw_rad: Tuple[float, float, float, float] = (0.0, 0.0, 0.0, 0.0)
+    tau_hip_nm: Tuple[float, float, float, float] = (0.0, 0.0, 0.0, 0.0)
+    dq_wheel_rad_s: Tuple[float, float] = (0.0, 0.0)
+    tau_wheel_nm: Tuple[float, float] = (0.0, 0.0)
+    cmd_vx_mps: float = 0.0
+    cmd_wz_rad_s: float = 0.0
+    cmd_dz_m: float = 0.0
+    torque_scale_pct: int = 100
+    imu_axis_code: int = 0
+    loop_hz: int = 0
+    infer_last_us: int = 0
+    infer_max_us: int = 0
+    motor_online_mask: int = 0
+    max_motor_temp_c: int = 0
+    ds5_battery: int = 0
+    link_meta: int = 0
+    left_wheel_esc_id: int = 2
+    right_wheel_esc_id: int = 4
+    left_wheel_sign: int = 1
+    right_wheel_sign: int = -1
+
+    @property
+    def is_armed(self) -> bool:
+        return (self.status_flags & TLM_STATUS_ARMED) != 0
+
+    @property
+    def is_hw_enabled(self) -> bool:
+        return (self.status_flags & TLM_STATUS_HW_ENABLED) != 0
+
+    @property
+    def is_imu_online(self) -> bool:
+        return (self.status_flags & TLM_STATUS_IMU_ONLINE) != 0
+
+    @property
+    def are_hips_online(self) -> bool:
+        return (self.status_flags & TLM_STATUS_HIPS_ONLINE) != 0
+
+    @property
+    def are_wheels_online(self) -> bool:
+        return (self.status_flags & TLM_STATUS_WHEELS_ONLINE) != 0
+
+    @property
+    def is_ds5_online(self) -> bool:
+        return (self.status_flags & TLM_STATUS_DS5_ONLINE) != 0
+
+    @property
+    def is_ds5_deadman(self) -> bool:
+        return (self.status_flags & TLM_STATUS_DS5_DEADMAN) != 0
+
+    @property
+    def is_full_model(self) -> bool:
+        return (self.status_flags & TLM_STATUS_FULL_MODEL) != 0
+
+    @property
+    def is_pure_torque_mit(self) -> bool:
+        return (self.config_flags & TLM_CFG_PURE_TORQUE) != 0
+
+    def is_hip_motor_online(self, index: int) -> bool:
+        return 0 <= index <= 3 and (self.motor_online_mask & (1 << index)) != 0
+
+    def is_wheel_motor_online(self, index: int) -> bool:
+        return 0 <= index <= 1 and (self.motor_online_mask & (1 << (4 + index))) != 0
+
+    @property
+    def acc_norm_mps2(self) -> float:
+        ax, ay, az = self.acc_mps2
+        return math.sqrt(ax * ax + ay * ay + az * az)
+
+    def to_dict(self) -> Dict[str, object]:
+        d = asdict(self)
+        d["acc_norm_mps2"] = self.acc_norm_mps2
+        d["is_armed"] = self.is_armed
+        d["is_hw_enabled"] = self.is_hw_enabled
+        d["is_imu_online"] = self.is_imu_online
+        d["are_hips_online"] = self.are_hips_online
+        d["are_wheels_online"] = self.are_wheels_online
+        d["is_ds5_online"] = self.is_ds5_online
+        d["is_ds5_deadman"] = self.is_ds5_deadman
+        d["is_full_model"] = self.is_full_model
+        d["is_pure_torque_mit"] = self.is_pure_torque_mit
+        d["rl_mode_name"] = rl_mode_name(self.rl_mode)
+        d["rl_fault_name"] = rl_fault_name(self.rl_fault)
+        return d
+
+
+@dataclass
+class TelemetryExtFrame:
+    seq: int = 0
+    uptime_ms: int = 0
+    dq_hip_rad_s: Tuple[float, float, float, float] = (0.0, 0.0, 0.0, 0.0)
+    q_hip_target_rad: Tuple[float, float, float, float] = (0.0, 0.0, 0.0, 0.0)
+    hip_temp_c: Tuple[int, int, int, int] = (0, 0, 0, 0)
+    wheel_temp_c: Tuple[int, int] = (0, 0)
+    hip_fault_state: Tuple[int, int, int, int] = (0, 0, 0, 0)
+    gimbal_yaw_rad: float = 0.0
+    gimbal_pitch_rad: float = 0.0
+    gimbal_dyaw_rad_s: float = 0.0
+    gimbal_dpitch_rad_s: float = 0.0
+    gimbal_tau_nm: Tuple[float, float] = (0.0, 0.0)
+    head_imu_rpy_deg: Tuple[float, float, float] = (0.0, 0.0, 0.0)
+    rl_action: Tuple[float, float, float, float, float, float] = (0.0, 0.0, 0.0, 0.0, 0.0, 0.0)
+    l0_m: Tuple[float, float] = (0.0, 0.0)
+    v_est_mps: float = 0.0
+    stagger_mm: float = 0.0
+    battery_v: float = 0.0
+    bus_current_a: float = 0.0
+    handoff_dwell_ms: int = 0
+    standup_mode: int = 0
+    standup_phase: int = 0
+    chassis_mode: int = 0
+    blend_weight_pct: int = 0
+    guard_flags: int = 0
+    active_keymap_id: int = 0
+    active_keymap_hash: int = 0
+
+    @property
+    def is_pitch_gate_ok(self) -> bool:
+        return (self.guard_flags & GUARD_PITCH_OK) != 0
+
+    @property
+    def is_roll_gate_ok(self) -> bool:
+        return (self.guard_flags & GUARD_ROLL_OK) != 0
+
+    @property
+    def is_gyro_gate_ok(self) -> bool:
+        return (self.guard_flags & GUARD_GYRO_OK) != 0
+
+    @property
+    def is_vel_gate_ok(self) -> bool:
+        return (self.guard_flags & GUARD_V_EST_OK) != 0
+
+    @property
+    def is_hip_nom_gate_ok(self) -> bool:
+        return (self.guard_flags & GUARD_HIP_NOM_OK) != 0
+
+    @property
+    def is_stagger_gate_ok(self) -> bool:
+        return (self.guard_flags & GUARD_STAGGER_OK) != 0
+
+    @property
+    def is_hip_diff_guard_tripped(self) -> bool:
+        return (self.guard_flags & GUARD_HIP_DIFF_TRIPPED) != 0
+
+    @property
+    def is_gimbal_hold_active(self) -> bool:
+        return (self.guard_flags & GUARD_GIMBAL_HOLD_ACTIVE) != 0
+
+    def to_dict(self) -> Dict[str, object]:
+        d = asdict(self)
+        d["power_w"] = round(self.battery_v * self.bus_current_a, 2)
+        d["standup_mode_code"] = standup_mode_code(self.standup_mode)
+        d["standup_phase_label"] = standup_phase_label(self.standup_phase)
+        d["chassis_mode_label"] = chassis_mode_label(self.chassis_mode)
+        d["is_pitch_gate_ok"] = self.is_pitch_gate_ok
+        d["is_roll_gate_ok"] = self.is_roll_gate_ok
+        d["is_gyro_gate_ok"] = self.is_gyro_gate_ok
+        d["is_vel_gate_ok"] = self.is_vel_gate_ok
+        d["is_hip_nom_gate_ok"] = self.is_hip_nom_gate_ok
+        d["is_stagger_gate_ok"] = self.is_stagger_gate_ok
+        d["is_hip_diff_guard_tripped"] = self.is_hip_diff_guard_tripped
+        d["is_gimbal_hold_active"] = self.is_gimbal_hold_active
+        return d
+
+
+@dataclass
+class AckFrame:
+    seq: int
+    cmd_id: int
+    status: int
+    result_i16: Tuple[int, int, int, int] = (0, 0, 0, 0)
+    detail_u32: int = 0
+    reserved_u32: int = 0
+
+    @property
+    def is_ok(self) -> bool:
+        return self.status == ACK_OK
+
+    def to_dict(self) -> Dict[str, object]:
+        return {
+            "seq": self.seq,
+            "cmd_id": self.cmd_id,
+            "cmd_name": cmd_name(self.cmd_id),
+            "status": self.status,
+            "status_message": ack_status_message(self.status),
+            "detail_message": ack_detail_message(
+                self.cmd_id, self.status, self.result_i16, self.detail_u32, self.reserved_u32
+            ),
+            "ok": self.is_ok,
+            "result_i16": list(self.result_i16),
+            "detail_u32": self.detail_u32,
+            "reserved_u32": self.reserved_u32,
+        }
+
+
+@dataclass
+class BridgeStatusFrame:
+    seq: int = 0
+    pico_uptime_ms: int = 0
+    bridge_flags: int = 0
+    ds5_battery: int = 0
+    ds5_mac: str = "未綁定"
+    lx: float = 0.0
+    ly: float = 0.0
+    rx: float = 0.0
+    ry: float = 0.0
+    l2: float = 0.0
+    r2: float = 0.0
+    buttons: int = 0
+    mc02_rx_frames_lo: int = 0
+    uart_tx_frames_lo: int = 0
+
+    @property
+    def is_bt_connected(self) -> bool:
+        return (self.bridge_flags & BRIDGE_FLAG_BT_CONNECTED) != 0
+
+    @property
+    def is_deadman_pressed(self) -> bool:
+        return (self.bridge_flags & BRIDGE_FLAG_DEADMAN_L1) != 0
+
+    @property
+    def is_mc02_alive(self) -> bool:
+        return (self.bridge_flags & BRIDGE_FLAG_MC02_ALIVE) != 0
+
+    @property
+    def is_mac_locked(self) -> bool:
+        return (self.bridge_flags & BRIDGE_FLAG_MAC_LOCKED) != 0
+
+    @property
+    def is_ble_connected(self) -> bool:
+        return (self.bridge_flags & BRIDGE_FLAG_BLE_CONNECTED) != 0
+
+    @property
+    def is_wifi_ap_up(self) -> bool:
+        return (self.bridge_flags & BRIDGE_FLAG_WIFI_AP_UP) != 0
+
+    @property
+    def battery_percent(self) -> int:
+        val = max(0, min(255, self.ds5_battery))
+        return round((val * 100.0) / 255.0)
+
+    def to_dict(self) -> Dict[str, object]:
+        d = asdict(self)
+        d["is_bt_connected"] = self.is_bt_connected
+        d["is_deadman_pressed"] = self.is_deadman_pressed
+        d["is_mc02_alive"] = self.is_mc02_alive
+        d["is_mac_locked"] = self.is_mac_locked
+        d["is_ble_connected"] = self.is_ble_connected
+        d["is_wifi_ap_up"] = self.is_wifi_ap_up
+        d["battery_percent"] = self.battery_percent
+        return d
+
+
+@dataclass
+class TerminalChunk:
+    seq: int
+    data: bytes
+
+
+@dataclass
+class KeymapWirePayload:
+    seq: int
+    payload64: bytes
+
+
+ParsedDownlinkFrame = Union[
+    TelemetryFrame,
+    TelemetryExtFrame,
+    AckFrame,
+    BridgeStatusFrame,
+    TerminalChunk,
+    KeymapWirePayload,
+]
+
+
+def encode_app_hello(seq: int, subscribe_telemetry: bool = True) -> bytes:
+    caps = 0x01 if subscribe_telemetry else 0x00
+    body = struct.pack("<BBBBBB", SOF0, SOF1, MSG_APP_HELLO, seq & 0xFF, caps, 0)
+    return body + struct.pack("<H", crc16_ccitt(body))
+
+
+def encode_app_command(
+    seq: int,
+    cmd_id: int,
+    arg_u8: int = 0,
+    arg_i16: Sequence[int] = (0, 0, 0, 0),
+    arg_f32: Sequence[float] = (0.0, 0.0, 0.0),
+) -> bytes:
+    i16_vals = [max(-32768, min(32767, int(arg_i16[i]))) if i < len(arg_i16) else 0 for i in range(4)]
+    f32_vals = [float(arg_f32[i]) if i < len(arg_f32) else 0.0 for i in range(3)]
+    body = struct.pack(
+        "<BBBBBB4h3f",
+        SOF0,
+        SOF1,
+        MSG_APP_CMD_UP,
+        seq & 0xFF,
+        cmd_id & 0xFF,
+        arg_u8 & 0xFF,
+        *i16_vals,
+        *f32_vals,
+    )
+    return body + struct.pack("<H", crc16_ccitt(body))
+
+
+def _to_i16_bits(u16: int) -> int:
+    val = u16 & 0xFFFF
+    return val - 0x10000 if val >= 0x8000 else val
+
+
+def encode_stand_preflight(seq: int, nonce: int) -> bytes:
+    """Encode 0x17 read-only P2 preflight V1 with signed 16-bit nonce low/high halfwords."""
+    if isinstance(nonce, bool) or not isinstance(nonce, int) or not (1 <= nonce <= 0xFFFFFFFF):
+        raise ValueError(f"nonce must be int in 1..0xFFFFFFFF, got {nonce!r}")
+    lo_i16 = _to_i16_bits(nonce & 0xFFFF)
+    hi_i16 = _to_i16_bits((nonce >> 16) & 0xFFFF)
+    return encode_app_command(
+        seq=seq,
+        cmd_id=ACT_STAND_PREFLIGHT,
+        arg_u8=1,
+        arg_i16=(lo_i16, hi_i16, 0, 0),
+        arg_f32=(0.0, 0.0, 0.0),
+    )
+
+
+def parse_stand_preflight_ack(ack: AckFrame, expected_nonce: int) -> Dict[str, object]:
+    """Validate and decode a 0x17 V1 P2 preflight ACK matching StandPreflight.kt."""
+    fault_code = int(ack.result_i16[0]) if len(ack.result_i16) >= 1 else None
+    schema_version = int(ack.result_i16[1]) if len(ack.result_i16) >= 2 else None
+    cmd_ok = ack.cmd_id == ACT_STAND_PREFLIGHT
+    schema_ok = (
+        cmd_ok
+        and len(ack.result_i16) == 4
+        and ack.result_i16[1] == STAND_PREFLIGHT_V1_P2
+        and (ack.detail_u32 & 0xFFFFFFFF) == (expected_nonce & 0xFFFFFFFF)
+        and ack.reserved_u32 == 0
+    )
+    config_version: Optional[int] = None
+    if schema_ok:
+        config_version = (ack.result_i16[2] & 0xFFFF) | ((ack.result_i16[3] & 0xFFFF) << 16)
+    passed = schema_ok and ack.status == ACK_OK and fault_code == 0
+
+    if not cmd_ok:
+        detail = f"ACK 指令 ID 不匹配: 0x{ack.cmd_id:02X} != 0x17"
+    elif ack.status == ACK_ERR_UNSUPPORTED:
+        detail = "韌體不支援 0x17 V1 P2，或當前配置不符合 P2"
+    elif not schema_ok:
+        detail = "只讀預檢協議 (0x5102)、隨機數 nonce 或 reserved_u32 欄位不匹配"
+    elif passed:
+        detail = "P2 Headless 純力矩、保護參數、低速及三輪有效 MIT 已由韌體瞬時核驗（500 ms 有效）"
+    elif ack.status == ACK_ERR_ARMED:
+        detail = "韌體忙或尚未完全失能"
+    elif ack.status == ACK_ERR_INVALID_ARG:
+        detail = "只讀預檢請求參數非法"
+    elif ack.status == ACK_ERR_NOT_STATIONARY and fault_code is not None:
+        detail = preflight_fault_message(fault_code)
+    else:
+        detail = f"只讀預檢拒絕 status={ack.status} fault={fault_code}"
+
+    return {
+        "passed": passed,
+        "schema_ok": schema_ok,
+        "cmd_id": ack.cmd_id,
+        "seq": ack.seq,
+        "status": ack.status,
+        "fault_code": fault_code,
+        "fault_message": preflight_fault_message(fault_code) if fault_code is not None else "",
+        "schema_version": schema_version,
+        "config_version": config_version,
+        "nonce": ack.detail_u32,
+        "expected_nonce": expected_nonce,
+        "reserved_u32": ack.reserved_u32,
+        "detail": detail,
+    }
+
+
+def encode_zero_hips_measured(seq: int, op: int) -> bytes:
+    """Encode 0x14 measured/vertical hip zero calibration (op 0..3)."""
+    if isinstance(op, bool) or not isinstance(op, int) or not (0 <= op <= 3):
+        raise ValueError(f"zero_hips_measured op must be int in 0..3, got {op!r}")
+    return encode_app_command(seq=seq, cmd_id=ACT_ZERO_HIPS_MEASURED, arg_u8=op)
+
+
+def encode_read_hip_diag(seq: int, subcode: int = 0) -> bytes:
+    """Encode 0x13 disarmed hip diagnostic read."""
+    if isinstance(subcode, bool) or not isinstance(subcode, int) or not (0 <= subcode <= 0xFF):
+        raise ValueError(f"read_hip_diag subcode must be int in 0..255, got {subcode!r}")
+    return encode_app_command(seq=seq, cmd_id=ACT_READ_HIP_DIAG, arg_u8=subcode)
+
+
+def encode_clear_hip_error(seq: int, hip_index: int = 0xFF) -> bytes:
+    """Encode 0x15 clear hip motor error (0..3 for LF/LR/RF/RR, 0xFF for all)."""
+    if isinstance(hip_index, bool) or not isinstance(hip_index, int) or not (
+        0 <= hip_index <= 3 or hip_index == 0xFF
+    ):
+        raise ValueError(f"clear_hip_error hip_index must be 0..3 or 0xFF, got {hip_index!r}")
+    return encode_app_command(seq=seq, cmd_id=ACT_CLEAR_HIP_ERROR, arg_u8=hip_index)
+
+
+def encode_set_idle_hip_poll(seq: int, mask: int, duration_ms: int, interval_ms: int) -> bytes:
+    """Encode 0x16 timed idle hip diagnostic polling window."""
+    if isinstance(mask, bool) or not isinstance(mask, int) or not (0 <= mask <= 0x0F):
+        raise ValueError(f"idle_hip_poll mask must be int in 0..0x0F, got {mask!r}")
+    if isinstance(duration_ms, bool) or not isinstance(duration_ms, int) or not (
+        0 <= duration_ms <= 32767
+    ):
+        raise ValueError(f"idle_hip_poll duration_ms must be int in 0..32767, got {duration_ms!r}")
+    if isinstance(interval_ms, bool) or not isinstance(interval_ms, int) or not (
+        0 <= interval_ms <= 32767
+    ):
+        raise ValueError(f"idle_hip_poll interval_ms must be int in 0..32767, got {interval_ms!r}")
+    return encode_app_command(
+        seq=seq,
+        cmd_id=ACT_SET_IDLE_HIP_POLL,
+        arg_u8=mask,
+        arg_i16=(duration_ms, interval_ms, 0, 0),
+        arg_f32=(0.0, 0.0, 0.0),
+    )
+
+
+def encode_set_safe_profile(seq: int, profile_idx: int) -> bytes:
+    """Encode 0x18 safe profile switch (p0..p5); bytes [6..25] are strictly zero."""
+    if isinstance(profile_idx, bool) or not isinstance(profile_idx, int) or not (
+        0 <= profile_idx <= SAFE_PROFILE_MAX
+    ):
+        raise ValueError(f"safe profile_idx must be int in 0..{SAFE_PROFILE_MAX}, got {profile_idx!r}")
+    return encode_app_command(
+        seq=seq,
+        cmd_id=ACT_SET_SAFE_PROFILE,
+        arg_u8=profile_idx,
+        arg_i16=(0, 0, 0, 0),
+        arg_f32=(0.0, 0.0, 0.0),
+    )
+
+
+def parse_safe_profile_ack(ack: AckFrame) -> Dict[str, object]:
+    """Decode 0x18 ACK: result_i16=[profile_idx, standup, raw_hip*100, raw_wheel*100]."""
+    pidx = int(ack.result_i16[0]) if len(ack.result_i16) >= 1 else -1
+    sm = int(ack.result_i16[1]) if len(ack.result_i16) >= 2 else 0
+    hip_lim_nm = (int(ack.result_i16[2]) / 100.0) if len(ack.result_i16) >= 3 else 0.0
+    wheel_lim_nm = (int(ack.result_i16[3]) / 100.0) if len(ack.result_i16) >= 4 else 0.0
+    start_tilt_cdeg = ack.reserved_u32 & 0xFFFF
+    run_tilt_cdeg = (ack.reserved_u32 >> 16) & 0xFFFF
+    return {
+        "ok": ack.cmd_id == ACT_SET_SAFE_PROFILE and ack.is_ok and len(ack.result_i16) == 4,
+        "profile_idx": pidx,
+        "profile_id": f"p{pidx}" if 0 <= pidx <= SAFE_PROFILE_MAX else f"p?({pidx})",
+        "standup_mode": sm,
+        "standup_code": standup_mode_code(sm),
+        "hw_hip_limit_nm": hip_lim_nm,
+        "hw_wheel_limit_nm": wheel_lim_nm,
+        "config_version": ack.detail_u32 & 0xFFFFFFFF,
+        "start_tilt_cdeg": start_tilt_cdeg,
+        "run_tilt_cdeg": run_tilt_cdeg,
+        "start_tilt_deg": start_tilt_cdeg / 100.0,
+        "run_tilt_deg": run_tilt_cdeg / 100.0,
+    }
+
+
+def encode_set_buzzer_cfg(seq: int, op: int, tone_id: int = 0) -> bytes:
+    """Encode 0x19 buzzer config (op=0 query, 1 unmute, 2 mute+stop, 3 test tone 0..15)."""
+    if isinstance(op, bool) or not isinstance(op, int) or not (0 <= op <= BUZZER_OP_TEST_TONE):
+        raise ValueError(f"buzzer op must be int in 0..{BUZZER_OP_TEST_TONE}, got {op!r}")
+    if isinstance(tone_id, bool) or not isinstance(tone_id, int):
+        raise ValueError(f"buzzer tone_id must be int, got {tone_id!r}")
+    if op == BUZZER_OP_TEST_TONE:
+        if not (0 <= tone_id <= BUZZER_TONE_MAX):
+            raise ValueError(f"buzzer tone_id must be in 0..{BUZZER_TONE_MAX}, got {tone_id!r}")
+        arg_i16 = (tone_id, 0, 0, 0)
+    else:
+        if tone_id != 0:
+            raise ValueError(f"buzzer tone_id must be 0 for op={op}, got {tone_id!r}")
+        arg_i16 = (0, 0, 0, 0)
+    return encode_app_command(
+        seq=seq,
+        cmd_id=ACT_SET_BUZZER_CFG,
+        arg_u8=op,
+        arg_i16=arg_i16,
+        arg_f32=(0.0, 0.0, 0.0),
+    )
+
+
+def parse_buzzer_cfg_ack(ack: AckFrame) -> Dict[str, object]:
+    """Decode 0x19 ACK: result_i16=[muted(0/1), playing(0/1), last_tone_id, tier(1=NPWM,2=ADPCM)]."""
+    muted = bool(ack.result_i16[0]) if len(ack.result_i16) >= 1 else False
+    playing = bool(ack.result_i16[1]) if len(ack.result_i16) >= 2 else False
+    last_tone_id = int(ack.result_i16[2]) if len(ack.result_i16) >= 3 else 0
+    tier = int(ack.result_i16[3]) if len(ack.result_i16) >= 4 else 0
+    tier_label = "ADPCM" if tier == BUZZER_TIER_ADPCM else (
+        "NPWM" if tier == BUZZER_TIER_NPWM else f"TIER({tier})"
+    )
+    return {
+        "ok": ack.cmd_id == ACT_SET_BUZZER_CFG and ack.is_ok and len(ack.result_i16) == 4,
+        "muted": muted,
+        "playing": playing,
+        "last_tone_id": last_tone_id,
+        "tier": tier,
+        "tier_label": tier_label,
+    }
+
+
+def encode_pico_get_version(seq: int) -> bytes:
+    """Encode 0x25 Pico firmware version query; all arg bytes [5..25] are strictly zero."""
+    return encode_app_command(
+        seq=seq,
+        cmd_id=ACT_PICO_GET_VERSION,
+        arg_u8=0,
+        arg_i16=(0, 0, 0, 0),
+        arg_f32=(0.0, 0.0, 0.0),
+    )
+
+
+def parse_pico_version_ack(ack: AckFrame) -> Dict[str, object]:
+    """Decode 0x25 ACK: result_i16=[major, minor, patch, proto_ver], detail=git_hash, rsv=caps."""
+    major = int(ack.result_i16[0]) if len(ack.result_i16) >= 1 else 0
+    minor = int(ack.result_i16[1]) if len(ack.result_i16) >= 2 else 0
+    patch = int(ack.result_i16[2]) if len(ack.result_i16) >= 3 else 0
+    proto_ver = int(ack.result_i16[3]) if len(ack.result_i16) >= 4 else 0
+    git_hash_u32 = ack.detail_u32 & 0xFFFFFFFF
+    caps = ack.reserved_u32 & 0xFFFFFFFF
+    cap_names: List[str] = []
+    if caps & PICO_CAP_CLI_0X05:
+        cap_names.append("CLI_0x05")
+    if caps & PICO_CAP_PROFILE_0X18:
+        cap_names.append("PROFILE_0x18")
+    if caps & PICO_CAP_SWD_STAGE:
+        cap_names.append("SWD_STAGE")
+    if caps & PICO_CAP_SELF_OTA:
+        cap_names.append("SELF_OTA")
+    return {
+        "ok": ack.cmd_id == ACT_PICO_GET_VERSION and ack.is_ok and len(ack.result_i16) == 4,
+        "major": major,
+        "minor": minor,
+        "patch": patch,
+        "version": f"{major}.{minor}.{patch}",
+        "proto_ver": proto_ver,
+        "git_short_hash_u32": git_hash_u32,
+        "git_short_hash": f"{git_hash_u32:08x}",
+        "capability_flags": caps,
+        "capabilities": cap_names,
+    }
+
+
+def decode_app_command(raw: Union[bytes, bytearray, memoryview]) -> Optional[Dict[str, object]]:
+    if len(raw) < SIZE_APP_CMD_UP:
+        return None
+    if raw[0] != SOF0 or raw[1] != SOF1 or raw[2] != MSG_APP_CMD_UP:
+        return None
+    vals = _APP_CMD_STRUCT.unpack_from(raw, 0)
+    if vals[-1] != crc16_ccitt(raw[: SIZE_APP_CMD_UP - 2]):
+        return None
+    return {
+        "seq": vals[3],
+        "cmd_id": vals[4],
+        "arg_u8": vals[5],
+        "arg_i16": list(vals[6:10]),
+        "arg_f32": list(vals[10:13]),
+    }
+
+
+def decode_app_hello(raw: Union[bytes, bytearray, memoryview]) -> Optional[Dict[str, object]]:
+    if len(raw) < SIZE_APP_HELLO:
+        return None
+    if raw[0] != SOF0 or raw[1] != SOF1 or raw[2] != MSG_APP_HELLO:
+        return None
+    vals = _APP_HELLO_STRUCT.unpack_from(raw, 0)
+    if vals[-1] != crc16_ccitt(raw[: SIZE_APP_HELLO - 2]):
+        return None
+    return {"seq": vals[3], "client_caps": vals[4], "reserved": vals[5]}
+
+
+def _clamp(v: float, lo: float, hi: float) -> float:
+    return lo if v < lo else (hi if v > hi else v)
+
+
+def _i16(v: float) -> int:
+    return max(-32768, min(32767, int(round(v))))
+
+
+def _u16(v: float) -> int:
+    return max(0, min(65535, int(round(v))))
+
+
+def _u8(v: int) -> int:
+    return max(0, min(255, int(v)))
+
+
+def encode_telemetry(frame: TelemetryFrame) -> bytes:
+    c_flags = frame.config_flags
+    body = struct.pack(
+        "<BBBBI4B29h2B3H4B",
+        SOF0,
+        SOF1,
+        MSG_TELEMETRY_DOWN,
+        frame.seq & 0xFF,
+        frame.uptime_ms & 0xFFFFFFFF,
+        frame.rl_mode & 0xFF,
+        frame.rl_fault & 0xFF,
+        frame.status_flags & 0xFF,
+        c_flags & 0xFF,
+        _i16(frame.qw * 32767.0),
+        _i16(frame.qx * 32767.0),
+        _i16(frame.qy * 32767.0),
+        _i16(frame.qz * 32767.0),
+        *(_i16(v * 1000.0) for v in frame.gyro_rad_s),
+        *(_i16(v * 100.0) for v in frame.acc_mps2),
+        *(_i16(v * 1000.0) for v in frame.q_hip_rad),
+        *(_i16(v * 1000.0) for v in frame.p_hip_raw_rad),
+        *(_i16(v * 100.0) for v in frame.tau_hip_nm),
+        *(_i16(v * 100.0) for v in frame.dq_wheel_rad_s),
+        *(_i16(v * 1000.0) for v in frame.tau_wheel_nm),
+        _i16(frame.cmd_vx_mps * 1000.0),
+        _i16(frame.cmd_wz_rad_s * 1000.0),
+        _i16(frame.cmd_dz_m * 10000.0),
+        _u8(frame.torque_scale_pct),
+        _u8(frame.imu_axis_code),
+        _u16(frame.loop_hz),
+        _u16(frame.infer_last_us),
+        _u16(frame.infer_max_us),
+        _u8(frame.motor_online_mask),
+        _u8(frame.max_motor_temp_c),
+        _u8(frame.ds5_battery),
+        _u8(frame.link_meta),
+    )
+    return body + struct.pack("<H", crc16_ccitt(body))
+
+
+def encode_telemetry_ext(frame: TelemetryExtFrame) -> bytes:
+    body = struct.pack(
+        "<4BI8h4B2B4B19hHhH6BH8s",
+        SOF0,
+        SOF1,
+        MSG_TELEMETRY_EXT_DOWN,
+        frame.seq & 0xFF,
+        frame.uptime_ms & 0xFFFFFFFF,
+        *(_i16(v * 1000.0) for v in frame.dq_hip_rad_s),
+        *(_i16(v * 1000.0) for v in frame.q_hip_target_rad),
+        *(_u8(v) for v in frame.hip_temp_c),
+        *(_u8(v) for v in frame.wheel_temp_c),
+        *(_u8(v) for v in frame.hip_fault_state),
+        _i16(frame.gimbal_yaw_rad * 1000.0),
+        _i16(frame.gimbal_pitch_rad * 1000.0),
+        _i16(frame.gimbal_dyaw_rad_s * 1000.0),
+        _i16(frame.gimbal_dpitch_rad_s * 1000.0),
+        *(_i16(v * 100.0) for v in frame.gimbal_tau_nm),
+        *(_i16(v * 100.0) for v in frame.head_imu_rpy_deg),
+        *(_i16(v * 16384.0) for v in frame.rl_action),
+        *(_i16(v * 1000.0) for v in frame.l0_m),
+        _i16(frame.v_est_mps * 1000.0),
+        _i16(frame.stagger_mm * 10.0),
+        _u16(frame.battery_v * 1000.0),
+        _i16(frame.bus_current_a * 100.0),
+        _u16(frame.handoff_dwell_ms),
+        _u8(frame.standup_mode),
+        _u8(frame.standup_phase),
+        _u8(frame.chassis_mode),
+        _u8(frame.blend_weight_pct),
+        _u8(frame.guard_flags),
+        _u8(frame.active_keymap_id),
+        _u16(frame.active_keymap_hash),
+        b"\x00" * 8,
+    )
+    return body + struct.pack("<H", crc16_ccitt(body))
+
+
+def encode_ack(ack: AckFrame) -> bytes:
+    res = [max(-32768, min(32767, int(v))) for v in ack.result_i16[:4]]
+    while len(res) < 4:
+        res.append(0)
+    body = struct.pack(
+        "<6B4h2I",
+        SOF0,
+        SOF1,
+        MSG_ACK_DOWN,
+        ack.seq & 0xFF,
+        ack.cmd_id & 0xFF,
+        ack.status & 0xFF,
+        *res,
+        ack.detail_u32 & 0xFFFFFFFF,
+        ack.reserved_u32 & 0xFFFFFFFF,
+    )
+    return body + struct.pack("<H", crc16_ccitt(body))
+
+
+def encode_bridge_status(st: BridgeStatusFrame, mac_bytes: Optional[bytes] = None) -> bytes:
+    if mac_bytes is None:
+        if st.ds5_mac and ":" in st.ds5_mac:
+            try:
+                mac_bytes = bytes(int(p, 16) for p in st.ds5_mac.split(":"))
+            except ValueError:
+                mac_bytes = b"\x00" * 6
+        else:
+            mac_bytes = b"\x00" * 6
+    if len(mac_bytes) != 6:
+        mac_bytes = b"\x00" * 6
+    body = struct.pack(
+        "<4BI2B6s4h5H",
+        SOF0,
+        SOF1,
+        MSG_BRIDGE_STATUS_DOWN,
+        st.seq & 0xFF,
+        st.pico_uptime_ms & 0xFFFFFFFF,
+        st.bridge_flags & 0xFF,
+        st.ds5_battery & 0xFF,
+        mac_bytes,
+        _i16(_clamp(st.lx, -1.0, 1.0) * 512.0),
+        _i16(_clamp(st.ly, -1.0, 1.0) * 512.0),
+        _i16(_clamp(st.rx, -1.0, 1.0) * 512.0),
+        _i16(_clamp(st.ry, -1.0, 1.0) * 512.0),
+        _u16(_clamp(st.l2, 0.0, 1.0) * 1023.0),
+        _u16(_clamp(st.r2, 0.0, 1.0) * 1023.0),
+        st.buttons & 0xFFFF,
+        st.mc02_rx_frames_lo & 0xFFFF,
+        st.uart_tx_frames_lo & 0xFFFF,
+    )
+    return body + struct.pack("<H", crc16_ccitt(body))
+
+
+def encode_cli_chunk(seq: int, payload: bytes) -> bytes:
+    trimmed = payload[:57]
+    padded = trimmed + b"\x00" * (57 - len(trimmed))
+    body = struct.pack("<5B57s", SOF0, SOF1, MSG_CLI_RX_DOWN, seq & 0xFF, len(trimmed), padded)
+    return body + struct.pack("<H", crc16_ccitt(body))
+
+
+def encode_cli_tx_chunk(seq: int, payload: bytes) -> bytes:
+    """Encode 0x05 DS5_MSG_CLI_TX_UP (64 B mirror of 0x85; payload strictly 0..57 bytes)."""
+    raw = bytes(payload)
+    if len(raw) > 57:
+        raise ValueError(f"CLI TX chunk length must be 0..57 bytes, got {len(raw)}")
+    padded = raw + b"\x00" * (57 - len(raw))
+    body = struct.pack("<5B57s", SOF0, SOF1, MSG_CLI_TX_UP, seq & 0xFF, len(raw), padded)
+    return body + struct.pack("<H", crc16_ccitt(body))
+
+
+def encode_cli_tx_text(
+    text: str, seq_start: int = 1, append_newline: bool = True
+) -> List[Tuple[int, bytes]]:
+    """Split UTF-8 CLI text into <=57 B 0x05 frames with sequential wrapping seq."""
+    if not text:
+        return []
+    payload_text = text
+    if append_newline and not payload_text.endswith(("\n", "\r")):
+        payload_text += "\r\n"
+    raw = payload_text.encode("utf-8", errors="replace")
+    frames: List[Tuple[int, bytes]] = []
+    seq = seq_start & 0xFF
+    for off in range(0, len(raw), 57):
+        chunk = raw[off : off + 57]
+        frames.append((seq, encode_cli_tx_chunk(seq, chunk)))
+        seq = (seq + 1) & 0xFF
+    return frames
+
+
+def decode_cli_tx_chunk(
+    raw: Union[bytes, bytearray, memoryview], offset: int = 0
+) -> Optional[TerminalChunk]:
+    """Decode 0x05 DS5_MSG_CLI_TX_UP frame matching 0x85 layout."""
+    if len(raw) - offset < SIZE_CLI_TX_UP:
+        return None
+    if raw[offset] != SOF0 or raw[offset + 1] != SOF1 or raw[offset + 2] != MSG_CLI_TX_UP:
+        return None
+    vals = _CLI_TX_STRUCT.unpack_from(raw, offset)
+    n = vals[4]
+    if n > 57:
+        return None
+    if vals[-1] != crc16_ccitt(memoryview(raw)[offset : offset + SIZE_CLI_TX_UP - 2]):
+        return None
+    return TerminalChunk(seq=vals[3], data=vals[5][:n])
+
+
+def decode_telemetry(raw: Union[bytes, bytearray, memoryview], offset: int = 0) -> Optional[TelemetryFrame]:
+    if len(raw) - offset < SIZE_TELEMETRY_DOWN:
+        return None
+    if raw[offset] != SOF0 or raw[offset + 1] != SOF1 or raw[offset + 2] != MSG_TELEMETRY_DOWN:
+        return None
+    vals = _TELEMETRY_STRUCT.unpack_from(raw, offset)
+    if vals[-1] != crc16_ccitt(memoryview(raw)[offset : offset + SIZE_TELEMETRY_DOWN - 2]):
+        return None
+
+    qw_raw, qx_raw, qy_raw, qz_raw = (v / 32767.0 for v in vals[9:13])
+    q_norm = math.sqrt(qw_raw * qw_raw + qx_raw * qx_raw + qy_raw * qy_raw + qz_raw * qz_raw)
+    if q_norm <= 1e-4:
+        q_norm = 1.0
+    qw, qx, qy, qz = qw_raw / q_norm, qx_raw / q_norm, qy_raw / q_norm, qz_raw / q_norm
+
+    up_x = 2.0 * (qx * qz - qw * qy)
+    up_y = 2.0 * (qy * qz + qw * qx)
+    up_z = 1.0 - 2.0 * (qx * qx + qy * qy)
+    sinp = _clamp(-up_x, -1.0, 1.0)
+    pitch_rad = math.asin(sinp)
+    roll_rad = math.atan2(up_y, up_z)
+    yaw_rad = math.atan2(2.0 * (qw * qz + qx * qy), 1.0 - 2.0 * (qy * qy + qz * qz))
+
+    config_flags = vals[8]
+    left_esc = ((config_flags >> TLM_CFG_WL_ESC_SHIFT) & 0x03) + 1
+    right_esc = ((config_flags >> TLM_CFG_WR_ESC_SHIFT) & 0x03) + 1
+    left_sign = -1 if (config_flags & TLM_CFG_WL_SIGN_NEG) != 0 else 1
+    right_sign = -1 if (config_flags & TLM_CFG_WR_SIGN_NEG) != 0 else 1
+
+    return TelemetryFrame(
+        seq=vals[3],
+        uptime_ms=vals[4],
+        rl_mode=vals[5],
+        rl_fault=vals[6],
+        status_flags=vals[7],
+        config_flags=config_flags,
+        qw=qw,
+        qx=qx,
+        qy=qy,
+        qz=qz,
+        roll_deg=math.degrees(roll_rad),
+        pitch_deg=math.degrees(pitch_rad),
+        yaw_deg=math.degrees(yaw_rad),
+        up_in_body=(up_x, up_y, up_z),
+        gyro_rad_s=tuple(v * 0.001 for v in vals[13:16]),
+        acc_mps2=tuple(v * 0.01 for v in vals[16:19]),
+        q_hip_rad=tuple(v * 0.001 for v in vals[19:23]),
+        p_hip_raw_rad=tuple(v * 0.001 for v in vals[23:27]),
+        tau_hip_nm=tuple(v * 0.01 for v in vals[27:31]),
+        dq_wheel_rad_s=tuple(v * 0.01 for v in vals[31:33]),
+        tau_wheel_nm=tuple(v * 0.001 for v in vals[33:35]),
+        cmd_vx_mps=vals[35] * 0.001,
+        cmd_wz_rad_s=vals[36] * 0.001,
+        cmd_dz_m=vals[37] * 0.0001,
+        torque_scale_pct=vals[38],
+        imu_axis_code=vals[39],
+        loop_hz=vals[40],
+        infer_last_us=vals[41],
+        infer_max_us=vals[42],
+        motor_online_mask=vals[43],
+        max_motor_temp_c=vals[44],
+        ds5_battery=vals[45],
+        link_meta=vals[46],
+        left_wheel_esc_id=left_esc,
+        right_wheel_esc_id=right_esc,
+        left_wheel_sign=left_sign,
+        right_wheel_sign=right_sign,
+    )
+
+
+def decode_ack(raw: Union[bytes, bytearray, memoryview], offset: int = 0) -> Optional[AckFrame]:
+    if len(raw) - offset < SIZE_ACK_DOWN:
+        return None
+    if raw[offset] != SOF0 or raw[offset + 1] != SOF1 or raw[offset + 2] != MSG_ACK_DOWN:
+        return None
+    vals = _ACK_STRUCT.unpack_from(raw, offset)
+    if vals[-1] != crc16_ccitt(memoryview(raw)[offset : offset + SIZE_ACK_DOWN - 2]):
+        return None
+    return AckFrame(
+        seq=vals[3],
+        cmd_id=vals[4],
+        status=vals[5],
+        result_i16=tuple(vals[6:10]),
+        detail_u32=vals[10],
+        reserved_u32=vals[11],
+    )
+
+
+def decode_bridge_status(
+    raw: Union[bytes, bytearray, memoryview], offset: int = 0
+) -> Optional[BridgeStatusFrame]:
+    if len(raw) - offset < SIZE_BRIDGE_STATUS_DOWN:
+        return None
+    if raw[offset] != SOF0 or raw[offset + 1] != SOF1 or raw[offset + 2] != MSG_BRIDGE_STATUS_DOWN:
+        return None
+    vals = _BRIDGE_STATUS_STRUCT.unpack_from(raw, offset)
+    if vals[-1] != crc16_ccitt(memoryview(raw)[offset : offset + SIZE_BRIDGE_STATUS_DOWN - 2]):
+        return None
+
+    mac_bytes = vals[7]
+    if all(b == 0 for b in mac_bytes):
+        mac_str = "未綁定"
+    else:
+        mac_str = ":".join(f"{b:02X}" for b in mac_bytes)
+
+    return BridgeStatusFrame(
+        seq=vals[3],
+        pico_uptime_ms=vals[4],
+        bridge_flags=vals[5],
+        ds5_battery=vals[6],
+        ds5_mac=mac_str,
+        lx=_clamp(vals[8] / 512.0, -1.0, 1.0),
+        ly=_clamp(vals[9] / 512.0, -1.0, 1.0),
+        rx=_clamp(vals[10] / 512.0, -1.0, 1.0),
+        ry=_clamp(vals[11] / 512.0, -1.0, 1.0),
+        l2=_clamp(vals[12] / 1023.0, 0.0, 1.0),
+        r2=_clamp(vals[13] / 1023.0, 0.0, 1.0),
+        buttons=vals[14],
+        mc02_rx_frames_lo=vals[15],
+        uart_tx_frames_lo=vals[16],
+    )
+
+
+def decode_cli_chunk(
+    raw: Union[bytes, bytearray, memoryview], offset: int = 0
+) -> Optional[TerminalChunk]:
+    if len(raw) - offset < SIZE_CLI_RX_DOWN:
+        return None
+    if raw[offset] != SOF0 or raw[offset + 1] != SOF1 or raw[offset + 2] != MSG_CLI_RX_DOWN:
+        return None
+    vals = _CLI_RX_STRUCT.unpack_from(raw, offset)
+    n = vals[4]
+    if n > 57:
+        return None
+    if vals[-1] != crc16_ccitt(memoryview(raw)[offset : offset + SIZE_CLI_RX_DOWN - 2]):
+        return None
+    return TerminalChunk(seq=vals[3], data=vals[5][:n])
+
+
+def decode_telemetry_ext(
+    raw: Union[bytes, bytearray, memoryview], offset: int = 0
+) -> Optional[TelemetryExtFrame]:
+    if len(raw) - offset < SIZE_TELEMETRY_EXT_DOWN:
+        return None
+    if raw[offset] != SOF0 or raw[offset + 1] != SOF1 or raw[offset + 2] != MSG_TELEMETRY_EXT_DOWN:
+        return None
+    vals = _TELEMETRY_EXT_STRUCT.unpack_from(raw, offset)
+    if vals[-1] != crc16_ccitt(memoryview(raw)[offset : offset + SIZE_TELEMETRY_EXT_DOWN - 2]):
+        return None
+
+    return TelemetryExtFrame(
+        seq=vals[3],
+        uptime_ms=vals[4],
+        dq_hip_rad_s=tuple(v * 0.001 for v in vals[5:9]),
+        q_hip_target_rad=tuple(v * 0.001 for v in vals[9:13]),
+        hip_temp_c=tuple(vals[13:17]),
+        wheel_temp_c=tuple(vals[17:19]),
+        hip_fault_state=tuple(vals[19:23]),
+        gimbal_yaw_rad=vals[23] * 0.001,
+        gimbal_pitch_rad=vals[24] * 0.001,
+        gimbal_dyaw_rad_s=vals[25] * 0.001,
+        gimbal_dpitch_rad_s=vals[26] * 0.001,
+        gimbal_tau_nm=tuple(v * 0.01 for v in vals[27:29]),
+        head_imu_rpy_deg=tuple(v * 0.01 for v in vals[29:32]),
+        rl_action=tuple(v / 16384.0 for v in vals[32:38]),
+        l0_m=tuple(v * 0.001 for v in vals[38:40]),
+        v_est_mps=vals[40] * 0.001,
+        stagger_mm=vals[41] * 0.1,
+        battery_v=vals[42] * 0.001,
+        bus_current_a=vals[43] * 0.01,
+        handoff_dwell_ms=vals[44],
+        standup_mode=vals[45],
+        standup_phase=vals[46],
+        chassis_mode=vals[47],
+        blend_weight_pct=vals[48],
+        guard_flags=vals[49],
+        active_keymap_id=vals[50],
+        active_keymap_hash=vals[51],
+    )
+
+
+def decode_keymap_config_down(
+    raw: Union[bytes, bytearray, memoryview], offset: int = 0
+) -> Optional[KeymapWirePayload]:
+    if len(raw) - offset < SIZE_KEYMAP_CFG_DOWN:
+        return None
+    if raw[offset] != SOF0 or raw[offset + 1] != SOF1 or raw[offset + 2] != MSG_KEYMAP_CFG_DOWN:
+        return None
+    wire_crc = struct.unpack_from("<H", raw, offset + SIZE_KEYMAP_CFG_DOWN - 2)[0]
+    if wire_crc != crc16_ccitt(memoryview(raw)[offset : offset + SIZE_KEYMAP_CFG_DOWN - 2]):
+        return None
+    payload = bytes(raw[offset : offset + SIZE_KEYMAP_CFG_DOWN])
+    return KeymapWirePayload(seq=raw[offset + 3] & 0xFF, payload64=payload)
+
+
+class StreamFrameParser:
+    """Sliding-window stream frame parser matching `BridgeProtocol.kt` / `mc02_receiver.hpp`."""
+
+    def __init__(self) -> None:
+        self._buf = bytearray()
+        self.valid_frames: int = 0
+        self.crc_errors: int = 0
+
+    def reset(self) -> None:
+        self._buf.clear()
+
+    def feed(self, data: Union[bytes, bytearray, memoryview]) -> List[ParsedDownlinkFrame]:
+        out: List[ParsedDownlinkFrame] = []
+        for b in data:
+            self._feed_byte(b, out)
+        return out
+
+    def _resync_from(self, start: int) -> None:
+        n = len(self._buf)
+        for pos in range(start, n):
+            if self._buf[pos] != SOF0:
+                continue
+            if pos + 1 < n and self._buf[pos + 1] != SOF1:
+                continue
+            del self._buf[:pos]
+            return
+        self._buf.clear()
+
+    def _feed_byte(self, byte: int, out: List[ParsedDownlinkFrame]) -> None:
+        n = len(self._buf)
+        if n == 0:
+            if byte == SOF0:
+                self._buf.append(byte)
+            return
+        if n == 1:
+            if byte == SOF1:
+                self._buf.append(byte)
+            elif byte == SOF0:
+                self._buf[0] = SOF0
+            else:
+                self._buf.clear()
+            return
+
+        if n < MAX_FRAME_SIZE:
+            self._buf.append(byte)
+        else:
+            self.crc_errors += 1
+            self._resync_from(1)
+
+        while len(self._buf) >= 3:
+            msg_type = self._buf[2]
+            expected = expected_frame_size(msg_type)
+            if msg_type not in DOWNLINK_MSG_TYPES or expected <= 0 or expected > MAX_FRAME_SIZE:
+                self.crc_errors += 1
+                self._resync_from(1)
+                continue
+            if len(self._buf) < expected:
+                return
+
+            frame: Optional[ParsedDownlinkFrame]
+            if msg_type == MSG_TELEMETRY_DOWN:
+                frame = decode_telemetry(self._buf, 0)
+            elif msg_type == MSG_ACK_DOWN:
+                frame = decode_ack(self._buf, 0)
+            elif msg_type == MSG_BRIDGE_STATUS_DOWN:
+                frame = decode_bridge_status(self._buf, 0)
+            elif msg_type == MSG_CLI_RX_DOWN:
+                frame = decode_cli_chunk(self._buf, 0)
+            elif msg_type == MSG_TELEMETRY_EXT_DOWN:
+                frame = decode_telemetry_ext(self._buf, 0)
+            elif msg_type == MSG_KEYMAP_CFG_DOWN:
+                frame = decode_keymap_config_down(self._buf, 0)
+            else:
+                frame = None
+
+            if frame is None:
+                self.crc_errors += 1
+                self._resync_from(1)
+                continue
+
+            self.valid_frames += 1
+            out.append(frame)
+            del self._buf[:expected]
+            if len(self._buf) > 0 and self._buf[0] != SOF0:
+                self._resync_from(0)
+            elif len(self._buf) >= 2 and self._buf[1] != SOF1:
+                self._resync_from(1)
