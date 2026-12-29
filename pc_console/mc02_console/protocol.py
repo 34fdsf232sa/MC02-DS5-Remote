@@ -98,6 +98,7 @@ ACT_SET_IDLE_HIP_POLL = 0x16
 ACT_STAND_PREFLIGHT = 0x17
 ACT_SET_SAFE_PROFILE = 0x18
 ACT_SET_BUZZER_CFG = 0x19
+ACT_SET_PRECROUCH_CFG = 0x1A
 
 # 0x18 safe profile bounds (p0..p5)
 SAFE_PROFILE_MAX = 5
@@ -110,6 +111,24 @@ BUZZER_OP_TEST_TONE = 3
 BUZZER_TONE_MAX = 15
 BUZZER_TIER_NPWM = 1
 BUZZER_TIER_ADPCM = 2
+
+# 0x1A Stage-0 Auto-PreCrouch control ops, bounds & defaults
+PRECROUCH_OP_QUERY = 0
+PRECROUCH_OP_DISABLE = 1
+PRECROUCH_OP_ENABLE = 2
+PRECROUCH_RAMP_MS_MIN = 500
+PRECROUCH_RAMP_MS_MAX = 2500
+PRECROUCH_RAMP_MS_DEFAULT = 1000
+PRECROUCH_MAX_TAU_CNM_MIN = 600
+PRECROUCH_MAX_TAU_CNM_MAX = 1800
+PRECROUCH_MAX_TAU_CNM_DEFAULT = 1200
+PRECROUCH_FF_SCALE_PCT_MIN = 0
+PRECROUCH_FF_SCALE_PCT_MAX = 100
+PRECROUCH_FF_SCALE_PCT_DEFAULT = 35
+PRECROUCH_TIMEOUT_MS_MIN = 1500
+PRECROUCH_TIMEOUT_MS_MAX = 4000
+PRECROUCH_TIMEOUT_MS_DEFAULT = 2500
+PRECROUCH_UNSUPPORTED_FALLBACK_MSG = "固件默认随档位自动启用（P0/P2–P5 开启，P1 关闭）"
 
 # 0x17 read-only P2 preflight schema tag
 STAND_PREFLIGHT_V1_P2 = 0x5102
@@ -133,6 +152,23 @@ HIP_PAIR_DIFF_MIN_RAD = -1.16
 HIP_PAIR_DIFF_MAX_RAD = 1.06
 HIP_TORQUE_LIMIT_NM = 18.0
 WHEEL_TORQUE_LIMIT_NM = 4.1633
+
+# Stage-0 flat-floor Auto-PreCrouch readiness gates (v4.0.1)
+STAGE0_DEFAULT_ENABLED_PROFILES = frozenset({0, 2, 3, 4, 5})
+STAGE0_HIP_Q_LIMIT_RAD = 1.30
+STAGE0_PAIR_DIFF_MIN_RAD = -1.28
+STAGE0_PAIR_DIFF_MAX_RAD = 1.06
+STAGE0_MIN_UP_Z = 0.819
+STAGE0_MAX_TILT_DEG = 35.0
+STRICT_RL_MIN_UP_Z = 0.966
+STRICT_RL_MAX_TILT_DEG = 15.0
+CROUCH_FOLD_MIN_RAD = 0.45
+CROUCH_FOLD_MAX_RAD = 0.84
+CROUCH_SWING_MIN_RAD = -0.12
+CROUCH_SWING_MAX_RAD = 0.05
+CROUCH_ASYM_MAX_RAD = 0.08
+LAUNCH_DURATION_PRESETS_S: Tuple[int, ...] = (6, 8, 10)
+BATTERY_RECOMMENDED_MIN_V = 23.0
 
 # 0x09 SET_MODEL_AND_MIT bitmasks
 MODEL_MIT_BIT_FULL = 1 << 0
@@ -549,6 +585,19 @@ def ack_detail_message(
             f"muted={int(bool(result_i16[0]))}, playing={int(bool(result_i16[1]))}, "
             f"tone={int(result_i16[2])}, tier={tier_lbl}"
         )
+    if cmd_id == ACT_SET_PRECROUCH_CFG:
+        if status == ACK_ERR_UNSUPPORTED:
+            return PRECROUCH_UNSUPPORTED_FALLBACK_MSG
+        if status == ACK_OK and len(result_i16) >= 4:
+            en_lbl = "ON" if (reserved_u32 & 1) != 0 else "OFF"
+            ramp_ms = int(result_i16[0])
+            tau_nm = int(result_i16[1]) / 100.0
+            ff_pct = int(result_i16[2])
+            timeout_ms = int(result_i16[3])
+            return (
+                f"Stage-0={en_lbl}, ramp={ramp_ms}ms, tau={tau_nm:.2f}Nm, "
+                f"ff={ff_pct}%, timeout={timeout_ms}ms, cfg=0x{detail_u32:08X}"
+            )
     if status == ACK_OK and cmd_id == ACT_PICO_GET_VERSION and len(result_i16) >= 4:
         return (
             f"v{int(result_i16[0])}.{int(result_i16[1])}.{int(result_i16[2])} "
@@ -586,6 +635,7 @@ def cmd_name(cmd_id: int) -> str:
         ACT_STAND_PREFLIGHT: "P2 只讀起身預檢 V1 [0x17]",
         ACT_SET_SAFE_PROFILE: "切換安全配置檔 p0..p5 [0x18]",
         ACT_SET_BUZZER_CFG: "蜂鳴器靜音 / 測試控制 [0x19]",
+        ACT_SET_PRECROUCH_CFG: "Stage-0 自動預蹲配置 [0x1A]",
         ACT_PICO_RUMBLE_LED_TEST: "手柄燈條與震動測試",
         ACT_PICO_LOCK_DS5_MAC: "手柄藍牙 MAC 白名單綁定",
         ACT_PICO_FORGET_BT_KEYS: "清除 Pico 藍牙配對金鑰",
@@ -616,6 +666,7 @@ GROUND_PROFILES: Tuple[Dict[str, object], ...] = (
         "start_up_z": None,
         "run_up_z": None,
         "duration_s": 6,
+        "stage0_default": True,
     },
     {
         "id": "p1",
@@ -628,6 +679,7 @@ GROUND_PROFILES: Tuple[Dict[str, object], ...] = (
         "start_up_z": None,
         "run_up_z": None,
         "duration_s": 6,
+        "stage0_default": False,
     },
     {
         "id": "p2",
@@ -640,6 +692,7 @@ GROUND_PROFILES: Tuple[Dict[str, object], ...] = (
         "start_up_z": 0.940,
         "run_up_z": 0.800,
         "duration_s": 6,
+        "stage0_default": True,
     },
     {
         "id": "p3",
@@ -652,6 +705,7 @@ GROUND_PROFILES: Tuple[Dict[str, object], ...] = (
         "start_up_z": 0.906,
         "run_up_z": 0.766,
         "duration_s": 8,
+        "stage0_default": True,
     },
     {
         "id": "p4",
@@ -664,6 +718,7 @@ GROUND_PROFILES: Tuple[Dict[str, object], ...] = (
         "start_up_z": 0.866,
         "run_up_z": 0.707,
         "duration_s": 8,
+        "stage0_default": True,
     },
     {
         "id": "p5",
@@ -676,6 +731,7 @@ GROUND_PROFILES: Tuple[Dict[str, object], ...] = (
         "start_up_z": 0.940,
         "run_up_z": 0.766,
         "duration_s": 8,
+        "stage0_default": True,
     },
 )
 
@@ -839,6 +895,148 @@ def evaluate_screening(
     else:
         overall = "PASS"
     return {"overall": overall, "checks": checks}
+
+
+def classify_stage0_readiness(
+    tlm: Optional["TelemetryFrame"],
+    stage0_active: bool = True,
+    profile_idx: int = 2,
+) -> Dict[str, object]:
+    """Classify live pose into 3 Stage-0 readiness states for flat-floor launch."""
+    lim_q = STAGE0_HIP_Q_LIMIT_RAD if stage0_active else HIP_Q_LIMIT_RAD
+    lim_dmin = STAGE0_PAIR_DIFF_MIN_RAD if stage0_active else HIP_PAIR_DIFF_MIN_RAD
+    lim_dmax = STAGE0_PAIR_DIFF_MAX_RAD if stage0_active else HIP_PAIR_DIFF_MAX_RAD
+    lim_upz = STAGE0_MIN_UP_Z if stage0_active else STRICT_RL_MIN_UP_Z
+    lim_tilt = STAGE0_MAX_TILT_DEG if stage0_active else STRICT_RL_MAX_TILT_DEG
+    limits = {
+        "q_limit_rad": lim_q,
+        "pair_diff_min_rad": lim_dmin,
+        "pair_diff_max_rad": lim_dmax,
+        "min_up_z": lim_upz,
+        "max_tilt_deg": lim_tilt,
+    }
+    if (
+        tlm is None
+        or len(tlm.q_hip_rad) != 4
+        or not all(math.isfinite(float(v)) for v in tlm.q_hip_rad)
+        or len(tlm.up_in_body) < 3
+        or not math.isfinite(float(tlm.up_in_body[2]))
+    ):
+        return {
+            "state": "waiting",
+            "state_num": 0,
+            "ready": False,
+            "label": "等待實車遙測",
+            "stage0_active": bool(stage0_active),
+            "profile_idx": int(profile_idx),
+            "limits": limits,
+            "metrics": None,
+            "violating_axes": [],
+            "violations": [],
+        }
+
+    q0, q1, q2, q3 = (float(v) for v in tlm.q_hip_rad)
+    max_q = max(abs(q0), abs(q1), abs(q2), abs(q3))
+    diff_l = q0 - q1
+    diff_r = q2 - q3
+    fold_l = 0.325 - diff_l / 2.0
+    fold_r = 0.325 - diff_r / 2.0
+    swing_l = (q0 + q1) / 2.0 - 0.100
+    swing_r = (q2 + q3) / 2.0 - 0.100
+    asym = max(abs(q0 - q2), abs(q1 - q3))
+    up_z = float(tlm.up_in_body[2])
+    tilt_deg = math.degrees(math.acos(_clamp(up_z, -1.0, 1.0)))
+    metrics = {
+        "max_q": round(max_q, 4),
+        "diff_l": round(diff_l, 4),
+        "diff_r": round(diff_r, 4),
+        "fold_l": round(fold_l, 4),
+        "fold_r": round(fold_r, 4),
+        "swing_l": round(swing_l, 4),
+        "swing_r": round(swing_r, 4),
+        "asym": round(asym, 4),
+        "up_z": round(up_z, 4),
+        "tilt_deg": round(tilt_deg, 2),
+    }
+
+    crouch_ok = (
+        CROUCH_FOLD_MIN_RAD <= fold_l <= CROUCH_FOLD_MAX_RAD
+        and CROUCH_FOLD_MIN_RAD <= fold_r <= CROUCH_FOLD_MAX_RAD
+        and CROUCH_SWING_MIN_RAD <= swing_l <= CROUCH_SWING_MAX_RAD
+        and CROUCH_SWING_MIN_RAD <= swing_r <= CROUCH_SWING_MAX_RAD
+        and asym <= CROUCH_ASYM_MAX_RAD
+        and max_q < HIP_Q_LIMIT_RAD
+        and HIP_PAIR_DIFF_MIN_RAD < diff_l < HIP_PAIR_DIFF_MAX_RAD
+        and HIP_PAIR_DIFF_MIN_RAD < diff_r < HIP_PAIR_DIFF_MAX_RAD
+        and up_z >= STRICT_RL_MIN_UP_Z
+    )
+    if crouch_ok:
+        return {
+            "state": "crouch_direct",
+            "state_num": 1,
+            "ready": True,
+            "label": "已满足蹲姿（将跳过 Stage-0 直起）",
+            "stage0_active": bool(stage0_active),
+            "profile_idx": int(profile_idx),
+            "limits": limits,
+            "metrics": metrics,
+            "violating_axes": [],
+            "violations": [],
+        }
+
+    if (
+        stage0_active
+        and max_q < STAGE0_HIP_Q_LIMIT_RAD
+        and STAGE0_PAIR_DIFF_MIN_RAD < diff_l < STAGE0_PAIR_DIFF_MAX_RAD
+        and STAGE0_PAIR_DIFF_MIN_RAD < diff_r < STAGE0_PAIR_DIFF_MAX_RAD
+        and up_z >= STAGE0_MIN_UP_Z
+    ):
+        return {
+            "state": "stage0_ready",
+            "state_num": 2,
+            "ready": True,
+            "label": "平地自动进蹲姿就绪（Stage-0 -> RL）",
+            "stage0_active": True,
+            "profile_idx": int(profile_idx),
+            "limits": limits,
+            "metrics": metrics,
+            "violating_axes": [],
+            "violations": [],
+        }
+
+    violating_axes: List[str] = []
+    violations: List[str] = []
+    if max_q >= lim_q:
+        violating_axes.append("q")
+        violations.append(f"|q|={max_q:.3f} >= {lim_q:.2f} rad")
+    if diff_l <= lim_dmin or diff_l >= lim_dmax:
+        violating_axes.append("diff_l")
+        violations.append(f"L pair_diff={diff_l:+.3f} ∉ ({lim_dmin:+.2f}, {lim_dmax:+.2f}) rad")
+    if diff_r <= lim_dmin or diff_r >= lim_dmax:
+        violating_axes.append("diff_r")
+        violations.append(f"R pair_diff={diff_r:+.3f} ∉ ({lim_dmin:+.2f}, {lim_dmax:+.2f}) rad")
+    if up_z < lim_upz:
+        violating_axes.append("tilt")
+        violations.append(f"up_z={up_z:.3f} < {lim_upz:.3f} (tilt {tilt_deg:.1f}° > {lim_tilt:.0f}°)")
+    if not stage0_active and not violating_axes:
+        violating_axes.append("crouch")
+        violations.append(
+            f"Stage-0 關閉，未滿足蹲姿窗口 (fold={fold_l:.2f}/{fold_r:.2f}, "
+            f"swing={swing_l:+.2f}/{swing_r:+.2f}, asym={asym:.3f})"
+        )
+
+    return {
+        "state": "blocked",
+        "state_num": 3,
+        "ready": False,
+        "label": "超限拦截",
+        "stage0_active": bool(stage0_active),
+        "profile_idx": int(profile_idx),
+        "limits": limits,
+        "metrics": metrics,
+        "violating_axes": violating_axes,
+        "violations": violations,
+    }
 
 
 @dataclass
@@ -1356,6 +1554,106 @@ def parse_buzzer_cfg_ack(ack: AckFrame) -> Dict[str, object]:
         "last_tone_id": last_tone_id,
         "tier": tier,
         "tier_label": tier_label,
+    }
+
+
+def encode_set_precrouch_cfg(
+    seq: int,
+    op: int,
+    ramp_ms: int = 0,
+    max_tau_cnm: int = 0,
+    ff_scale_pct: int = 0,
+    timeout_ms: int = 0,
+) -> bytes:
+    """Encode 0x1A Stage-0 Auto-PreCrouch config (op=0 query, 1 disable, 2 enable+tune)."""
+    if isinstance(op, bool) or not isinstance(op, int) or not (0 <= op <= PRECROUCH_OP_ENABLE):
+        raise ValueError(f"precrouch op must be int in 0..{PRECROUCH_OP_ENABLE}, got {op!r}")
+    for name, val in (
+        ("ramp_ms", ramp_ms),
+        ("max_tau_cnm", max_tau_cnm),
+        ("ff_scale_pct", ff_scale_pct),
+        ("timeout_ms", timeout_ms),
+    ):
+        if isinstance(val, bool) or not isinstance(val, int):
+            raise ValueError(f"precrouch {name} must be int, got {val!r}")
+    if op in (PRECROUCH_OP_QUERY, PRECROUCH_OP_DISABLE):
+        if (ramp_ms, max_tau_cnm, ff_scale_pct, timeout_ms) != (0, 0, 0, 0):
+            raise ValueError(f"precrouch i16 args must all be 0 for op={op}")
+        arg_i16 = (0, 0, 0, 0)
+    else:
+        if ramp_ms != 0 and not (PRECROUCH_RAMP_MS_MIN <= ramp_ms <= PRECROUCH_RAMP_MS_MAX):
+            raise ValueError(
+                f"ramp_ms must be 0 or in {PRECROUCH_RAMP_MS_MIN}..{PRECROUCH_RAMP_MS_MAX}, got {ramp_ms}"
+            )
+        if max_tau_cnm != 0 and not (
+            PRECROUCH_MAX_TAU_CNM_MIN <= max_tau_cnm <= PRECROUCH_MAX_TAU_CNM_MAX
+        ):
+            raise ValueError(
+                f"max_tau_cnm must be 0 or in {PRECROUCH_MAX_TAU_CNM_MIN}..{PRECROUCH_MAX_TAU_CNM_MAX}, got {max_tau_cnm}"
+            )
+        if not (PRECROUCH_FF_SCALE_PCT_MIN <= ff_scale_pct <= PRECROUCH_FF_SCALE_PCT_MAX):
+            raise ValueError(
+                f"ff_scale_pct must be in {PRECROUCH_FF_SCALE_PCT_MIN}..{PRECROUCH_FF_SCALE_PCT_MAX}, got {ff_scale_pct}"
+            )
+        if timeout_ms != 0 and not (
+            PRECROUCH_TIMEOUT_MS_MIN <= timeout_ms <= PRECROUCH_TIMEOUT_MS_MAX
+        ):
+            raise ValueError(
+                f"timeout_ms must be 0 or in {PRECROUCH_TIMEOUT_MS_MIN}..{PRECROUCH_TIMEOUT_MS_MAX}, got {timeout_ms}"
+            )
+        arg_i16 = (ramp_ms, max_tau_cnm, ff_scale_pct, timeout_ms)
+    return encode_app_command(
+        seq=seq,
+        cmd_id=ACT_SET_PRECROUCH_CFG,
+        arg_u8=op,
+        arg_i16=arg_i16,
+        arg_f32=(0.0, 0.0, 0.0),
+    )
+
+
+def parse_precrouch_cfg_ack(ack: AckFrame) -> Dict[str, object]:
+    """Decode 0x1A ACK with graceful fallback on ACK_ERR_UNSUPPORTED (5)."""
+    if ack.cmd_id == ACT_SET_PRECROUCH_CFG and ack.status == ACK_ERR_UNSUPPORTED:
+        return {
+            "ok": False,
+            "supported": False,
+            "enabled": None,
+            "ramp_ms": PRECROUCH_RAMP_MS_DEFAULT,
+            "max_tau_cnm": PRECROUCH_MAX_TAU_CNM_DEFAULT,
+            "max_tau_nm": PRECROUCH_MAX_TAU_CNM_DEFAULT / 100.0,
+            "ff_scale_pct": PRECROUCH_FF_SCALE_PCT_DEFAULT,
+            "timeout_ms": PRECROUCH_TIMEOUT_MS_DEFAULT,
+            "config_version": 0,
+            "message": PRECROUCH_UNSUPPORTED_FALLBACK_MSG,
+        }
+    if ack.cmd_id == ACT_SET_PRECROUCH_CFG and ack.is_ok and len(ack.result_i16) == 4:
+        ramp_ms = int(ack.result_i16[0])
+        max_tau_cnm = int(ack.result_i16[1])
+        ff_scale_pct = int(ack.result_i16[2])
+        timeout_ms = int(ack.result_i16[3])
+        return {
+            "ok": True,
+            "supported": True,
+            "enabled": (ack.reserved_u32 & 1) != 0,
+            "ramp_ms": ramp_ms,
+            "max_tau_cnm": max_tau_cnm,
+            "max_tau_nm": max_tau_cnm / 100.0,
+            "ff_scale_pct": ff_scale_pct,
+            "timeout_ms": timeout_ms,
+            "config_version": ack.detail_u32 & 0xFFFFFFFF,
+            "message": "",
+        }
+    return {
+        "ok": False,
+        "supported": True,
+        "enabled": None,
+        "ramp_ms": PRECROUCH_RAMP_MS_DEFAULT,
+        "max_tau_cnm": PRECROUCH_MAX_TAU_CNM_DEFAULT,
+        "max_tau_nm": PRECROUCH_MAX_TAU_CNM_DEFAULT / 100.0,
+        "ff_scale_pct": PRECROUCH_FF_SCALE_PCT_DEFAULT,
+        "timeout_ms": PRECROUCH_TIMEOUT_MS_DEFAULT,
+        "config_version": 0,
+        "message": ack_status_message(ack.status),
     }
 
 

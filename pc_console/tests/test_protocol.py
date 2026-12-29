@@ -596,6 +596,175 @@ class ProtocolAndKeymapTest(unittest.TestCase):
         ).to_dict()
         self.assertIn("Sector 7 Flash write error (RAM updated)", ack_ok_err["detail_message"])
 
+    def test_v401_0x1a_precrouch_cfg_and_stage0_3state_gates(self):
+        from mc02_console import VERSION
+
+        self.assertEqual(VERSION, "4.0.1")
+        self.assertEqual(proto.ACT_SET_PRECROUCH_CFG, 0x1A)
+        self.assertEqual(proto.LAUNCH_DURATION_PRESETS_S, (6, 8, 10))
+        self.assertEqual(proto.BATTERY_RECOMMENDED_MIN_V, 23.0)
+        self.assertEqual(sorted(proto.STAGE0_DEFAULT_ENABLED_PROFILES), [0, 2, 3, 4, 5])
+
+        # op=0 query and op=1 disable must keep bytes [6..25] strictly zero
+        for op in (proto.PRECROUCH_OP_QUERY, proto.PRECROUCH_OP_DISABLE):
+            raw = proto.encode_set_precrouch_cfg(seq=10 + op, op=op)
+            self.assertEqual(len(raw), 28)
+            self.assertEqual(raw[4], 0x1A)
+            self.assertEqual(raw[5], op)
+            self.assertEqual(raw[6:26], b"\x00" * 20)
+            with self.assertRaises(ValueError):
+                proto.encode_set_precrouch_cfg(seq=10, op=op, ramp_ms=1000)
+
+        # op=2 defaults/custom/partial zeros + strictly zero arg_f32 bytes [14..25]
+        raw_en = proto.encode_set_precrouch_cfg(
+            seq=12, op=proto.PRECROUCH_OP_ENABLE, ramp_ms=1200, max_tau_cnm=1400, ff_scale_pct=40, timeout_ms=3000
+        )
+        self.assertEqual(raw_en[4], 0x1A)
+        self.assertEqual(raw_en[5], 2)
+        self.assertEqual(struct.unpack_from("<4h", raw_en, 6), (1200, 1400, 40, 3000))
+        self.assertEqual(raw_en[14:26], b"\x00" * 12)
+
+        raw_keep = proto.encode_set_precrouch_cfg(seq=13, op=2, ramp_ms=0, max_tau_cnm=0, ff_scale_pct=0, timeout_ms=0)
+        self.assertEqual(struct.unpack_from("<4h", raw_keep, 6), (0, 0, 0, 0))
+        self.assertEqual(raw_keep[14:26], b"\x00" * 12)
+
+        for bad_kwargs in (
+            {"op": 3},
+            {"op": -1},
+            {"op": True},
+            {"op": 2, "ramp_ms": 499},
+            {"op": 2, "ramp_ms": 2501},
+            {"op": 2, "max_tau_cnm": 599},
+            {"op": 2, "max_tau_cnm": 1801},
+            {"op": 2, "ff_scale_pct": -1},
+            {"op": 2, "ff_scale_pct": 101},
+            {"op": 2, "timeout_ms": 1499},
+            {"op": 2, "timeout_ms": 4001},
+            {"op": 2, "ramp_ms": True},
+        ):
+            with self.assertRaises(ValueError):
+                proto.encode_set_precrouch_cfg(seq=1, **bad_kwargs)
+
+        # ACK_OK ON / OFF decoding
+        ack_on = proto.AckFrame(
+            seq=12,
+            cmd_id=proto.ACT_SET_PRECROUCH_CFG,
+            status=proto.ACK_OK,
+            result_i16=(1200, 1400, 40, 3000),
+            detail_u32=0x20261229,
+            reserved_u32=1,
+        )
+        p_on = proto.parse_precrouch_cfg_ack(ack_on)
+        self.assertTrue(p_on["ok"])
+        self.assertTrue(p_on["supported"])
+        self.assertTrue(p_on["enabled"])
+        self.assertAlmostEqual(p_on["max_tau_nm"], 14.0, places=2)
+        self.assertEqual(p_on["config_version"], 0x20261229)
+        self.assertIn("Stage-0=ON", ack_on.to_dict()["detail_message"])
+
+        ack_off = proto.AckFrame(
+            seq=13,
+            cmd_id=proto.ACT_SET_PRECROUCH_CFG,
+            status=proto.ACK_OK,
+            result_i16=(1000, 1200, 35, 2500),
+            detail_u32=0x20261229,
+            reserved_u32=0,
+        )
+        p_off = proto.parse_precrouch_cfg_ack(ack_off)
+        self.assertTrue(p_off["ok"])
+        self.assertFalse(p_off["enabled"])
+        self.assertIn("Stage-0=OFF", ack_off.to_dict()["detail_message"])
+
+        # Graceful fallback on ACK_ERR_UNSUPPORTED (5)
+        ack_unsup = proto.AckFrame(
+            seq=14,
+            cmd_id=proto.ACT_SET_PRECROUCH_CFG,
+            status=proto.ACK_ERR_UNSUPPORTED,
+        )
+        p_unsup = proto.parse_precrouch_cfg_ack(ack_unsup)
+        self.assertFalse(p_unsup["ok"])
+        self.assertFalse(p_unsup["supported"])
+        self.assertIsNone(p_unsup["enabled"])
+        self.assertEqual(p_unsup["message"], "固件默认随档位自动启用（P0/P2–P5 开启，P1 关闭）")
+        self.assertEqual(ack_unsup.to_dict()["detail_message"], "固件默认随档位自动启用（P0/P2–P5 开启，P1 关闭）")
+
+        # 3-state readiness classification
+        r_wait = proto.classify_stage0_readiness(None, stage0_active=True, profile_idx=2)
+        self.assertEqual(r_wait["state"], "waiting")
+        self.assertFalse(r_wait["ready"])
+
+        # State 1: crouched pose skips Stage-0
+        crouch_tlm = proto.TelemetryFrame(
+            q_hip_rad=(-0.37, 0.56, -0.37, 0.56),
+            up_in_body=(0.0, 0.0, 0.98),
+        )
+        r_s1 = proto.classify_stage0_readiness(crouch_tlm, stage0_active=True, profile_idx=2)
+        self.assertEqual(r_s1["state"], "crouch_direct")
+        self.assertEqual(r_s1["state_num"], 1)
+        self.assertTrue(r_s1["ready"])
+        self.assertEqual(r_s1["label"], "已满足蹲姿（将跳过 Stage-0 直起）")
+
+        # State 2: vertical-shin flat-floor unpropped pose (up_z=0.85 <=35 deg) accepted with Stage-0 ON
+        vert_tlm = proto.TelemetryFrame(
+            q_hip_rad=(0.724, 1.188, 0.724, 1.188),
+            up_in_body=(0.526, 0.0, 0.85),
+        )
+        r_s2_vert = proto.classify_stage0_readiness(vert_tlm, stage0_active=True, profile_idx=2)
+        self.assertEqual(r_s2_vert["state"], "stage0_ready")
+        self.assertEqual(r_s2_vert["state_num"], 2)
+        self.assertTrue(r_s2_vert["ready"])
+        self.assertEqual(r_s2_vert["label"], "平地自动进蹲姿就绪（Stage-0 -> RL）")
+
+        # Wide pair_diff (-1.25 rad between -1.28 and -1.16) accepted with Stage-0 ON, rejected with Stage-0 OFF
+        wide_diff_tlm = proto.TelemetryFrame(
+            q_hip_rad=(-0.625, 0.625, -0.625, 0.625),
+            up_in_body=(0.0, 0.0, 0.98),
+        )
+        self.assertEqual(proto.classify_stage0_readiness(wide_diff_tlm, stage0_active=True, profile_idx=2)["state"], "stage0_ready")
+        r_p1_wide = proto.classify_stage0_readiness(wide_diff_tlm, stage0_active=False, profile_idx=1)
+        self.assertEqual(r_p1_wide["state"], "blocked")
+        self.assertIn("diff_l", r_p1_wide["violating_axes"])
+        self.assertIn("diff_r", r_p1_wide["violating_axes"])
+
+        # P1 / Stage-0 OFF rejects vertical-shin (q and tilt) and up_z=0.95 (tilt)
+        r_p1_vert = proto.classify_stage0_readiness(vert_tlm, stage0_active=False, profile_idx=1)
+        self.assertEqual(r_p1_vert["state"], "blocked")
+        self.assertIn("q", r_p1_vert["violating_axes"])
+        self.assertIn("tilt", r_p1_vert["violating_axes"])
+
+        r_p1_tilt = proto.classify_stage0_readiness(
+            proto.TelemetryFrame(q_hip_rad=(0.1, 0.1, 0.1, 0.1), up_in_body=(0.0, 0.0, 0.95)),
+            stage0_active=False,
+            profile_idx=1,
+        )
+        self.assertEqual(r_p1_tilt["state"], "blocked")
+        self.assertIn("tilt", r_p1_tilt["violating_axes"])
+
+        # Stage-0 ON hard limits: |q|=1.31, pair_diff=-1.29, up_z=0.81
+        r_bad_q = proto.classify_stage0_readiness(
+            proto.TelemetryFrame(q_hip_rad=(1.31, 0.40, 0.40, 0.40), up_in_body=(0.0, 0.0, 0.98)),
+            stage0_active=True,
+            profile_idx=3,
+        )
+        self.assertEqual(r_bad_q["state"], "blocked")
+        self.assertIn("q", r_bad_q["violating_axes"])
+
+        r_bad_diff = proto.classify_stage0_readiness(
+            proto.TelemetryFrame(q_hip_rad=(-0.645, 0.645, 0.0, 0.0), up_in_body=(0.0, 0.0, 0.98)),
+            stage0_active=True,
+            profile_idx=3,
+        )
+        self.assertEqual(r_bad_diff["state"], "blocked")
+        self.assertIn("diff_l", r_bad_diff["violating_axes"])
+
+        r_bad_tilt = proto.classify_stage0_readiness(
+            proto.TelemetryFrame(q_hip_rad=(0.2, 0.2, 0.2, 0.2), up_in_body=(0.0, 0.0, 0.81)),
+            stage0_active=True,
+            profile_idx=3,
+        )
+        self.assertEqual(r_bad_tilt["state"], "blocked")
+        self.assertIn("tilt", r_bad_tilt["violating_axes"])
+
 
 if __name__ == "__main__":
     unittest.main()

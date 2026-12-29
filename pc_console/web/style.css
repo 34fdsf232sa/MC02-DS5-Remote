@@ -1657,6 +1657,25 @@ canvas {
   }
 }
 
+.stage0-card.state-crouch {
+  border-color: var(--passInk);
+  background: var(--passSurface);
+}
+
+.stage0-card.state-stage0 {
+  border-color: var(--caution);
+  background: var(--cautionSurface);
+}
+
+.stage0-card.state-blocked {
+  border-color: var(--fault);
+  background: var(--faultSurface);
+}
+
+.notice-list {
+  border-left: 3px solid var(--spot);
+}
+
 [hidden] {
   display: none !important;
 }

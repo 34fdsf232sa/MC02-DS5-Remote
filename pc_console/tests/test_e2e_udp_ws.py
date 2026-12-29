@@ -784,6 +784,176 @@ class E2eUdpWsTest(unittest.TestCase):
 
         asyncio.run(_run_no_add_reader())
 
+    def test_v401_0x1a_precrouch_roundtrip_and_unsupported_fallback_e2e(self):
+        from mc02_console.demo_sim import DemoSimulator
+
+        # 1. Verify DemoSimulator 0x1A + 0x18 profile synchronization
+        sim_frames = []
+        sim = DemoSimulator(on_wire_bytes=lambda b: sim_frames.extend(proto.StreamFrameParser().feed(b)))
+        sim.handle_upstream(proto.encode_set_precrouch_cfg(seq=1, op=0))
+        self.assertEqual(sim_frames[-1].cmd_id, proto.ACT_SET_PRECROUCH_CFG)
+        self.assertEqual(sim_frames[-1].reserved_u32, 1)
+        sim.handle_upstream(proto.encode_set_safe_profile(seq=2, profile_idx=1))
+        self.assertFalse(sim.precrouch_enabled)
+        sim.handle_upstream(proto.encode_set_safe_profile(seq=3, profile_idx=2))
+        self.assertTrue(sim.precrouch_enabled)
+        sim.handle_upstream(proto.encode_set_precrouch_cfg(seq=4, op=2, ramp_ms=1300, max_tau_cnm=1500, ff_scale_pct=45, timeout_ms=3200))
+        self.assertEqual(sim_frames[-1].result_i16, (1300, 1500, 45, 3200))
+        sim.handle_upstream(proto.encode_set_precrouch_cfg(seq=5, op=1))
+        self.assertFalse(sim.precrouch_enabled)
+
+        # 2. Full UDP/WS E2E roundtrip: supported 0x1A + armed guard + unsupported fallback (status 5)
+        async def _run():
+            pico_sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+            pico_sock.bind(("127.0.0.1", 0))
+            pico_sock.setblocking(False)
+            pico_port = pico_sock.getsockname()[1]
+
+            loop = asyncio.get_running_loop()
+            wire_cmds = []
+            unsupported_mode = False
+            pc_state = {"en": True, "ramp": 1000, "tau": 1200, "ff": 35, "to": 2500}
+
+            async def mock_mcu():
+                while True:
+                    data, addr = await sock_recvfrom_compat(loop, pico_sock, 1024)
+                    if len(data) < 3 or data[0] != proto.SOF0 or data[1] != proto.SOF1:
+                        continue
+                    mtype = data[2]
+                    if mtype == proto.MSG_APP_HELLO:
+                        tlm = proto.encode_telemetry(
+                            proto.TelemetryFrame(seq=1, status_flags=proto.TLM_STATUS_IMU_ONLINE, loop_hz=500)
+                        )
+                        pico_sock.sendto(tlm, addr)
+                    elif mtype == proto.MSG_APP_CMD_UP:
+                        cmd = proto.decode_app_command(data)
+                        cid, u8, seq = cmd["cmd_id"], cmd["arg_u8"], cmd["seq"]
+                        wire_cmds.append((cid, u8))
+                        if cid == proto.ACT_SET_PRECROUCH_CFG:
+                            self.assertEqual(data[14:26], b"\x00" * 12)
+                            if unsupported_mode:
+                                ack = proto.AckFrame(seq, cid, proto.ACK_ERR_UNSUPPORTED)
+                            else:
+                                if u8 == 1:
+                                    pc_state["en"] = False
+                                elif u8 == 2:
+                                    pc_state["en"] = True
+                                    r, t, f, to = cmd["arg_i16"]
+                                    if r:
+                                        pc_state["ramp"] = r
+                                    if t:
+                                        pc_state["tau"] = t
+                                    if f:
+                                        pc_state["ff"] = f
+                                    if to:
+                                        pc_state["to"] = to
+                                ack = proto.AckFrame(
+                                    seq,
+                                    cid,
+                                    proto.ACK_OK,
+                                    (pc_state["ramp"], pc_state["tau"], pc_state["ff"], pc_state["to"]),
+                                    detail_u32=0x20261229,
+                                    reserved_u32=1 if pc_state["en"] else 0,
+                                )
+                        else:
+                            ack = proto.AckFrame(seq, cid, proto.ACK_OK)
+                        pico_sock.sendto(proto.encode_ack(ack), addr)
+
+            pico_task = asyncio.create_task(mock_mcu())
+            with tempfile.TemporaryDirectory() as tmp:
+                app = Mc02ConsoleApp(
+                    web_dir=PC_CONSOLE_DIR / "web",
+                    assets_dir=None,
+                    data_dir=Path(tmp),
+                    bind_host="127.0.0.1",
+                    http_port=0,
+                    initial_mode="udp",
+                    pico_host="127.0.0.1",
+                    pico_port=pico_port,
+                )
+                try:
+                    _, port = await app.start()
+                    st, _, body = await _http_get("127.0.0.1", port, "/")
+                    self.assertEqual(st, 200)
+                    self.assertIn(b"v4.0.1", body)
+
+                    ws = await _MiniWsClient.connect("127.0.0.1", port)
+                    init_msg = await ws.recv_json()
+                    self.assertEqual(init_msg["status"]["version"], "4.0.1")
+                    self.assertEqual(init_msg["stage0_specs"]["launch_duration_presets_s"], [6, 8, 10])
+                    self.assertEqual(init_msg["stage0_specs"]["hip_q_limit_rad"], 1.30)
+
+                    # op=0 query, op=1 disable, op=2 tune + partial zero keep
+                    await ws.send_json({"type": "precrouch_cfg", "op": 0})
+                    await ws.send_json({"type": "precrouch_cfg", "op": 1})
+                    await ws.send_json({"type": "precrouch_cfg", "op": 2, "ramp_ms": 1200, "max_tau_cnm": 1400, "ff_scale_pct": 40, "timeout_ms": 3000})
+                    await ws.send_json({"type": "precrouch_cfg", "op": 2, "ramp_ms": 0, "max_tau_cnm": 0, "ff_scale_pct": 0, "timeout_ms": 0})
+
+                    acks = []
+                    deadline = asyncio.get_running_loop().time() + 3.0
+                    while asyncio.get_running_loop().time() < deadline and len(acks) < 4:
+                        msg = await ws.recv_json(timeout=2.5)
+                        if msg["type"] == "ack" and msg["data"]["cmd_id"] == 0x1A:
+                            acks.append(msg["data"])
+                    self.assertEqual(len(acks), 4)
+                    self.assertTrue(acks[0]["precrouch"]["enabled"])
+                    self.assertFalse(acks[1]["precrouch"]["enabled"])
+                    self.assertTrue(acks[2]["precrouch"]["enabled"])
+                    self.assertEqual(acks[2]["precrouch"]["ramp_ms"], 1200)
+                    self.assertEqual(acks[3]["precrouch"]["ramp_ms"], 1200)
+                    self.assertEqual(acks[3]["precrouch"]["max_tau_cnm"], 1400)
+
+                    # Armed guard blocks op=1/2 locally while op=0 query still reaches wire
+                    app.last_tlm = proto.TelemetryFrame(status_flags=proto.TLM_STATUS_ARMED)
+                    before_len = len(wire_cmds)
+                    await ws.send_json({"type": "precrouch_cfg", "op": 1})
+                    await ws.send_json({"type": "precrouch_cfg", "op": 2, "ramp_ms": 1000})
+                    await ws.send_json({"type": "precrouch_cfg", "op": 0})
+                    guard_acks = []
+                    deadline = asyncio.get_running_loop().time() + 2.5
+                    while asyncio.get_running_loop().time() < deadline and len(guard_acks) < 3:
+                        msg = await ws.recv_json(timeout=2.0)
+                        if msg["type"] == "ack" and msg["data"]["cmd_id"] == 0x1A:
+                            guard_acks.append(msg["data"])
+                    self.assertEqual(guard_acks[0]["status"], proto.ACK_ERR_ARMED)
+                    self.assertEqual(guard_acks[1]["status"], proto.ACK_ERR_ARMED)
+                    self.assertEqual(guard_acks[2]["status"], proto.ACK_OK)
+                    self.assertEqual(wire_cmds[before_len:], [(0x1A, 0)])
+
+                    # Graceful fallback on ACK_ERR_UNSUPPORTED (5) does not block subsequent 0x0D launch
+                    app.last_tlm = proto.TelemetryFrame(status_flags=proto.TLM_STATUS_IMU_ONLINE)
+                    unsupported_mode = True
+                    await ws.send_json({"type": "precrouch_cfg", "op": 0})
+                    await ws.send_json({"type": "cmd", "cmd_id": proto.ACT_TIMED_RUN, "arg_i16": [10000, 0, 0, 0]})
+                    fb_ack = None
+                    tr_ack = None
+                    deadline = asyncio.get_running_loop().time() + 2.5
+                    while asyncio.get_running_loop().time() < deadline and (fb_ack is None or tr_ack is None):
+                        msg = await ws.recv_json(timeout=2.0)
+                        if msg["type"] == "ack":
+                            if msg["data"]["cmd_id"] == 0x1A:
+                                fb_ack = msg["data"]
+                            elif msg["data"]["cmd_id"] == 0x0D:
+                                tr_ack = msg["data"]
+                    self.assertIsNotNone(fb_ack)
+                    self.assertTrue(fb_ack["graceful_fallback"])
+                    self.assertFalse(fb_ack["precrouch"]["supported"])
+                    self.assertEqual(fb_ack["precrouch"]["message"], "固件默认随档位自动启用（P0/P2–P5 开启，P1 关闭）")
+                    self.assertIsNotNone(tr_ack)
+                    self.assertTrue(tr_ack["ok"])
+
+                    await ws.close()
+                finally:
+                    pico_task.cancel()
+                    try:
+                        await pico_task
+                    except asyncio.CancelledError:
+                        pass
+                    pico_sock.close()
+                    await app.stop()
+
+        asyncio.run(_run())
+
 
 if __name__ == "__main__":
     unittest.main()

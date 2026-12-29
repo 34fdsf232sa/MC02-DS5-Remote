@@ -130,6 +130,7 @@ class Mc02ConsoleApp:
         self.last_preflight: Optional[Dict[str, Any]] = None
         self.last_safe_profile: Optional[Dict[str, object]] = None
         self.last_buzzer: Optional[Dict[str, object]] = None
+        self.last_precrouch: Optional[Dict[str, object]] = None
         self.last_pico_version: Optional[Dict[str, object]] = None
 
         self.last_tlm: Optional[proto.TelemetryFrame] = None
@@ -229,6 +230,7 @@ class Mc02ConsoleApp:
         self.last_ext = None
         self.last_safe_profile = None
         self.last_buzzer = None
+        self.last_precrouch = None
         self.last_pico_version = None
         self._rx_hz_window = 0
         self._last_tlm_rx_mono = None
@@ -279,6 +281,7 @@ class Mc02ConsoleApp:
         self.last_ext = None
         self.last_safe_profile = None
         self.last_buzzer = None
+        self.last_precrouch = None
         self.last_pico_version = None
         self._rx_hz_window = 0
         self._last_tlm_rx_mono = None
@@ -398,10 +401,24 @@ class Mc02ConsoleApp:
                     ack_dict["safe_profile"] = parsed_prof
                     self.last_safe_profile = parsed_prof
                     self.last_standup_mode = int(parsed_prof["standup_mode"])
+                    if self.last_precrouch is not None and self.last_precrouch.get("supported") is True:
+                        self.last_precrouch = {
+                            **self.last_precrouch,
+                            "enabled": int(parsed_prof["profile_idx"]) != 1,
+                        }
                 elif frame.is_ok and frame.cmd_id == proto.ACT_SET_BUZZER_CFG:
                     parsed_buz = proto.parse_buzzer_cfg_ack(frame)
                     ack_dict["buzzer"] = parsed_buz
                     self.last_buzzer = parsed_buz
+                elif frame.cmd_id == proto.ACT_SET_PRECROUCH_CFG:
+                    parsed_pc = proto.parse_precrouch_cfg_ack(frame)
+                    ack_dict["precrouch"] = parsed_pc
+                    if frame.is_ok:
+                        self.last_precrouch = parsed_pc
+                    elif frame.status == proto.ACK_ERR_UNSUPPORTED:
+                        ack_dict["graceful_fallback"] = True
+                        ack_dict["detail_message"] = proto.PRECROUCH_UNSUPPORTED_FALLBACK_MSG
+                        self.last_precrouch = parsed_pc
                 elif frame.is_ok and frame.cmd_id == proto.ACT_PICO_GET_VERSION:
                     parsed_ver = proto.parse_pico_version_ack(frame)
                     ack_dict["pico_version"] = parsed_ver
@@ -409,10 +426,11 @@ class Mc02ConsoleApp:
                 rtt_txt = f" ({rtt_ms} ms)" if rtt_ms is not None else ""
                 detail_txt = str(ack_dict.get("detail_message") or "")
                 detail_suffix = f" [{detail_txt}]" if detail_txt else ""
+                ev_lvl = "INFO" if (ack_dict.get("ok") or ack_dict.get("graceful_fallback")) else "FAULT"
                 ev = self.cli.add_event(
                     "ACK",
                     f"seq={frame.seq} {ack_dict['cmd_name']} -> {ack_dict['status_message']}{detail_suffix}{rtt_txt}",
-                    level="INFO" if ack_dict.get("ok") else "FAULT",
+                    level=ev_lvl,
                 )
                 self._cli_batch.append(ev.to_dict())
                 self.server.broadcast_json({"type": "ack", "data": ack_dict}, droppable=False)
@@ -594,6 +612,35 @@ class Mc02ConsoleApp:
             )
         return self._dispatch_raw(raw, seq, proto.ACT_SET_BUZZER_CFG, label)
 
+    def send_precrouch_cfg(
+        self,
+        op: int,
+        ramp_ms: int = 0,
+        max_tau_cnm: int = 0,
+        ff_scale_pct: int = 0,
+        timeout_ms: int = 0,
+    ) -> bool:
+        label = proto.cmd_name(proto.ACT_SET_PRECROUCH_CFG)
+        if op in (proto.PRECROUCH_OP_DISABLE, proto.PRECROUCH_OP_ENABLE) and not self._require_disarmed(
+            proto.ACT_SET_PRECROUCH_CFG, label
+        ):
+            return False
+        try:
+            seq = self._next_seq()
+            raw = proto.encode_set_precrouch_cfg(
+                seq,
+                op,
+                ramp_ms=ramp_ms,
+                max_tau_cnm=max_tau_cnm,
+                ff_scale_pct=ff_scale_pct,
+                timeout_ms=timeout_ms,
+            )
+        except (TypeError, ValueError) as exc:
+            return self._reject_local_ack(
+                proto.ACT_SET_PRECROUCH_CFG, label, str(exc), status=proto.ACK_ERR_INVALID_ARG
+            )
+        return self._dispatch_raw(raw, seq, proto.ACT_SET_PRECROUCH_CFG, label)
+
     def send_pico_get_version(self) -> bool:
         label = proto.cmd_name(proto.ACT_PICO_GET_VERSION)
         seq = self._next_seq()
@@ -729,6 +776,21 @@ class Mc02ConsoleApp:
                     status=proto.ACK_ERR_INVALID_ARG,
                 )
             return self.send_buzzer_cfg(arg_u8, arg_i16[0])
+        if cmd_id == proto.ACT_SET_PRECROUCH_CFG:
+            if tuple(float(v) for v in arg_f32) != (0.0, 0.0, 0.0):
+                return self._reject_local_ack(
+                    cmd_id,
+                    proto.cmd_name(cmd_id),
+                    "0x1A arg_f32[0..2] 保留欄位必須全部為 0x00",
+                    status=proto.ACK_ERR_INVALID_ARG,
+                )
+            return self.send_precrouch_cfg(
+                arg_u8,
+                ramp_ms=arg_i16[0],
+                max_tau_cnm=arg_i16[1],
+                ff_scale_pct=arg_i16[2],
+                timeout_ms=arg_i16[3],
+            )
         if cmd_id == proto.ACT_PICO_GET_VERSION:
             if arg_u8 != 0 or tuple(arg_i16) != (0, 0, 0, 0) or tuple(float(v) for v in arg_f32) != (0.0, 0.0, 0.0):
                 return self._reject_local_ack(
@@ -798,6 +860,7 @@ class Mc02ConsoleApp:
             "last_standup_mode": self.last_standup_mode,
             "last_safe_profile": self.last_safe_profile,
             "last_buzzer": self.last_buzzer,
+            "last_precrouch": self.last_precrouch,
             "pico_version": self.last_pico_version,
             "tx_cmd_count": self.tx_cmd_count,
             "crc_errors": self.parser.crc_errors,
@@ -924,6 +987,40 @@ class Mc02ConsoleApp:
             "last_preflight": self.last_preflight,
             "last_safe_profile": self.last_safe_profile,
             "last_buzzer": self.last_buzzer,
+            "last_precrouch": self.last_precrouch,
+            "stage0_specs": {
+                "default_enabled_profiles": sorted(proto.STAGE0_DEFAULT_ENABLED_PROFILES),
+                "hip_q_limit_rad": proto.STAGE0_HIP_Q_LIMIT_RAD,
+                "pair_diff_min_rad": proto.STAGE0_PAIR_DIFF_MIN_RAD,
+                "pair_diff_max_rad": proto.STAGE0_PAIR_DIFF_MAX_RAD,
+                "min_up_z": proto.STAGE0_MIN_UP_Z,
+                "max_tilt_deg": proto.STAGE0_MAX_TILT_DEG,
+                "strict_hip_q_limit_rad": proto.HIP_Q_LIMIT_RAD,
+                "strict_pair_diff_min_rad": proto.HIP_PAIR_DIFF_MIN_RAD,
+                "strict_pair_diff_max_rad": proto.HIP_PAIR_DIFF_MAX_RAD,
+                "strict_min_up_z": proto.STRICT_RL_MIN_UP_Z,
+                "strict_max_tilt_deg": proto.STRICT_RL_MAX_TILT_DEG,
+                "crouch_fold_min_rad": proto.CROUCH_FOLD_MIN_RAD,
+                "crouch_fold_max_rad": proto.CROUCH_FOLD_MAX_RAD,
+                "crouch_swing_min_rad": proto.CROUCH_SWING_MIN_RAD,
+                "crouch_swing_max_rad": proto.CROUCH_SWING_MAX_RAD,
+                "crouch_asym_max_rad": proto.CROUCH_ASYM_MAX_RAD,
+                "launch_duration_presets_s": list(proto.LAUNCH_DURATION_PRESETS_S),
+                "battery_recommended_min_v": proto.BATTERY_RECOMMENDED_MIN_V,
+                "defaults": {
+                    "ramp_ms": proto.PRECROUCH_RAMP_MS_DEFAULT,
+                    "max_tau_cnm": proto.PRECROUCH_MAX_TAU_CNM_DEFAULT,
+                    "ff_scale_pct": proto.PRECROUCH_FF_SCALE_PCT_DEFAULT,
+                    "timeout_ms": proto.PRECROUCH_TIMEOUT_MS_DEFAULT,
+                },
+                "bounds": {
+                    "ramp_ms": [proto.PRECROUCH_RAMP_MS_MIN, proto.PRECROUCH_RAMP_MS_MAX],
+                    "max_tau_cnm": [proto.PRECROUCH_MAX_TAU_CNM_MIN, proto.PRECROUCH_MAX_TAU_CNM_MAX],
+                    "ff_scale_pct": [proto.PRECROUCH_FF_SCALE_PCT_MIN, proto.PRECROUCH_FF_SCALE_PCT_MAX],
+                    "timeout_ms": [proto.PRECROUCH_TIMEOUT_MS_MIN, proto.PRECROUCH_TIMEOUT_MS_MAX],
+                },
+                "unsupported_fallback_msg": proto.PRECROUCH_UNSUPPORTED_FALLBACK_MSG,
+            },
             "pico_version": self.last_pico_version,
             "wpm_pro": self.wpm_poller.status_dict(),
             "cli_events": self.cli.recent_events(250),
@@ -1055,6 +1152,27 @@ class Mc02ConsoleApp:
                 self._reject_local_ack(proto.ACT_SET_BUZZER_CFG, label, str(exc), status=proto.ACK_ERR_INVALID_ARG)
                 return
             self.send_buzzer_cfg(op, tone_id)
+            return
+        if mtype == "precrouch_cfg":
+            label = proto.cmd_name(proto.ACT_SET_PRECROUCH_CFG)
+            try:
+                op = int(msg.get("op", 0))
+                ramp_ms = int(msg.get("ramp_ms", 0) or 0)
+                max_tau_cnm = int(msg.get("max_tau_cnm", 0) or 0)
+                ff_scale_pct = int(msg.get("ff_scale_pct", 0) or 0)
+                timeout_ms = int(msg.get("timeout_ms", 0) or 0)
+            except (TypeError, ValueError) as exc:
+                self._reject_local_ack(
+                    proto.ACT_SET_PRECROUCH_CFG, label, str(exc), status=proto.ACK_ERR_INVALID_ARG
+                )
+                return
+            self.send_precrouch_cfg(
+                op,
+                ramp_ms=ramp_ms,
+                max_tau_cnm=max_tau_cnm,
+                ff_scale_pct=ff_scale_pct,
+                timeout_ms=timeout_ms,
+            )
             return
         if mtype == "pico_get_version":
             self.send_pico_get_version()

@@ -55,6 +55,11 @@ class DemoSimulator:
         self.buzzer_muted: bool = False
         self.buzzer_playing: bool = False
         self.buzzer_last_tone: int = 0
+        self.precrouch_enabled: bool = True
+        self.precrouch_ramp_ms: int = proto.PRECROUCH_RAMP_MS_DEFAULT
+        self.precrouch_max_tau_cnm: int = proto.PRECROUCH_MAX_TAU_CNM_DEFAULT
+        self.precrouch_ff_scale_pct: int = proto.PRECROUCH_FF_SCALE_PCT_DEFAULT
+        self.precrouch_timeout_ms: int = proto.PRECROUCH_TIMEOUT_MS_DEFAULT
         self._cli_tx_buf: str = ""
         self._t0 = time.monotonic()
         self._seq = 0
@@ -643,6 +648,7 @@ class DemoSimulator:
             self.active_profile_idx = arg_u8
             self.standup_mode = int(prof_obj["standup_mode"])
             self.torque_scale = float(prof_obj["torque_scale"])
+            self.precrouch_enabled = (arg_u8 != 1)
             hip_c = round(float(prof_obj["hip_limit_nm"]) * 100.0)
             whl_c = round(float(prof_obj["wheel_limit_nm"]) * 100.0)
             start_tilt_cdeg = 1400
@@ -689,6 +695,63 @@ class DemoSimulator:
                         cmd_id,
                         proto.ACK_OK,
                         (int(self.buzzer_muted), int(self.buzzer_playing), self.buzzer_last_tone, proto.BUZZER_TIER_NPWM),
+                    )
+                )
+            )
+        elif cmd_id == proto.ACT_SET_PRECROUCH_CFG:
+            if raw[14:26] != b"\x00" * 12:
+                self._on_wire(proto.encode_ack(proto.AckFrame(seq, cmd_id, proto.ACK_ERR_INVALID_ARG)))
+                return
+            if arg_u8 == proto.PRECROUCH_OP_QUERY:
+                if raw[6:26] != b"\x00" * 20:
+                    self._on_wire(proto.encode_ack(proto.AckFrame(seq, cmd_id, proto.ACK_ERR_INVALID_ARG)))
+                    return
+            elif arg_u8 == proto.PRECROUCH_OP_DISABLE:
+                if raw[6:26] != b"\x00" * 20:
+                    self._on_wire(proto.encode_ack(proto.AckFrame(seq, cmd_id, proto.ACK_ERR_INVALID_ARG)))
+                    return
+                if self.armed:
+                    self._on_wire(proto.encode_ack(proto.AckFrame(seq, cmd_id, proto.ACK_ERR_ARMED)))
+                    return
+                self.precrouch_enabled = False
+            elif arg_u8 == proto.PRECROUCH_OP_ENABLE:
+                r_ms, t_cnm, ff_pct, to_ms = (int(arg_i16[k]) for k in range(4))
+                valid_r = r_ms == 0 or (proto.PRECROUCH_RAMP_MS_MIN <= r_ms <= proto.PRECROUCH_RAMP_MS_MAX)
+                valid_t = t_cnm == 0 or (proto.PRECROUCH_MAX_TAU_CNM_MIN <= t_cnm <= proto.PRECROUCH_MAX_TAU_CNM_MAX)
+                valid_ff = proto.PRECROUCH_FF_SCALE_PCT_MIN <= ff_pct <= proto.PRECROUCH_FF_SCALE_PCT_MAX
+                valid_to = to_ms == 0 or (proto.PRECROUCH_TIMEOUT_MS_MIN <= to_ms <= proto.PRECROUCH_TIMEOUT_MS_MAX)
+                if not (valid_r and valid_t and valid_ff and valid_to):
+                    self._on_wire(proto.encode_ack(proto.AckFrame(seq, cmd_id, proto.ACK_ERR_INVALID_ARG)))
+                    return
+                if self.armed:
+                    self._on_wire(proto.encode_ack(proto.AckFrame(seq, cmd_id, proto.ACK_ERR_ARMED)))
+                    return
+                self.precrouch_enabled = True
+                if r_ms != 0:
+                    self.precrouch_ramp_ms = r_ms
+                if t_cnm != 0:
+                    self.precrouch_max_tau_cnm = t_cnm
+                if ff_pct != 0:
+                    self.precrouch_ff_scale_pct = ff_pct
+                if to_ms != 0:
+                    self.precrouch_timeout_ms = to_ms
+            else:
+                self._on_wire(proto.encode_ack(proto.AckFrame(seq, cmd_id, proto.ACK_ERR_INVALID_ARG)))
+                return
+            self._on_wire(
+                proto.encode_ack(
+                    proto.AckFrame(
+                        seq,
+                        cmd_id,
+                        proto.ACK_OK,
+                        (
+                            self.precrouch_ramp_ms,
+                            self.precrouch_max_tau_cnm,
+                            self.precrouch_ff_scale_pct,
+                            self.precrouch_timeout_ms,
+                        ),
+                        detail_u32=self.config_version,
+                        reserved_u32=1 if self.precrouch_enabled else 0,
                     )
                 )
             )
