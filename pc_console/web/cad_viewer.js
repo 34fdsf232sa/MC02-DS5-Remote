@@ -566,7 +566,7 @@
 
       const gl = this.gl;
       gl.viewport(0, 0, pw, ph);
-      const bg = hexToRgb01(palette.bg);
+      const bg = hexToRgb01(palette.stage || palette.bg);
       gl.clearColor(bg[0], bg[1], bg[2], 1.0);
       gl.clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT);
 
@@ -586,7 +586,7 @@
 
       this._solveLinkModels(this.models, bx, by, bz, dispQ, angles);
 
-      const depthRgb = hexToRgb01(palette.surface);
+      const depthRgb = hexToRgb01(palette.stage || palette.surface);
       const kindRgb = [
         hexToRgb01(palette.cad1),
         hexToRgb01(palette.cad2),
@@ -596,9 +596,9 @@
         hexToRgb01(palette.cad5),
         hexToRgb01(palette.cad4),
       ];
-      const gridRgb = hexToRgb01(palette.matrixStrong);
-      const xRgb = hexToRgb01(palette.pass);
-      const yRgb = hexToRgb01(palette.accentSoft);
+      const gridRgb = hexToRgb01(palette.hairline || palette.matrixStrong);
+      const xRgb = hexToRgb01(palette.spot || palette.pass);
+      const yRgb = hexToRgb01(palette.cobalt || palette.accentSoft);
       const ghostRgb = hexToRgb01(palette.caution);
       const mvp = new Float32Array(16);
 
@@ -649,7 +649,7 @@
             gl.drawArrays(pass === 0 ? gl.TRIANGLES : gl.LINES, 0, cnt);
           }
           if (highlight > 0) {
-            gl.uniform3f(this.uColor, 1.0, 0.32, 0.85);
+            gl.uniform3f(this.uColor, 0.17, 1.0, 0.60);
             gl.drawArrays(gl.LINES, cnt, highlight);
           }
         }
@@ -682,7 +682,7 @@
       const ctx = this.canvas.getContext("2d");
       if (!ctx) return;
       ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
-      ctx.fillStyle = palette.bg;
+      ctx.fillStyle = palette.stage || palette.bg;
       ctx.fillRect(0, 0, w, h);
       for (let x = 0; x < w; x += 16) {
         ctx.fillStyle = palette.matrixFaint;
@@ -774,7 +774,7 @@
     }
     const g = canvas.getContext("2d");
     g.setTransform(dpr, 0, 0, dpr, 0, 0);
-    g.fillStyle = palette.bg;
+    g.fillStyle = palette.surface || palette.bg;
     g.fillRect(0, 0, w, h);
 
     for (let x = 0; x < w; x += 12) { g.fillStyle = palette.matrixFaint; g.fillRect(x, 0, 1, h); }
@@ -838,17 +838,18 @@
     g.setTransform(dpr, 0, 0, dpr, 0, 0);
     g.clearRect(0, 0, w, h);
 
+    const isLight = (palette.bg || "").toLowerCase().startsWith("#f");
     const pitchPx = (pitchDeg || 0) * 2.2;
     const rollRad = (rollDeg || 0) * DEG_TO_RAD;
     g.save();
     g.translate(w / 2, h / 2 + pitchPx);
     g.rotate(rollRad);
-    g.fillStyle = palette.accent;
+    g.fillStyle = isLight ? "#DDE8F8" : "#0D241C";
     g.fillRect(-w * 2, -h * 2, w * 4, h * 2);
-    g.fillStyle = palette.bg;
+    g.fillStyle = isLight ? "#EFF1F5" : "#050505";
     g.fillRect(-w * 2, 0, w * 4, h * 2);
-    g.strokeStyle = "#FFFFFF";
-    g.lineWidth = 1.2;
+    g.strokeStyle = isLight ? "#050505" : (palette.spot || "#2CFF9A");
+    g.lineWidth = 1.25;
     for (let i = -5; i <= 5; i++) {
       const half = i === 0 ? w : (i % 2 ? 16 : 32);
       g.beginPath();
@@ -859,7 +860,7 @@
     g.restore();
 
     // Amber fixed aircraft reference
-    g.fillStyle = palette.caution;
+    g.fillStyle = isLight ? "#D97706" : palette.caution;
     g.fillRect(w / 2 - 40, h / 2 - 1.5, 30, 3);
     g.fillRect(w / 2 + 10, h / 2 - 1.5, 30, 3);
     g.fillRect(w / 2 - 2, h / 2 - 2, 4, 4);

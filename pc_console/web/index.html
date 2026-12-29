@@ -3,19 +3,20 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>MC02 LabConsole v3 // PC</title>
+  <title>MC02 LabConsole v4 // ORBIT × DITHER</title>
   <link rel="stylesheet" href="/style.css">
 </head>
 <body>
   <div class="app-shell">
-    <!-- Persistent Top Telemetry Bar -->
+    <!-- Persistent Top Telemetry Bar (ORBIT × LOSEVA v4) -->
     <header id="chrome">
       <div id="telemetry">
         <div class="brand-cell">
+          <span class="brand-disc" aria-hidden="true"></span>
           <div id="beacon" aria-hidden="true"></div>
-          <div>
-            <output style="font-size:13px">MC02 / V3</output>
-            <small style="display:block">PC CONSOLE</small>
+          <div class="brand-copy">
+            <output class="brand-word">MC02 / V4</output>
+            <small>ORBIT × DITHER</small>
           </div>
         </div>
         <div>
@@ -42,6 +43,9 @@
       </div>
       <div id="safety">
         <span id="lan-badge" class="lan-chip" hidden>LAN</span>
+        <span id="top-globe" class="micro-globe" aria-hidden="true"></span>
+        <span id="top-vbadge" class="status-vbadge offline">UNIT 04</span>
+        <button id="top-theme-btn" type="button" class="theme-pill" data-act="theme-toggle" title="切換 VOID / PAPER 主題">VOID</button>
         <button id="stop" type="button" aria-label="緊急停機 (Space)" title="緊急停機 (快捷鍵: Space)">
           <span class="stop-actuator">STOP</span>
           <span class="stop-label">E-STOP<br>[SPACE]</span>
@@ -52,13 +56,15 @@
     <div id="fault-strip" role="alert" hidden></div>
     <button id="ack-strip" type="button" hidden></button>
 
-    <!-- Nav Rail + Stage -->
+    <!-- Nav Rail + Orbit/Dither Stage -->
     <div id="below">
       <nav id="nav" aria-label="控制台分頁"></nav>
       <div id="stage-wrap">
+        <div id="stage-dither" aria-hidden="true"></div>
+        <div id="stage-ghost" aria-hidden="true">STANDBY</div>
         <main id="view"></main>
         <footer id="status-footer">
-          <span id="footer-left">MC02 PC CONSOLE v3.1.0 // PROTOCOL 0xA55A // PASSIVE BUS</span>
+          <span id="footer-left">MC02 PC CONSOLE v4.0.0-ui // ORBIT × DITHER // PROTOCOL 0xA55A</span>
           <span id="footer-right">WS: CONNECTING // SPACE = E-STOP</span>
         </footer>
       </div>

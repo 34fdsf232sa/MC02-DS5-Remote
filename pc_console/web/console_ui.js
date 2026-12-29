@@ -1,7 +1,208 @@
-/* UI View Builders & Targeted DOM Updaters for LabConsole v3 (6 Modules) */
+/* UI View Builders & Targeted DOM Updaters for LabConsole v4 (ORBIT TERMINAL × LOSEVA.PRO) */
 "use strict";
 
 (function (global) {
+  const FONT_5X7 = {
+    A: ["01110", "10001", "10001", "11111", "10001", "10001", "10001"],
+    B: ["11110", "10001", "10001", "11110", "10001", "10001", "11110"],
+    C: ["01110", "10001", "10000", "10000", "10000", "10001", "01110"],
+    D: ["11110", "10001", "10001", "10001", "10001", "10001", "11110"],
+    E: ["11111", "10000", "10000", "11110", "10000", "10000", "11111"],
+    F: ["11111", "10000", "10000", "11110", "10000", "10000", "10000"],
+    G: ["01110", "10001", "10000", "10111", "10001", "10001", "01110"],
+    H: ["10001", "10001", "10001", "11111", "10001", "10001", "10001"],
+    I: ["01110", "00100", "00100", "00100", "00100", "00100", "01110"],
+    J: ["00111", "00010", "00010", "00010", "10010", "10010", "01100"],
+    K: ["10001", "10010", "10100", "11000", "10100", "10010", "10001"],
+    L: ["10000", "10000", "10000", "10000", "10000", "10000", "11111"],
+    M: ["10001", "11011", "10101", "10101", "10001", "10001", "10001"],
+    N: ["10001", "11001", "10101", "10011", "10001", "10001", "10001"],
+    O: ["01110", "10001", "10001", "10001", "10001", "10001", "01110"],
+    P: ["11110", "10001", "10001", "11110", "10000", "10000", "10000"],
+    Q: ["01110", "10001", "10001", "10001", "10101", "10010", "01101"],
+    R: ["11110", "10001", "10001", "11110", "10100", "10010", "10001"],
+    S: ["01111", "10000", "10000", "01110", "00001", "00001", "11110"],
+    T: ["11111", "00100", "00100", "00100", "00100", "00100", "00100"],
+    U: ["10001", "10001", "10001", "10001", "10001", "10001", "01110"],
+    V: ["10001", "10001", "10001", "10001", "10001", "01010", "00100"],
+    W: ["10001", "10001", "10001", "10101", "10101", "11011", "10001"],
+    X: ["10001", "10001", "01010", "00100", "01010", "10001", "10001"],
+    Y: ["10001", "10001", "01010", "00100", "00100", "00100", "00100"],
+    Z: ["11111", "00001", "00010", "00100", "01000", "10000", "11111"],
+    "0": ["01110", "10011", "10101", "10101", "11001", "10001", "01110"],
+    "1": ["00100", "01100", "00100", "00100", "00100", "00100", "01110"],
+    "2": ["01110", "10001", "00001", "00110", "01000", "10000", "11111"],
+    "3": ["11110", "00001", "00001", "01110", "00001", "00001", "11110"],
+    "4": ["00010", "00110", "01010", "10010", "11111", "00010", "00010"],
+    "5": ["11111", "10000", "10000", "11110", "00001", "00001", "11110"],
+    "6": ["01110", "10000", "10000", "11110", "10001", "10001", "01110"],
+    "7": ["11111", "00001", "00010", "00100", "01000", "01000", "01000"],
+    "8": ["01110", "10001", "10001", "01110", "10001", "10001", "01110"],
+    "9": ["01110", "10001", "10001", "01111", "00001", "00001", "01110"],
+    "-": ["00000", "00000", "00000", "11111", "00000", "00000", "00000"],
+    "/": ["00001", "00010", "00010", "00100", "01000", "01000", "10000"],
+    ".": ["00000", "00000", "00000", "00000", "00000", "01100", "01100"],
+    ":": ["00000", "01100", "01100", "00000", "01100", "01100", "00000"],
+    "+": ["00000", "00100", "00100", "11111", "00100", "00100", "00000"],
+    "!": ["00100", "00100", "00100", "00100", "00100", "00000", "00100"],
+    " ": ["000", "000", "000", "000", "000", "000", "000"],
+  };
+
+  function dotTextSvg(text, opts = {}) {
+    const clean = String(text || "").toUpperCase();
+    const pitch = Number(opts.pitch || 4.0);
+    const r = Number(opts.r || 1.38);
+    let xOff = 0;
+    let dots = "";
+    for (const ch of clean) {
+      const glyph = FONT_5X7[ch] || FONT_5X7[" "];
+      const cols = glyph[0].length;
+      for (let row = 0; row < 7; row++) {
+        const line = glyph[row];
+        for (let col = 0; col < cols; col++) {
+          if (line[col] === "1") {
+            const cx = (xOff + col * pitch + r).toFixed(1);
+            const cy = (row * pitch + r).toFixed(1);
+            dots += `<circle cx="${cx}" cy="${cy}" r="${r}"/>`;
+          }
+        }
+      }
+      xOff += (cols + 1.35) * pitch;
+    }
+    const vbW = Math.max(8, Math.ceil(xOff));
+    const vbH = Math.ceil(7 * pitch);
+    const cls = `dot-heading${opts.spot ? " spot" : ""}`;
+    return `<svg class="${cls}" viewBox="0 0 ${vbW} ${vbH}" fill="currentColor" role="img" aria-label="${esc(clean)}">${dots}</svg>`;
+  }
+
+  const SVG_ICONS = {
+    globeWire(mode = "offline") {
+      const dash = mode === "demo" ? ' stroke-dasharray="3 2.5"' : "";
+      const pulse = mode === "live"
+        ? '<circle cx="14" cy="14" r="2.2" fill="currentColor" stroke="none"/>'
+        : "";
+      return `<svg width="24" height="24" viewBox="0 0 28 28" fill="none" stroke="currentColor" stroke-width="1.3"${dash}><circle cx="14" cy="14" r="11"/><ellipse cx="14" cy="14" rx="5.5" ry="11"/><line x1="3" y1="14" x2="25" y2="14"/><path d="M5.2 8.2 Q14 11.2 22.8 8.2"/><path d="M5.2 19.8 Q14 16.8 22.8 19.8"/>${pulse}</svg>`;
+    },
+    dotArrowBlock() {
+      return '<svg width="26" height="26" viewBox="0 0 46 46" fill="currentColor"><circle cx="4" cy="4" r="2.2"/><circle cx="12" cy="4" r="2.2"/><circle cx="20" cy="4" r="2.2"/><circle cx="28" cy="4" r="2.2"/><circle cx="36" cy="4" r="2.2"/><circle cx="4" cy="12" r="2.2"/><circle cx="12" cy="12" r="2.2"/><circle cx="20" cy="12" r="2.2"/><circle cx="4" cy="20" r="2.2"/><circle cx="12" cy="20" r="2.2"/><circle cx="4" cy="28" r="2.2"/><circle cx="4" cy="36" r="2.2"/><path d="M26 26 L40 26 L40 40 M40 26 L23 43" stroke="currentColor" stroke-width="2.8" fill="none"/></svg>';
+    },
+    radarDome() {
+      return '<svg width="36" height="22" viewBox="0 0 44 24" fill="none" stroke="currentColor" stroke-width="1.35"><path d="M4 22 A18 18 0 0 1 40 22 Z"/><path d="M10 22 A12 12 0 0 1 34 22"/><line x1="22" y1="22" x2="22" y2="4"/><line x1="22" y1="22" x2="9" y2="9"/><line x1="22" y1="22" x2="35" y2="9"/></svg>';
+    },
+    orbitTarget() {
+      return '<svg width="24" height="24" viewBox="0 0 32 32" fill="none" stroke="currentColor" stroke-width="1.35"><circle cx="16" cy="16" r="12"/><circle cx="16" cy="16" r="4.2" fill="currentColor" stroke="none"/><circle cx="24.5" cy="24.5" r="1.8" fill="currentColor" stroke="none"/><line x1="2" y1="16" x2="6" y2="16"/><line x1="26" y1="16" x2="30" y2="16"/></svg>';
+    },
+    coilSpring() {
+      return '<svg width="30" height="20" viewBox="0 0 36 24" fill="none" stroke="currentColor" stroke-width="1.3"><ellipse cx="10" cy="12" rx="5.5" ry="8.5" transform="rotate(-18 10 12)"/><ellipse cx="15.5" cy="12" rx="5.5" ry="8.5" transform="rotate(-18 15.5 12)"/><ellipse cx="21" cy="12" rx="5.5" ry="8.5" transform="rotate(-18 21 12)"/><ellipse cx="26.5" cy="12" rx="5.5" ry="8.5" transform="rotate(-18 26.5 12)"/></svg>';
+    },
+    checkerStrip() {
+      return '<svg width="44" height="12" viewBox="0 0 80 20" fill="currentColor"><rect x="0" y="0" width="10" height="10"/><rect x="20" y="0" width="10" height="10"/><rect x="40" y="0" width="10" height="10"/><rect x="60" y="0" width="10" height="10"/><rect x="10" y="10" width="10" height="10"/><rect x="30" y="10" width="10" height="10"/><rect x="50" y="10" width="10" height="10"/><rect x="70" y="10" width="10" height="10"/></svg>';
+    },
+    dotArray(rows = 3, cols = 12) {
+      let out = "";
+      for (let r = 0; r < rows; r++) {
+        for (let c = 0; c < cols; c++) {
+          out += `<circle cx="${3 + c * 6.5}" cy="${3 + r * 6}" r="1.45"/>`;
+        }
+      }
+      return `<svg width="${Math.ceil(cols * 6.5)}" height="${rows * 6}" viewBox="0 0 ${Math.ceil(cols * 6.5)} ${rows * 6}" fill="currentColor">${out}</svg>`;
+    },
+    renderVBadge(label, tone = "") {
+      const cls = tone ? `status-vbadge ${tone}` : "status-vbadge";
+      return `<span class="${cls}">${esc(label)}</span>`;
+    },
+  };
+
+  function computeOrbitStatus(st) {
+    const status = (st && st.status) || {};
+    const tlm = st && st.tlm;
+    const ext = st && st.ext;
+    const online = Boolean(status.link_connected);
+    const stale = Boolean(status.is_stale);
+    const recActive = Boolean(status.recorder && status.recorder.active);
+    const mode = String(status.link_mode || "");
+    const linkState = !online ? "offline" : (mode === "demo" ? "demo" : "live");
+    const sm = ext && typeof ext.standup_mode === "number" ? ext.standup_mode : (st ? st.uiStandupMode : 0);
+    const isLqr = sm === 1 || sm === 3;
+
+    let ghostText = "STANDBY";
+    let badgeText = "UNIT 04";
+    let badgeTone = "";
+
+    if (tlm && tlm.rl_fault) {
+      ghostText = "FAULT";
+      badgeText = "FAULT";
+      badgeTone = "fail";
+    } else if (!online) {
+      ghostText = "NO LINK";
+      badgeText = "OFFLINE";
+      badgeTone = "offline";
+    } else if (stale) {
+      ghostText = "STALE";
+      badgeText = "STALE";
+      badgeTone = "warn";
+    } else if (recActive) {
+      ghostText = "REC 148";
+      badgeText = "REC";
+      badgeTone = "fail";
+    } else if (tlm && tlm.is_hw_enabled) {
+      ghostText = isLqr ? "LQR 04" : "RL-RUN";
+      badgeText = isLqr ? "LQR 04" : "RL RUN";
+      badgeTone = "";
+    } else if (tlm && tlm.is_armed) {
+      ghostText = "ARMED 04";
+      badgeText = "ARMED";
+      badgeTone = "warn";
+    }
+
+    return { ghostText, badgeText, badgeTone, linkState };
+  }
+
+  function renderMatrixBar(id, opts = {}) {
+    const cols = Number(opts.cols || 36);
+    const cells = [];
+    for (let i = 0; i < cols; i++) {
+      cells.push('<span class="seg-col"><span class="seg-cell"></span><span class="seg-cell"></span><span class="seg-cell"></span></span>');
+    }
+    const head = (opts.labelLeft || opts.labelRightId || opts.labelRight)
+      ? `<div class="seg-head"><span>${esc(opts.labelLeft || "")}</span><output${opts.labelRightId ? ` id="${esc(opts.labelRightId)}"` : ""}>${esc(opts.labelRight || "--")}</output></div>`
+      : "";
+    const ticks = Array.isArray(opts.ticks) && opts.ticks.length
+      ? `<div class="seg-ticks">${opts.ticks.map((t) => `<span>${esc(t)}</span>`).join("")}</div>`
+      : "";
+    return `<div class="seg-wrap">${head}<div id="${esc(id)}" class="seg-matrix" data-cols="${cols}">${cells.join("")}</div>${ticks}</div>`;
+  }
+
+  function updateMatrixBar(elOrId, frac, opts = {}) {
+    const el = typeof elOrId === "string" ? document.getElementById(elOrId) : elOrId;
+    if (!el || !el.children) return;
+    const cols = el.children.length;
+    if (!cols) return;
+    const clamped = Number.isFinite(frac) ? Math.max(0, Math.min(1, frac)) : 0;
+    const litCount = Math.round(clamped * cols);
+    const warnAt = typeof opts.warnFrac === "number" ? Math.floor(opts.warnFrac * cols) : cols + 1;
+    const dangerAt = typeof opts.dangerFrac === "number" ? Math.floor(opts.dangerFrac * cols) : cols + 1;
+    const peakCol = (typeof opts.peakFrac === "number" && opts.peakFrac > 0)
+      ? Math.min(cols - 1, Math.max(0, Math.round(Math.min(1, opts.peakFrac) * cols) - 1))
+      : -1;
+    const useSpot = Boolean(opts.spot);
+
+    for (let i = 0; i < cols; i++) {
+      let cls = "seg-col";
+      if (i < litCount) {
+        if (i >= dangerAt) cls += " danger";
+        else if (i >= warnAt) cls += " warn";
+        else if (useSpot) cls += " spot";
+        else cls += " lit";
+      } else if (i === peakCol) {
+        cls += " peak";
+      }
+      if (el.children[i].className !== cls) {
+        el.children[i].className = cls;
+      }
+    }
+  }
+
   function esc(s) {
     return String(s ?? "")
       .replace(/&/g, "&amp;")
@@ -26,18 +227,35 @@
     return `${h}:${m}:${s}`;
   }
 
-  function panel(idx, title, tag, body, full = false) {
-    return `<article class="panel ${full ? "full" : ""}">
-      <header><output class="idx">${String(idx).padStart(2, "0")}</output><h3>${esc(title)}</h3><code>${esc(tag)}</code></header>
+  function panel(idx, title, tag, body, full = false, opts = {}) {
+    const dotHtml = opts.dotTitle ? dotTextSvg(opts.dotTitle, { spot: Boolean(opts.spotTitle) }) : "";
+    const ghostHtml = opts.ghost ? `<div class="panel-ghost" aria-hidden="true">${esc(opts.ghost)}</div>` : "";
+    const cls = `panel${full ? " full" : ""}${opts.oledAccent ? " oled-accent" : ""}`;
+    return `<article class="${cls}">
+      ${ghostHtml}
+      <header><output class="idx">${String(idx).padStart(2, "0")}</output><div class="panel-head-titles">${dotHtml}<h3>${esc(title)}</h3></div><code>${esc(tag)}</code></header>
       <section>${body}</section>
     </article>`;
   }
 
-  function bandHtml(idx, title, tag, rightHtml = "") {
+  function bandHtml(idx, title, tag, rightHtml = "", st = null, extraGlyph = "") {
+    const orbit = computeOrbitStatus(st);
     return `<div id="band">
+      <div class="band-ghost" aria-hidden="true">${esc(orbit.ghostText)}</div>
       <div class="band-idx">${String(idx).padStart(2, "0")}</div>
-      <div class="band-meta"><h2>${esc(title)}</h2><code>${esc(tag)}</code></div>
-      <div class="band-right">${rightHtml}</div>
+      <div class="band-meta">
+        <div class="band-title-row"><span class="band-dot-o" aria-hidden="true"></span><h2>${esc(title)}</h2></div>
+        <code>${esc(tag)}</code>
+      </div>
+      <div class="band-right">
+        ${rightHtml}
+        <div class="micro-cluster" aria-hidden="true">
+          ${extraGlyph ? `<span class="micro-glyph">${extraGlyph}</span>` : ""}
+          <span id="band-globe" class="micro-globe ${orbit.linkState}">${SVG_ICONS.globeWire(orbit.linkState)}</span>
+          <span class="micro-glyph">${SVG_ICONS.dotArrowBlock()}</span>
+          <span id="band-vbadge" class="status-vbadge${orbit.badgeTone ? ` ${orbit.badgeTone}` : ""}">${esc(orbit.badgeText)}</span>
+        </div>
+      </div>
     </div>`;
   }
 
@@ -107,9 +325,10 @@
         <div><label>WS 客戶端</label><output id="lk-ws">1</output></div>
       </div>
       <canvas id="link-beat-bar" class="strip"></canvas>
+      ${renderMatrixBar("mb-link-hz", { labelLeft: "TELEMETRY RATE (0..50 HZ)", labelRightId: "mb-link-hz-lbl", ticks: ["0", "25%", "50%", "75%", "50Hz"] })}
       <div class="between">
         <span class="badge ${st.ext ? "" : "warn"}" id="lk-ext-badge">${st.ext ? "0x82 + 0x86 FULL" : "0x82 ONLY (v6.3)"}</span>
-        <small id="lk-proto">${esc(status.protocol || "MC02-V3")}</small>
+        <small id="lk-proto">${esc(status.protocol || "MC02-V4")}</small>
       </div>
     `;
 
@@ -120,6 +339,7 @@
         <div><label>DS5 MAC</label><output id="ds5-mac" style="font-size:13px">--</output></div>
         <div><label>Pico Uptime / MC02</label><output id="ds5-up" style="font-size:13px">--</output></div>
       </div>
+      ${renderMatrixBar("mb-ds5-bat", { labelLeft: "DUALSENSE BATTERY", labelRightId: "mb-ds5-bat-lbl" })}
       <div class="grid-3">
         <button type="button" data-act="pico-mac-lock:1">鎖定當前 MAC (0x21)</button>
         <button type="button" data-act="pico-mac-lock:0">解除 MAC 白名單</button>
@@ -203,17 +423,18 @@
         <div><label>Charge</label><output id="wpm-q">${fmtW(wpmSample.charge_mah, "mAh", 1)}</output></div>
         <div><label>Board / Chip °C</label><output id="wpm-temps">${esc(tempsTxt)}</output></div>
       </div>
+      ${renderMatrixBar("mb-wpm-pwr", { labelLeft: "WPM-PRO POWER LOAD (0..300 W)", labelRightId: "mb-wpm-pwr-lbl", ticks: ["0W", "75W", "150W", "225W", "300W"] })}
       <div class="well"><small id="wpm-meta" class="mono">${esc(metaTxt)}</small></div>
       <div class="between"><small id="wpm-err">${esc(wpm.last_error || "待命 (零代理 GET /api/state，AP 192.168.4.1 / STA 192.168.4.100..107)")}</small><small id="wpm-cnt">RX ${wpm.rx_count || 0} / ERR ${wpm.error_count || 0}</small></div>
     `;
 
-    return bandHtml(1, "無線鏈路與手柄橋接", "TRANSPORT // UDP-14550 // SERIAL // SIM")
+    return bandHtml(1, "無線鏈路與手柄橋接", "TRANSPORT // UDP-14550 // SERIAL // SIM", "", st, SVG_ICONS.dotArray(3, 10))
       + `<div class="panels">
-        ${panel(1, "傳輸模式選擇", activeMode.toUpperCase(), transportBody)}
-        ${panel(2, "鏈路健康與統計", "RX // 50HZ", healthBody)}
-        ${panel(3, "Pico 2 W 與 DualSense", "0x84 // 0x20..0x25", ds5Body)}
-        ${panel(4, "工作站偏好設定", "HUD // THEME", prefBody)}
-        ${panel(5, "WPM-PRO 無線功率計 (選配 / HTTP GET)", "HTTP /api/state", wpmBody, true)}
+        ${panel(1, "傳輸模式選擇", activeMode.toUpperCase(), transportBody, false, { dotTitle: "TRANSPORT" })}
+        ${panel(2, "鏈路健康與統計", "RX // 50HZ", healthBody, false, { dotTitle: "LINK HZ", spotTitle: true })}
+        ${panel(3, "Pico 2 W 與 DualSense", "0x84 // 0x20..0x25", ds5Body, false, { dotTitle: "PICO DS5" })}
+        ${panel(4, "工作站偏好設定", "HUD // THEME", prefBody, false, { dotTitle: "SYSTEM" })}
+        ${panel(5, "WPM-PRO 無線功率計 (選配 / HTTP GET)", "HTTP /api/state", wpmBody, true, { dotTitle: "WPM PWR", ghost: "POWER", oledAccent: true })}
       </div>`;
   }
 
@@ -320,12 +541,12 @@
     }).join("");
 
     const tagRight = `HASH #${esc(draft.hashHex || "----")} ${st.keymapDirty ? "// 已修改未下發" : "// 已同步"}`;
-    return bandHtml(2, "DualSense 動態鍵位與 6 軸曲率", "0x04 // 0x87 // 0x24 // PICO-LOCAL", `<span class="badge ${st.keymapDirty ? "warn" : ""}">${esc(tagRight)}</span>`)
+    return bandHtml(2, "DualSense 動態鍵位與 6 軸曲率", "0x04 // 0x87 // 0x24 // PICO-LOCAL", `<span class="badge ${st.keymapDirty ? "warn" : ""}">${esc(tagRight)}</span>`, st, SVG_ICONS.checkerStrip())
       + `<div class="panels">
-        ${panel(1, "戰隊預設與 Pico 雙向同步", draft.teamTag || "CUSTOM", presetBody)}
-        ${panel(2, "DualSense 原始輸入雷達", "0x84 LIVE", radarBody)}
-        ${panel(3, "6 軸死區 / Expo / 倍率編輯器", "AX01..06", `<div class="stack">${axesHtml}</div>`, true)}
-        ${panel(4, "12 路數位動作與安全衝突檢查", "12-CH BINDINGS", `<div class="well">${conflictHtml}</div><div class="stack">${bindingsHtml}</div>`, true)}
+        ${panel(1, "戰隊預設與 Pico 雙向同步", draft.teamTag || "CUSTOM", presetBody, false, { dotTitle: "KEYMAP" })}
+        ${panel(2, "DualSense 原始輸入雷達", "0x84 LIVE", radarBody, false, { dotTitle: "DS5 RADAR", spotTitle: true })}
+        ${panel(3, "6 軸死區 / Expo / 倍率編輯器", "AX01..06", `<div class="stack">${axesHtml}</div>`, true, { dotTitle: "AX01-06" })}
+        ${panel(4, "12 路數位動作與安全衝突檢查", "12-CH BINDINGS", `<div class="well">${conflictHtml}</div><div class="stack">${bindingsHtml}</div>`, true, { dotTitle: "BINDINGS" })}
       </div>`;
   }
 
@@ -431,8 +652,10 @@
       <div class="stack">
         <div class="between"><strong>左髖差動限位 (-1.16 .. +1.06 rad)</strong><output id="guard-txt-0">--</output></div>
         <canvas id="guard-bar-0" class="bar stage"></canvas>
+        ${renderMatrixBar("mb-guard-0", { ticks: ["-1.16", "-0.60", "0", "+0.50", "+1.06"] })}
         <div class="between"><strong>右髖差動限位 (-1.16 .. +1.06 rad)</strong><output id="guard-txt-1">--</output></div>
         <canvas id="guard-bar-1" class="bar stage"></canvas>
+        ${renderMatrixBar("mb-guard-1", { ticks: ["-1.16", "-0.60", "0", "+0.50", "+1.06"] })}
         <div class="matrix" style="--cols:4">
           <div><label>max |q_hip| (&lt;0.78 / 0.80)</label><output id="pose-maxq">--</output></div>
           <div><label>L/R 對稱差 (&lt;0.08 rad)</label><output id="pose-sym">--</output></div>
@@ -549,13 +772,13 @@
       </div>
     `;
 
-    return bandHtml(3, "38 連桿全車 3D 姿態與閉鏈運動學", "3D CAD // SAGITTAL // ADI // V6.3 GUIDE")
+    return bandHtml(3, "38 連桿全車 3D 姿態與閉鏈運動學", "3D CAD // SAGITTAL // ADI // V6.3 GUIDE", "", st, SVG_ICONS.orbitTarget() + SVG_ICONS.coilSpring())
       + `<div class="panels">
-        ${panel(1, "全車 3D CAD 實時視口", "38-LINK WEBGL · Z=0 GRID", cadBody)}
-        ${panel(2, "左右閉鏈矢狀面解算", "O-A-C-E-F-Q-K-W", legsBody)}
-        ${panel(3, "關節與力矩限位守衛", "|q|<0.80 // (-1.16,+1.06) // 18Nm", guardsBody)}
-        ${panel(4, "姿態儀 (ADI) 與雲台/供電遙測", "IMU // GIMBAL // POWER", adiBody)}
-        ${panel(5, "v6.3 总线硬隔离 / 0x14 垂直标定 / 0x17 只读预检 / 机器人摆放与 v3b 动画预览", syncTag, v63Body, true)}
+        ${panel(1, "全車 3D CAD 實時視口", "38-LINK WEBGL · Z=0 GRID", cadBody, false, { dotTitle: "POSE 3D", spotTitle: true })}
+        ${panel(2, "左右閉鏈矢狀面解算", "O-A-C-E-F-Q-K-W", legsBody, false, { dotTitle: "CLOSED LEG" })}
+        ${panel(3, "關節與力矩限位守衛", "|q|<0.80 // (-1.16,+1.06) // 18Nm", guardsBody, false, { dotTitle: "HIP GUARD" })}
+        ${panel(4, "姿態儀 (ADI) 與雲台/供電遙測", "IMU // GIMBAL // POWER", adiBody, false, { dotTitle: "ADI IMU" })}
+        ${panel(5, "v6.3 总线硬隔离 / 0x14 垂直标定 / 0x17 只读预检 / 机器人摆放与 v3b 动画预览", syncTag, v63Body, true, { dotTitle: "V6.3 GUIDE", ghost: "CALIB" })}
       </div>`;
   }
 
@@ -620,14 +843,14 @@
       ${recActive ? "" : `<div class="between"><small>目前未在錄製中，可點擊右側快速開錄</small><button type="button" data-act="rec-start">立即開始 148 欄融合錄製</button></div>`}
     `;
 
-    return bandHtml(4, "Tek 1-2-5 多通道即時示波器", "50HZ // EMA // RING-1000 // CURSOR")
+    return bandHtml(4, "Tek 1-2-5 多通道即時示波器", "50HZ // EMA // RING-1000 // CURSOR", "", st, SVG_ICONS.checkerStrip())
       + `<div class="panels">
-        ${panel(1, "通道群組與濾波控制", "CONTROL", toolbar, true)}
+        ${panel(1, "通道群組與濾波控制", "CONTROL", toolbar, true, { dotTitle: "SCOPE CTL" })}
         ${panel(2, "即時波形繪圖區", eng.frozen ? "FROZEN" : "LIVE // 50HZ",
           `<div class="between"><output id="sc-div">-- /div</output><output id="sc-cursor">點擊或左右鍵量測游標；雙擊回 Follow</output><span class="badge ${eng.frozen ? "ble" : ""}" id="sc-badge">${eng.frozen ? "FROZEN" : "NOW"}</span></div>
-          <canvas id="scope-canvas" class="stage" tabindex="0"></canvas>`, true)}
-        ${panel(3, "通道讀數與統計 (CUR / MIN / MAX / AVG / STD)", "STATS", `<div id="sc-legend">${legendHtml}</div>`)}
-        ${panel(4, "同步錄製打點標記", recActive ? "REC ACTIVE" : "IDLE", markerStrip)}
+          <canvas id="scope-canvas" class="stage" tabindex="0"></canvas>`, true, { dotTitle: "SCOPE", spotTitle: true })}
+        ${panel(3, "通道讀數與統計 (CUR / MIN / MAX / AVG / STD)", "STATS", `<div id="sc-legend">${legendHtml}</div>`, false, { dotTitle: "CH STATS" })}
+        ${panel(4, "同步錄製打點標記", recActive ? "REC ACTIVE" : "IDLE", markerStrip, false, { dotTitle: "MARKERS" })}
       </div>`;
   }
 
@@ -679,6 +902,7 @@
         <output id="pol-blend-val">BLEND 0%</output>
       </div>
       <canvas id="pol-blend-bar" class="bar stage"></canvas>
+      ${renderMatrixBar("mb-blend", { labelLeft: "STANDUP -> RL BLEND WEIGHT", labelRightId: "mb-blend-lbl" })}
       <small>7/7 被動總線節點狀態 (由 0x82 被動解析，絕不主動發送輪詢幀)</small>
       <div class="grid-6" style="grid-template-columns:repeat(7,1fr)">
         ${nodeNames.map((n, i) => `<div class="node-tile" id="pol-node-${i}"><span class="lamp"></span><span>${n}</span></div>`).join("")}
@@ -729,6 +953,7 @@
     const limitsBody = `
       <div class="well stack">
         <div class="between"><label for="pol-torque">安全力矩總增益 (0x0A)</label><output id="pol-torque-v">${st.uiTorquePct}%</output></div>
+        ${renderMatrixBar("mb-torque", { ticks: ["0%", "25%", "50%", "75%", "100%"] })}
         <div class="row">
           <input type="range" id="pol-torque" min="0" max="100" step="1" value="${st.uiTorquePct}">
           <button type="button" data-act="pol-apply-torque" style="flex:0 0 110px">套用力矩</button>
@@ -759,6 +984,7 @@
         <button type="button" data-act="pol-bench" style="flex:0 0 180px">Cortex-M7 推論測試 [0x0E]</button>
       </div>
       <canvas id="pol-dwt-bar" class="bar stage"></canvas>
+      ${renderMatrixBar("mb-dwt", { labelLeft: "DWT INFER BUDGET (0..2000 US · PEAK HOLD)", labelRightId: "mb-dwt-lbl", ticks: ["0", "25%", "50%", "75%", "2000us"] })}
       <div class="matrix" style="--cols:4">
         <div><label>Last us</label><output id="dwt-last">--</output></div>
         <div><label>Max us</label><output id="dwt-max">--</output></div>
@@ -843,15 +1069,15 @@
       </div>
     `;
 
-    return bandHtml(5, "策略參數、模態與 Round 1 地面安全配置", "0x09..0x19 // P0..P5 // SCREENING // PASSIVE BUS")
+    return bandHtml(5, "策略參數、模態與 Round 1 地面安全配置", "0x09..0x19 // P0..P5 // SCREENING // PASSIVE BUS", "", st, SVG_ICONS.radarDome())
       + `<div class="panels">
-        ${panel(1, "起身模式與 360° 自扶正", "0x0F // 0x10", standupBody, true)}
-        ${panel(2, "被動總線節點、門控與 6D 輸出", "0x82 + 0x86", passiveBody)}
-        ${panel(3, "底盤模態、網路模型與解鎖", "0x11 // 0x09 // 0x0C", modelBody)}
-        ${panel(4, "力矩縮放與遙控限幅", "0x0A // 0x0B", limitsBody)}
-        ${panel(5, "定時試運行與 DWT 算力負載", "0x0D // 0x0E", benchBody, true)}
-        ${panel(6, "Round 1 安全檔位 p0..p5、即時篩查與 rl dump", "ROUND1 // SCREENING // DUMP", round1Body, true)}
-        ${panel(7, "v6.3 总线硬隔离、0x17 只读预检与 0x19 蜂鸣器", "0x13..0x19 // BUS ISOLATION", v63QuickBody, true)}
+        ${panel(1, "起身模式與 360° 自扶正", "0x0F // 0x10", standupBody, true, { dotTitle: "POLICY", ghost: "RL-RUN", spotTitle: true })}
+        ${panel(2, "被動總線節點、門控與 6D 輸出", "0x82 + 0x86", passiveBody, false, { dotTitle: "BUS NODES" })}
+        ${panel(3, "底盤模態、網路模型與解鎖", "0x11 // 0x09 // 0x0C", modelBody, false, { dotTitle: "RL MODEL" })}
+        ${panel(4, "力矩縮放與遙控限幅", "0x0A // 0x0B", limitsBody, false, { dotTitle: "TORQUE" })}
+        ${panel(5, "定時試運行與 DWT 算力負載", "0x0D // 0x0E", benchBody, true, { dotTitle: "DWT CPU", oledAccent: true })}
+        ${panel(6, "Round 1 安全檔位 p0..p5、即時篩查與 rl dump", "ROUND1 // SCREENING // DUMP", round1Body, true, { dotTitle: "ROUND 1" })}
+        ${panel(7, "v6.3 总线硬隔离、0x17 只读预检与 0x19 蜂鸣器", "0x13..0x19 // BUS ISOLATION", v63QuickBody, true, { dotTitle: "PREFLIGHT" })}
       </div>`;
   }
 
@@ -984,6 +1210,7 @@
         <div><label>寫盤速率</label><output id="rc-rate">${rec.write_hz || 0}Hz / ${fmtBytes(rec.write_bps)}/s</output></div>
         <div><label>磁碟剩餘</label><output id="rc-free">${fmtBytes(rec.free_bytes)}</output></div>
       </div>
+      ${renderMatrixBar("mb-rec", { labelLeft: "SESSION BUFFER / 100 MB SPLIT BUDGET", labelRightId: "mb-rec-lbl", ticks: ["0", "25MB", "50MB", "75MB", "100MB"] })}
       <div class="row">
         <button type="button" data-act="${isRec ? "rec-stop" : "rec-start"}" class="${isRec ? "danger" : "primary"}">${isRec ? "停止錄製並落盤 (STOP & FLUSH)" : "開始 148 欄融合錄製 (含 WPM-PRO)"}</button>
       </div>
@@ -1004,11 +1231,11 @@
       <div class="stack" id="rec-sessions">${sessionsHtml}</div>
     `;
 
-    return bandHtml(6, "無線串口中心、外部橋接與 148 欄融合錄製", "0x05/0x85 CLI // TCP :2323 // PTY // VOFA+ // 148-CSV")
+    return bandHtml(6, "無線串口中心、外部橋接與 148 欄融合錄製", "0x05/0x85 CLI // TCP :2323 // PTY // VOFA+ // 148-CSV", "", st, SVG_ICONS.dotArray(3, 12))
       + `<div class="panels">
-        ${panel(1, "0x05 / 0x85 無線雙向串口終端與 FDCAN 總線監視", "0x05 TX / 0x85 RX // TCP :2323", cliPanel)}
-        ${panel(2, "外部工具橋接中心 (VOFA+ / PTY / TCP / PlotJuggler)", "BRIDGE", bridgesPanel)}
-        ${panel(3, "148 欄本機磁碟無上限融合錄製 (含 WPM-PRO)", "UNLIMITED CSV // O(1) RAM", recPanel, true)}
+        ${panel(1, "0x05 / 0x85 無線雙向串口終端與 FDCAN 總線監視", "0x05 TX / 0x85 RX // TCP :2323", cliPanel, false, { dotTitle: "CLI 0X05" })}
+        ${panel(2, "外部工具橋接中心 (VOFA+ / PTY / TCP / PlotJuggler)", "BRIDGE", bridgesPanel, false, { dotTitle: "BRIDGES" })}
+        ${panel(3, "148 欄本機磁碟無上限融合錄製 (含 WPM-PRO)", "UNLIMITED CSV // O(1) RAM", recPanel, true, { dotTitle: "REC 148", ghost: "REC", oledAccent: true, spotTitle: true })}
       </div>`;
   }
 
@@ -1056,10 +1283,10 @@
             <div><strong>Build Analyzer</strong><small>Flash / SRAM Treemap、Pinout &amp; DTS 檢查</small></div>
           </div>
         </div>`;
-    return bandHtml(7, "HAJIMI Web IDE (Mambo)", "WASM LLVM // WEB GDB // PERFETTO // ARES PLOTTER", `<span class="badge outline">Apache-2.0</span>`)
+    return bandHtml(7, "HAJIMI Web IDE (Mambo)", "WASM LLVM // WEB GDB // PERFETTO // ARES PLOTTER", `<span class="badge outline">Apache-2.0</span>`, st, SVG_ICONS.orbitTarget())
       + `<div class="panels">
-        ${panel(1, "目標板卡與嵌入控制", "DM_MC02 // WEBUSB & WEBHID", controlsPanel, true)}
-        ${panel(2, "瀏覽器端除錯與分析工作台", st.hajimiLoaded ? "IFRAME LIVE" : "STANDBY", framePanel, true)}
+        ${panel(1, "目標板卡與嵌入控制", "DM_MC02 // WEBUSB & WEBHID", controlsPanel, true, { dotTitle: "DEBUG", spotTitle: true })}
+        ${panel(2, "瀏覽器端除錯與分析工作台", st.hajimiLoaded ? "IFRAME LIVE" : "STANDBY", framePanel, true, { dotTitle: "HAJIMI IDE" })}
       </div>`;
   }
 
@@ -1096,6 +1323,11 @@
     esc,
     fmtBytes,
     fmtClockMs,
+    dotTextSvg,
+    SVG_ICONS,
+    computeOrbitStatus,
+    renderMatrixBar,
+    updateMatrixBar,
     evalClearHipLock,
     renderLinkTab,
     renderInputTab,

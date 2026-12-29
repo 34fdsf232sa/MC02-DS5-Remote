@@ -1,0 +1,107 @@
+name: PC Web Console CI & Package
+
+on:
+  push:
+    branches:
+      - "feat/pc-web-console*"
+      - main
+    paths:
+      - "pc_console/**"
+      - ".github/workflows/pc-console-ci.yml"
+  pull_request:
+    paths:
+      - "pc_console/**"
+      - ".github/workflows/pc-console-ci.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  python-tests:
+    name: Python ${{ matrix.python-version }} Unit & E2E Tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        python-version: ["3.10", "3.12"]
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python ${{ matrix.python-version }}
+        uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python-version }}
+
+      - name: Check Ubuntu launcher syntax
+        run: bash -n pc_console/start_ubuntu.sh
+
+      - name: Run PC Web Console unit & E2E tests
+        run: python -m unittest discover -s pc_console/tests -v
+
+  web-lint-and-package:
+    name: Web JS Syntax, Zero-CDN Check & Archive Package
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Set up Node.js 20
+        uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+
+      - name: Check JS syntax
+        run: |
+          for f in pc_console/web/*.js; do
+            echo "Checking $f"
+            node --check "$f"
+          done
+
+      - name: Verify zero external CDN dependencies in HTML/CSS
+        run: |
+          python - <<'PY'
+          import re, sys
+          from pathlib import Path
+
+          patterns = [
+              re.compile(r'<script[^>]+src=["\']https?://', re.I),
+              re.compile(r'<link[^>]+href=["\']https?://', re.I),
+              re.compile(r'@import\s+(?:url\()?["\']?https?://', re.I),
+          ]
+          bad = []
+          for rel in ("pc_console/web/index.html", "pc_console/web/style.css"):
+              txt = Path(rel).read_text(encoding="utf-8")
+              for pat in patterns:
+                  for m in pat.finditer(txt):
+                      bad.append(f"{rel}: {m.group(0)}")
+          if bad:
+              print("External CDN references detected:", file=sys.stderr)
+              for line in bad:
+                  print("  " + line, file=sys.stderr)
+              sys.exit(1)
+          print("Zero-CDN offline check passed.")
+          PY
+
+      - name: Package standalone Windows/Ubuntu archives
+        run: |
+          python pc_console/scripts/package_release.py --out-dir pc_console/dist
+          (cd pc_console/dist && sha256sum -c SHA256SUMS.txt && ls -lh)
+
+      - name: Upload PC Web Console archives artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: mc02-pc-console-dist
+          path: pc_console/dist/*
+          if-no-files-found: error
+          retention-days: 30

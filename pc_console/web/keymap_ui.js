@@ -142,7 +142,7 @@
     }
     const g = canvas.getContext("2d");
     g.setTransform(dpr, 0, 0, dpr, 0, 0);
-    g.fillStyle = palette.bg;
+    g.fillStyle = palette.surface || palette.bg;
     g.fillRect(0, 0, w, h);
 
     const b = bridge || { lx: 0, ly: 0, rx: 0, ry: 0, l2: 0, r2: 0 };
@@ -157,7 +157,7 @@
       g.stroke();
       const px = cx + (x || 0) * r;
       const py = cy - (y || 0) * r;
-      g.fillStyle = palette.accent;
+      g.fillStyle = palette.spot || palette.accent;
       g.fillRect(px - 5, py - 5, 10, 10);
       g.fillStyle = palette.ink2;
       g.font = `700 10px ${getComputedStyle(document.documentElement).getPropertyValue("--mono")}`;
@@ -176,7 +176,7 @@
       g.strokeStyle = palette.matrixStrong;
       g.strokeRect(tx, top, 18, barH);
       const fillH = Math.max(0, Math.min(1, val || 0)) * barH;
-      g.fillStyle = palette.pass;
+      g.fillStyle = palette.spot || palette.pass;
       g.fillRect(tx + 1, top + barH - fillH, 16, fillH);
       g.fillStyle = palette.ink2;
       g.font = `700 10px ${getComputedStyle(document.documentElement).getPropertyValue("--mono")}`;
@@ -198,14 +198,14 @@
     }
     const g = canvas.getContext("2d");
     g.setTransform(dpr, 0, 0, dpr, 0, 0);
-    g.fillStyle = palette.bg;
+    g.fillStyle = palette.surface || palette.bg;
     g.fillRect(0, 0, w, h);
 
     g.fillStyle = palette.matrixStrong;
     g.fillRect(0, h / 2, w, 1);
     g.fillRect(w / 2, 0, 1, h);
 
-    g.strokeStyle = palette.accentSoft;
+    g.strokeStyle = palette.spotText || palette.accentSoft;
     g.lineWidth = 1.8;
     g.beginPath();
     for (let px = 0; px <= w; px += 2) {

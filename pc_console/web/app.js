@@ -113,6 +113,10 @@
     cliBuses: [],
     pendingDel: null,
     palette: {},
+    _lastDitherTheme: null,
+    _lastGhostText: "",
+    _lastGlobeState: "",
+    _lastBadgeKey: "",
     cad: new window.MC02Cad.CadViewport(),
     scope: new window.MC02Scope.ScopeEngine(),
     packetSeq: 0,
@@ -120,16 +124,69 @@
     ackTimer: null,
   };
 
+  const BAYER4 = [
+    [0, 8, 2, 10],
+    [12, 4, 14, 6],
+    [3, 11, 1, 9],
+    [15, 7, 13, 5],
+  ];
+
+  function renderBayerDitherDataUrl(isDay) {
+    const cell = 7;
+    const w = 140;
+    const h = 84;
+    const c = document.createElement("canvas");
+    c.width = w;
+    c.height = h;
+    const ctx = c.getContext("2d");
+    if (!ctx) return "";
+    const img = ctx.createImageData(w, h);
+    const d = img.data;
+    const light = isDay ? [220, 227, 238] : [216, 217, 219];
+    const dark = isDay ? [246, 247, 249] : [18, 19, 22];
+    for (let y = 0; y < h; y++) {
+      const ny = y / h;
+      const edge = 0.20 + 0.07 * Math.sin(ny * 5.2 + 0.7) + 0.04 * Math.cos(ny * 11.4);
+      for (let x = 0; x < w; x++) {
+        const u = x / w;
+        const dist = (u - edge) / 0.16;
+        const val = Math.max(0, Math.min(1, 0.5 - dist * 0.62));
+        const thresh = (BAYER4[y & 3][x & 3] + 0.5) / 16;
+        const rgb = val > thresh ? light : dark;
+        const idx = (y * w + x) * 4;
+        d[idx] = rgb[0];
+        d[idx + 1] = rgb[1];
+        d[idx + 2] = rgb[2];
+        d[idx + 3] = 255;
+      }
+    }
+    ctx.putImageData(img, 0, 0);
+    void cell;
+    return c.toDataURL("image/png");
+  }
+
+  function applyStaticDitherBackdrop() {
+    const el = $("stage-dither");
+    if (!el) return;
+    const key = state.daylight ? "day" : "void";
+    if (state._lastDitherTheme === key) return;
+    state._lastDitherTheme = key;
+    const dataUrl = renderBayerDitherDataUrl(state.daylight);
+    if (dataUrl) el.style.backgroundImage = `url("${dataUrl}")`;
+  }
+
   function readPalette() {
     document.documentElement.classList.toggle("day", state.daylight);
     const cs = getComputedStyle(document.documentElement);
     const keys = [
-      "bg", "surface", "surfaceRaised", "hairline", "matrixStrong", "matrixFaint",
-      "ink", "ink2", "ink3", "accent", "accentSoft", "pass", "passInk",
+      "bg", "stage", "surface", "surfaceRaised", "hairline", "matrixStrong", "matrixFaint",
+      "ink", "ink2", "ink3", "spot", "spotInk", "spotText", "cobalt",
+      "accent", "accentSoft", "pass", "passInk",
       "caution", "cautionInk", "fault", "bleAccent", "trace1", "trace2", "trace3", "trace4",
-      "cad1", "cad2", "cad3", "cad4", "cad5",
+      "cad1", "cad2", "cad3", "cad4", "cad5", "segUnlit", "segLit", "segSpot",
     ];
     keys.forEach((k) => { state.palette[k] = cs.getPropertyValue("--" + k).trim(); });
+    applyStaticDitherBackdrop();
   }
 
   function pixelSvg(numOrStar, fill, scale = 2) {
@@ -160,16 +217,17 @@
   }
 
   function renderNav() {
+    const activeFill = state.daylight ? (state.palette.spotInk || "#05080A") : (state.palette.spot || "#2CFF9A");
     const navHtml = TABS.map((t) =>
       `<button type="button" data-act="tab:${t.id}" class="${state.tab === t.id ? "on" : ""}">
-        ${pixelSvg(t.code, state.tab === t.id ? "#45FE01" : state.palette.ink3, 2)}
+        ${pixelSvg(t.code, state.tab === t.id ? activeFill : state.palette.ink3, 2)}
         <span>${t.title}</span><em>${t.sub}</em>
       </button>`
     ).join("") + `<div class="rail-footer">
       <button type="button" data-act="theme:${state.daylight ? 0 : 1}">${state.daylight ? "VOID 深色" : "PAPER 亮色"}</button>
     </div>`;
     $("nav").innerHTML = navHtml;
-    $("beacon").innerHTML = pixelSvg("*", state.palette.passInk, 3);
+    $("beacon").innerHTML = pixelSvg("*", state.palette.spotText || state.palette.passInk, 3);
   }
 
   function renderActiveTab(preserveScroll = false) {
@@ -507,6 +565,48 @@
     }
 
     paintBeatCanvas("beat", online, stale);
+    const themeBtn = $("top-theme-btn");
+    if (themeBtn) {
+      const tLbl = state.daylight ? "PAPER" : "VOID";
+      if (themeBtn.textContent !== tLbl) themeBtn.textContent = tLbl;
+    }
+
+    const ui = window.MC02Ui;
+    if (ui && ui.computeOrbitStatus) {
+      const orbit = ui.computeOrbitStatus(state);
+      if (orbit.ghostText !== state._lastGhostText) {
+        state._lastGhostText = orbit.ghostText;
+        put("stage-ghost", orbit.ghostText);
+        document.querySelectorAll(".band-ghost").forEach((el) => {
+          el.textContent = orbit.ghostText;
+        });
+      }
+      const badgeKey = `${orbit.badgeText}|${orbit.badgeTone}`;
+      if (badgeKey !== state._lastBadgeKey) {
+        state._lastBadgeKey = badgeKey;
+        const cls = orbit.badgeTone ? `status-vbadge ${orbit.badgeTone}` : "status-vbadge";
+        ["top-vbadge", "band-vbadge"].forEach((id) => {
+          const el = $(id);
+          if (el) {
+            el.textContent = orbit.badgeText;
+            el.className = cls;
+          }
+        });
+      }
+      if (orbit.linkState !== state._lastGlobeState || ($("band-globe") && !$("band-globe").innerHTML)) {
+        state._lastGlobeState = orbit.linkState;
+        const svg = ui.SVG_ICONS.globeWire(orbit.linkState);
+        ["top-globe", "band-globe"].forEach((id) => {
+          const el = $(id);
+          if (el) {
+            el.className = `micro-globe ${orbit.linkState}`;
+            el.innerHTML = svg;
+          }
+        });
+      }
+    }
+
+    put("footer-left", `MC02 PC CONSOLE v${st.version || "4.0.0-ui"} // ORBIT × DITHER // PROTOCOL 0xA55A`);
     put("footer-right", `WS: ${state.wsConnected ? "LIVE" : "RECONNECTING"} // SPACE = E-STOP`);
   }
 
@@ -526,6 +626,21 @@
       put("lk-cli", `${cs.chunks || 0} / ${cs.lines || 0}`);
       put("lk-ws", st.ws_clients || 1);
       paintBeatCanvas("link-beat-bar", Boolean(st.link_connected), Boolean(st.is_stale));
+      if (window.MC02Ui.updateMatrixBar) {
+        const hzVal = Number(st.telemetry_hz || 0);
+        window.MC02Ui.updateMatrixBar("mb-link-hz", hzVal / 50, {
+          spot: st.link_connected && !st.is_stale && hzVal >= 40,
+          warnFrac: 1.1,
+          dangerFrac: 1.1,
+        });
+        put("mb-link-hz-lbl", `${hzVal} / 50 Hz`);
+        const ds5Pct = br ? Number(br.battery_percent || 0) : 0;
+        window.MC02Ui.updateMatrixBar("mb-ds5-bat", ds5Pct / 100, {
+          spot: ds5Pct >= 30,
+          warnFrac: ds5Pct < 20 ? 0 : 1.1,
+        });
+        put("mb-ds5-bat-lbl", br ? `${ds5Pct}%` : "--%");
+      }
       put("ds5-bt", br ? (br.is_bt_connected ? (br.is_deadman_pressed ? "ONLINE (L1使能)" : "ONLINE") : "DISCONNECTED") : "--");
       put("ds5-bat", br ? `${br.battery_percent}%` : "--%");
       put("ds5-mac", br ? `${br.ds5_mac}${br.is_mac_locked ? " [LOCKED]" : ""}` : "--");
@@ -574,6 +689,11 @@
       if (wBadge) {
         wBadge.textContent = wpm.discovering ? "SCANNING" : (wpm.connected ? "LIVE" : (wpm.enabled ? (wpm.stale ? "STALE" : "POLLING") : "STOPPED"));
         wBadge.className = "badge " + (wpm.connected ? "" : ((wpm.enabled || wpm.discovering) ? "warn" : "outline"));
+      }
+      if (window.MC02Ui.updateMatrixBar) {
+        const pw = ws.power_w != null ? Math.abs(Number(ws.power_w)) : 0;
+        window.MC02Ui.updateMatrixBar("mb-wpm-pwr", pw / 300, { warnFrac: 0.72, dangerFrac: 0.90 });
+        put("mb-wpm-pwr-lbl", ws.power_w != null ? `${Number(ws.power_w).toFixed(1)} W` : "-- W");
       }
     } else if (state.tab === 1) {
       window.MC02Keymap.drawDs5Radar($("ds5-radar"), br, state.palette);
@@ -669,6 +789,14 @@
           g.fillRect(x(0), 0, x(diff) - x(0), h);
           g.fillStyle = state.palette.ink; g.fillRect(x(0), 0, 2, h); g.fillRect(x(diff) - 1, 0, 3, h);
         }
+        if (window.MC02Ui.updateMatrixBar) {
+          const norm = (diff + 1.16) / 2.22;
+          window.MC02Ui.updateMatrixBar("mb-guard-" + s, norm, {
+            spot: !bad && !warn,
+            warnFrac: warn || bad ? 0 : 1.1,
+            dangerFrac: bad ? 0 : 1.1,
+          });
+        }
       });
 
       const maxQ = tlm ? Math.max(...tlm.q_hip_rad.map((v) => Math.abs(v))) : null;
@@ -741,6 +869,15 @@
       }
       const blend = ext ? (ext.blend_weight_pct || 0) : 0;
       put("pol-blend-val", `BLEND ${blend}%`);
+      if (window.MC02Ui.updateMatrixBar) {
+        window.MC02Ui.updateMatrixBar("mb-blend", blend / 100, { spot: blend >= 95 });
+        put("mb-blend-lbl", `${blend}%`);
+        window.MC02Ui.updateMatrixBar("mb-torque", (state.uiTorquePct || 0) / 100, {
+          spot: true,
+          warnFrac: 0.78,
+          dangerFrac: 0.94,
+        });
+      }
       const bb = $("pol-blend-bar");
       if (bb && bb.clientWidth) {
         bb.width = bb.clientWidth; bb.height = bb.clientHeight;
@@ -813,6 +950,15 @@
         g.fillStyle = lastUs < 500 ? state.palette.pass : lastUs < 1200 ? state.palette.caution : state.palette.fault;
         g.fillRect(0, 0, dwtBar.width * frac, dwtBar.height);
       }
+      if (window.MC02Ui.updateMatrixBar) {
+        const peakUs = tlm ? Number(tlm.infer_max_us || 0) : 0;
+        window.MC02Ui.updateMatrixBar("mb-dwt", lastUs / 2000, {
+          warnFrac: 0.75,
+          dangerFrac: 0.92,
+          peakFrac: peakUs / 2000,
+        });
+        put("mb-dwt-lbl", lastUs ? `${lastUs} / peak ${peakUs} us` : "-- us");
+      }
 
       // Round 1 8-item live screening board & passive rl dump
       const dumpPanel = $("pol-rl-dump");
@@ -868,6 +1014,15 @@
       put("rc-bytes", window.MC02Ui.fmtBytes(rec.bytes_written));
       put("rc-rate", `${rec.write_hz || 0}Hz / ${window.MC02Ui.fmtBytes(rec.write_bps)}/s`);
       put("rc-free", window.MC02Ui.fmtBytes(rec.free_bytes));
+      if (window.MC02Ui.updateMatrixBar) {
+        const recFrac = (Number(rec.bytes_written || 0) % (100 * 1024 * 1024)) / (100 * 1024 * 1024);
+        window.MC02Ui.updateMatrixBar("mb-rec", rec.active ? Math.max(0.03, recFrac) : (Number(rec.bytes_written || 0) > 0 ? 1 : 0), {
+          spot: Boolean(rec.active),
+          warnFrac: 0.80,
+          dangerFrac: 0.95,
+        });
+        put("mb-rec-lbl", rec.active ? `REC ${window.MC02Ui.fmtBytes(rec.bytes_written)}` : "IDLE");
+      }
     }
   }
 
@@ -1085,6 +1240,11 @@
         return;
       case "theme":
         state.daylight = arg === "1";
+        localStorage.setItem("mc02_daylight", state.daylight ? "1" : "0");
+        renderActiveTab(true);
+        return;
+      case "theme-toggle":
+        state.daylight = !state.daylight;
         localStorage.setItem("mc02_daylight", state.daylight ? "1" : "0");
         renderActiveTab(true);
         return;

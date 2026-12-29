@@ -175,7 +175,10 @@ class E2eUdpWsTest(unittest.TestCase):
                     st, hdrs, body = await _http_get("127.0.0.1", port, "/")
                     self.assertEqual(st, 200)
                     self.assertIn("no-store", hdrs.get("cache-control", ""))
-                    self.assertIn(b"MC02 LabConsole v3", body)
+                    self.assertIn(b"MC02 LabConsole v4", body)
+                    self.assertIn(b"stage-ghost", body)
+                    self.assertIn(b"stage-dither", body)
+                    self.assertIn(b"top-theme-btn", body)
 
                     st, hdrs, body = await _http_get("127.0.0.1", port, "/api/health")
                     self.assertEqual(st, 200)

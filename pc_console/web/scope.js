@@ -136,7 +136,7 @@
       }
       const g = canvas.getContext("2d");
       g.setTransform(dpr, 0, 0, dpr, 0, 0);
-      g.fillStyle = palette.bg;
+      g.fillStyle = palette.surface || palette.bg;
       g.fillRect(0, 0, w, h);
 
       const pxL = 54, pxR = w - 12, pxT = 14, pxB = h - 22;
@@ -215,7 +215,7 @@
       for (let i = 0; i <= 4; i++) {
         const x = pxL + (plotW * i) / 4;
         const tRel = -this.windowSec * (1 - i / 4);
-        g.fillStyle = i === 4 ? palette.accentSoft : palette.ink3;
+        g.fillStyle = i === 4 ? (palette.spotText || palette.spot || palette.accentSoft) : palette.ink3;
         g.fillText(i === 4 ? "NOW" : `${tRel.toFixed(1)}s`, i === 4 ? pxR - 14 : (i === 0 ? pxL + 16 : x), pxB + 4);
       }
 
@@ -275,10 +275,10 @@
       }
       g.restore();
 
-      // Corner fiducials
+      // Corner fiducials (Orbit Mint when live, Amber when frozen)
       for (const x of [0, w - 4]) {
         for (const y of [0, h - 4]) {
-          g.fillStyle = this.frozen ? palette.bleAccent : palette.matrixStrong;
+          g.fillStyle = this.frozen ? palette.caution : (palette.spot || palette.matrixStrong);
           g.fillRect(x, y, 4, 4);
         }
       }
