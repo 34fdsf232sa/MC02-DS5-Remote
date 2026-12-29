@@ -92,6 +92,8 @@ import com.mc02.balance.ui.theme.Mc02ThemeMode
 import com.mc02.balance.viewmodel.BalanceUiState
 import com.mc02.balance.viewmodel.BalanceViewModel
 import com.mc02.balance.viewmodel.GuideCalTab
+import com.mc02.balance.viewmodel.Stage0PoseClass
+import com.mc02.balance.viewmodel.classifyStage0Pose
 import kotlinx.coroutines.delay
 
 @Composable
@@ -1648,6 +1650,21 @@ private fun CompactCalibrationShortcutRow(
 ) {
     val p = Mc02Theme.palette
     val profile = state.selectedGroundProfile
+    val poseEval = remember(profile, state.linkConnected, state.hasFreshTelemetry, state.telemetry, state.preCrouchCfg.enabledOverride) {
+        classifyStage0Pose(
+            profile = profile,
+            linkConnected = state.linkConnected,
+            fresh = state.hasFreshTelemetry,
+            t = state.telemetry,
+            stage0EnabledOverride = state.preCrouchCfg.enabledOverride
+        )
+    }
+    val (chipFill, chipInk) = when (poseEval.poseClass) {
+        Stage0PoseClass.CROUCH_DIRECT_RL -> p.spot to p.spotInk
+        Stage0PoseClass.FLAT_STAGE0_READY -> p.spot to p.spotInk
+        Stage0PoseClass.OUT_OF_BOUNDS -> p.danger to Color.White
+        Stage0PoseClass.WAITING -> p.surfaceRaised to p.ink3
+    }
     ChamferStageContainer(
         watermarkText = "CALIB",
         contentPadding = 12.dp,
@@ -1660,35 +1677,43 @@ private fun CompactCalibrationShortcutRow(
                 .fillMaxWidth()
                 .heightIn(min = 38.dp),
             verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(10.dp)
+            horizontalArrangement = Arrangement.spacedBy(8.dp)
         ) {
             OrbitCircleAnchor(
                 size = 8.dp,
-                color = if (state.hasFreshTelemetry) p.spot else p.cobalt
+                color = if (poseEval.poseClass == Stage0PoseClass.OUT_OF_BOUNDS) p.danger
+                else if (state.hasFreshTelemetry) p.spot else p.cobalt
             )
             Column(
                 modifier = Modifier.weight(1f),
                 verticalArrangement = Arrangement.spacedBy(2.dp)
             ) {
                 Text(
-                    text = "标定与起身引导 · ${profile.code.uppercase()} ${profile.shortLabel}",
+                    text = "标定与自动进蹲引导 · ${profile.code.uppercase()} ${profile.shortLabel}",
                     color = p.ink,
                     style = Mc02TextStyles.labelUi,
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis
                 )
                 Text(
-                    text = "0x14 小腿垂直标定 · 0x03 IMU 校准 · P0..P5 启动",
+                    text = "0x14 垂直标定 · 0x03 IMU · Stage-0 / P0..P5",
                     color = p.ink3,
                     style = Mc02TextStyles.microLabel,
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis
                 )
             }
+            StatusBlock(
+                text = poseEval.badgeShort,
+                fillColor = chipFill,
+                textColor = chipInk,
+                borderColor = if (poseEval.poseClass == Stage0PoseClass.WAITING) p.matrixLine else null,
+                showDot = false
+            )
             Text(
-                text = "打开 ›",
+                text = "›",
                 color = p.spotText,
-                style = Mc02TextStyles.labelUi,
+                style = Mc02TextStyles.titlePanel,
                 maxLines = 1,
                 softWrap = false
             )

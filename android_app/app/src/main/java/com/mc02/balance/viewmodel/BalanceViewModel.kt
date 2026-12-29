@@ -180,6 +180,7 @@ data class BalanceUiState(
     val p2AdvisoryPassed: Boolean? = null,
     val p2AdvisoryStatus: String = "",
     val hipCompReadouts: Map<Int, String> = emptyMap(),
+    val preCrouchCfg: PreCrouchConfigState = PreCrouchConfigState(),
     val launchOutcomeMessage: String = "",
     val launchOutcomeIsError: Boolean = false
 ) {
@@ -199,6 +200,12 @@ data class BalanceUiState(
     val activeChassisMode: ChassisMode
         get() = if (hasTelemetryExt) ChassisMode.fromId(telemetryExt.chassisMode) else selectedChassisMode
     val busPowerW: Float get() = if (wpmPower.online) wpmPower.powerW else telemetryExt.batteryV * telemetryExt.busCurrentA
+    val liveBatteryVoltageV: Float?
+        get() = when {
+            wpmPower.online && wpmPower.voltageV > 1f -> wpmPower.voltageV
+            hasTelemetryExt && telemetryExt.batteryV > 1f -> telemetryExt.batteryV
+            else -> null
+        }
 }
 
 class BalanceViewModel(application: Application) : AndroidViewModel(application), TransportListener, WpmListener {
@@ -833,6 +840,56 @@ class BalanceViewModel(application: Application) : AndroidViewModel(application)
             }
             return
         }
+        if (ack.cmdId == BridgeProtocol.ACT_SET_PRECROUCH_CFG) {
+            if (ack.isOk && ack.resultI16.size >= 4) {
+                val enabled = (ack.reservedU32 and 1L) != 0L
+                val statusMsg = ack.statusMessage
+                _uiState.update { prev ->
+                    prev.copy(
+                        preCrouchCfg = PreCrouchConfigState(
+                            supported = true,
+                            enabledOverride = enabled,
+                            rampMs = ack.resultI16[0],
+                            maxTauCNm = ack.resultI16[1],
+                            ffScalePct = ack.resultI16[2],
+                            timeoutMs = ack.resultI16[3],
+                            configVersion = ack.detailU32,
+                            statusMessage = statusMsg
+                        ),
+                        lastAckBanner = "[0x1A Stage-0] $statusMsg",
+                        lastAckSuccess = true,
+                        lastAckTimestamp = nowHms(),
+                        ackBannerVisible = true
+                    )
+                }
+            } else if (ack.status == BridgeProtocol.ACK_ERR_UNSUPPORTED) {
+                // Graceful fallback on pre-0x1A firmware: never block launch or show red error
+                _uiState.update { prev ->
+                    prev.copy(
+                        preCrouchCfg = prev.preCrouchCfg.copy(
+                            supported = false,
+                            enabledOverride = null,
+                            statusMessage = BridgeProtocol.PRECROUCH_UNSUPPORTED_FALLBACK
+                        ),
+                        lastAckBanner = "[0x1A Stage-0] ${BridgeProtocol.PRECROUCH_UNSUPPORTED_FALLBACK}",
+                        lastAckSuccess = true,
+                        lastAckTimestamp = nowHms(),
+                        ackBannerVisible = true
+                    )
+                }
+            } else {
+                val msg = "[0x1A Stage-0] 拒绝: ${ack.statusMessage}"
+                _uiState.update { prev ->
+                    prev.copy(
+                        lastAckBanner = msg,
+                        lastAckSuccess = false,
+                        lastAckTimestamp = nowHms(),
+                        ackBannerVisible = true
+                    )
+                }
+            }
+            return
+        }
         if (ack.cmdId == BridgeProtocol.ACT_ZERO_HIPS_MEASURED) {
             val request = measuredZeroRequests.take(ack, connectionGeneration, SystemClock.elapsedRealtime()) ?: return
             val wrote = isGuideCalibrationWrite(request, ack)
@@ -841,7 +898,7 @@ class BalanceViewModel(application: Application) : AndroidViewModel(application)
                 measuredZeroSucceeded = wrote,
                 measuredZeroMessage = when {
                     wrote && (ack.reservedU32 and BridgeProtocol.ZERO_MEASURED_RES_PERSISTED_OK) != 0L ->
-                        "垂直标定已写入 RAM + Flash Sector 7 持久化（断电保留）· mrad ${ack.resultI16.joinToString()}。Wave 2 无需手扶收腿，保持四髋在 ±0.80 rad 内即可进入核验/启动。"
+                        "垂直标定已写入 RAM + Flash Sector 7 持久化（断电保留）· mrad ${ack.resultI16.joinToString()}。Wave 2 平地自动进蹲姿支持直接起立（|q|<1.30 rad，髋差 -1.28..+1.06，无需垫尾或手扶收腿）。"
                     wrote && (ack.reservedU32 and BridgeProtocol.ZERO_MEASURED_RES_PERSIST_ERR) != 0L ->
                         "垂直标定已写入 RAM，但 Sector 7 Flash 写入失败（重启后需重标）· mrad ${ack.resultI16.joinToString()}。"
                     wrote ->
@@ -1020,6 +1077,11 @@ class BalanceViewModel(application: Application) : AndroidViewModel(application)
             } else {
                 prev.picoCapabilities
             }
+            val nextPreCrouch = if (ack.isOk && ack.cmdId == BridgeProtocol.ACT_SET_SAFE_PROFILE && prev.preCrouchCfg.supported == true) {
+                prev.preCrouchCfg.copy(enabledOverride = syncedProfile.stage0Enabled)
+            } else {
+                prev.preCrouchCfg
+            }
             prev.copy(
                 lastAckBanner = banner,
                 lastAckSuccess = ack.isOk,
@@ -1039,7 +1101,8 @@ class BalanceViewModel(application: Application) : AndroidViewModel(application)
                 buzzerMuted = nextBuzzerMuted,
                 buzzerTier = nextBuzzerTier,
                 picoVersionLabel = nextPicoVer,
-                picoCapabilities = nextPicoCaps
+                picoCapabilities = nextPicoCaps,
+                preCrouchCfg = nextPreCrouch
             )
         }
     }
@@ -1171,6 +1234,7 @@ class BalanceViewModel(application: Application) : AndroidViewModel(application)
                 p2AdvisoryPassed = null,
                 p2AdvisoryStatus = "",
                 hipCompReadouts = emptyMap(),
+                preCrouchCfg = PreCrouchConfigState(),
                 launchOutcomeMessage = "",
                 launchOutcomeIsError = false,
                 wpmPower = if (wasDemoWpm) WpmPowerTelemetry(host = it.wpmHostInput) else it.wpmPower,
@@ -1770,9 +1834,15 @@ class BalanceViewModel(application: Application) : AndroidViewModel(application)
 
     fun forgetPicoBtKeys() = sendAppCommand(BridgeProtocol.ACT_PICO_FORGET_BT_KEYS)
 
+    fun selectLaunchDurationSec(sec: Int) {
+        val clamped = sec.coerceIn(1, 15)
+        _navState.update { it.copy(launchDurationSec = clamped) }
+    }
+
     @Synchronized fun setSafeProfile(profileIdx: Int) {
         val profile = GroundSafeProfile.fromIndex(profileIdx) ?: return
         guideConfigRevision++
+        _navState.update { it.copy(launchDurationSec = (profile.durationMs / 1000).coerceIn(6, 10)) }
         if (!_uiState.value.linkConnected) {
             _uiState.update {
                 it.copy(
@@ -1795,6 +1865,44 @@ class BalanceViewModel(application: Application) : AndroidViewModel(application)
         publishUiProjection(forceDisplay = true)
         val wire = BridgeProtocol.encodeSetSafeProfile(cmdSeq.getAndIncrement(), profileIdx)
         dispatchRawCommand(wire)
+    }
+
+    fun queryPreCrouchConfig() =
+        dispatchRawCommand(
+            BridgeProtocol.encodePreCrouchCfg(
+                seq = cmdSeq.getAndIncrement(),
+                op = BridgeProtocol.PRECROUCH_OP_QUERY
+            )
+        )
+
+    fun disablePreCrouch() =
+        dispatchRawCommand(
+            BridgeProtocol.encodePreCrouchCfg(
+                seq = cmdSeq.getAndIncrement(),
+                op = BridgeProtocol.PRECROUCH_OP_DISABLE
+            )
+        )
+
+    fun enablePreCrouch(
+        rampMs: Int = 0,
+        maxTauCNm: Int = 0,
+        ffScalePct: Int = 0,
+        timeoutMs: Int = 0
+    ) {
+        val safeRamp = if (rampMs == 0) 0 else rampMs.coerceIn(BridgeProtocol.PRECROUCH_RAMP_MS_MIN, BridgeProtocol.PRECROUCH_RAMP_MS_MAX)
+        val safeTau = if (maxTauCNm == 0) 0 else maxTauCNm.coerceIn(BridgeProtocol.PRECROUCH_MAX_TAU_CNM_MIN, BridgeProtocol.PRECROUCH_MAX_TAU_CNM_MAX)
+        val safeFf = ffScalePct.coerceIn(BridgeProtocol.PRECROUCH_FF_PCT_MIN, BridgeProtocol.PRECROUCH_FF_PCT_MAX)
+        val safeTimeout = if (timeoutMs == 0) 0 else timeoutMs.coerceIn(BridgeProtocol.PRECROUCH_TIMEOUT_MS_MIN, BridgeProtocol.PRECROUCH_TIMEOUT_MS_MAX)
+        dispatchRawCommand(
+            BridgeProtocol.encodePreCrouchCfg(
+                seq = cmdSeq.getAndIncrement(),
+                op = BridgeProtocol.PRECROUCH_OP_ENABLE,
+                rampMs = safeRamp,
+                maxTauCNm = safeTau,
+                ffScalePct = safeFf,
+                timeoutMs = safeTimeout
+            )
+        )
     }
 
     fun queryBuzzerConfig() =

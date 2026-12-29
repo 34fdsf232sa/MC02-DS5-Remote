@@ -180,7 +180,7 @@ fun startAckOutcome(ack: AckFrame): String {
         val code = ack.resultI16.getOrNull(0) ?: 0
         return when (code) {
             4 -> "启动拒绝 · TILT_EXCEEDED，调整机身倾角"
-            5 -> "启动拒绝 · 髋角超限 (须 |q|<0.80 rad 且前后差 -1.16..+1.06)"
+            5 -> "启动拒绝 · 髋角超限 (Stage-0 须 |q|<1.30 且差角 -1.28..+1.06；RL/P1 须 |q|<0.80 且差角 -1.16..+1.06)"
             7 -> "启动拒绝 · 起身超时 (StandupTimeout)"
             9 -> "启动拒绝 · 摆角超限 (StartSwing)"
             10 -> "启动拒绝 · START_FOLD，调整双侧折叠量"

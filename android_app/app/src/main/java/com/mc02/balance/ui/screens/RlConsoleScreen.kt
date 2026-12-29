@@ -62,6 +62,7 @@ import com.mc02.balance.ui.components.HairlineFader
 import com.mc02.balance.ui.components.HardwareOledCard
 import com.mc02.balance.ui.components.HoldToConfirmKey
 import com.mc02.balance.ui.components.InterlockStrip
+import com.mc02.balance.ui.components.LaunchDurationPresetRow
 import com.mc02.balance.ui.components.MatrixCell
 import com.mc02.balance.ui.components.MicroAccentKind
 import com.mc02.balance.ui.components.ModuleIndexBand
@@ -74,6 +75,7 @@ import com.mc02.balance.ui.components.ScaleTickLabels
 import com.mc02.balance.ui.components.SecondaryKey
 import com.mc02.balance.ui.components.SegmentedKeyChip
 import com.mc02.balance.ui.components.SegmentedMatrixBar
+import com.mc02.balance.ui.components.Stage0PoseStatusBanner
 import com.mc02.balance.ui.components.StatusBlock
 import com.mc02.balance.ui.components.VERTICAL_SHIN_REF_HIPS_RAD
 import com.mc02.balance.ui.components.VerticalShinSchematic
@@ -86,6 +88,7 @@ import com.mc02.balance.viewmodel.BalanceUiState
 import com.mc02.balance.viewmodel.BalanceViewModel
 import com.mc02.balance.viewmodel.NavUiState
 import com.mc02.balance.viewmodel.RlSubSheet
+import com.mc02.balance.viewmodel.classifyStage0Pose
 import java.util.Locale
 import kotlin.math.abs
 import kotlin.math.max
@@ -109,10 +112,15 @@ fun RlConsoleScreen(
     val fresh = state.hasFreshTelemetry
 
     var teleopExpanded by rememberSaveable { mutableStateOf(false) }
+    var stage0OptsExpanded by rememberSaveable { mutableStateOf(false) }
     var torqueSliderPct by remember { mutableFloatStateOf(t.torqueScalePct.toFloat()) }
     var vxLimit by remember { mutableFloatStateOf(state.teleopMaxVx) }
     var wzLimit by remember { mutableFloatStateOf(state.teleopMaxWz) }
     var dzLimit by remember { mutableFloatStateOf(state.teleopMaxDz) }
+    var preRampMs by remember { mutableFloatStateOf(state.preCrouchCfg.rampMs.toFloat()) }
+    var preMaxTauNm by remember { mutableFloatStateOf(state.preCrouchCfg.maxTauCNm / 100f) }
+    var preFfPct by remember { mutableFloatStateOf(state.preCrouchCfg.ffScalePct.toFloat()) }
+    var preTimeoutMs by remember { mutableFloatStateOf(state.preCrouchCfg.timeoutMs.toFloat()) }
 
     LaunchedEffect(t.torqueScalePct) {
         torqueSliderPct = t.torqueScalePct.toFloat()
@@ -121,6 +129,12 @@ fun RlConsoleScreen(
         vxLimit = state.teleopMaxVx
         wzLimit = state.teleopMaxWz
         dzLimit = state.teleopMaxDz
+    }
+    LaunchedEffect(state.preCrouchCfg.rampMs, state.preCrouchCfg.maxTauCNm, state.preCrouchCfg.ffScalePct, state.preCrouchCfg.timeoutMs) {
+        preRampMs = state.preCrouchCfg.rampMs.toFloat()
+        preMaxTauNm = state.preCrouchCfg.maxTauCNm / 100f
+        preFfPct = state.preCrouchCfg.ffScalePct.toFloat()
+        preTimeoutMs = state.preCrouchCfg.timeoutMs.toFloat()
     }
 
     val torqueUiPct = torqueSliderPct.roundToInt()
@@ -211,8 +225,19 @@ fun RlConsoleScreen(
 
         val hairlinePx = with(LocalDensity.current) { hairline.toPx() }
 
-        // Block 2A: Pin 2 Dithered OLED Policy Card + P0..P5 selector [0x18] + timed launch [0x0D]
+        // Block 2A: Pin 2 Dithered OLED Policy Card + Stage-0 3-state pose + P0..P5 [0x18] + 6/8/10s + timed launch [0x0D]
         val activeProfile = state.selectedGroundProfile
+        val stage0Effective = state.preCrouchCfg.isEffectiveEnabled(activeProfile)
+        val poseEval = remember(activeProfile, state.linkConnected, fresh, t, state.preCrouchCfg.enabledOverride) {
+            classifyStage0Pose(
+                profile = activeProfile,
+                linkConnected = state.linkConnected,
+                fresh = fresh,
+                t = t,
+                stage0EnabledOverride = state.preCrouchCfg.enabledOverride
+            )
+        }
+        val runSec = nav.launchDurationSec
         val torqueFrac = ((if (fresh) t.torqueScalePct else activeProfile.torqueScalePct) / 100f).coerceIn(0f, 1f)
         Column(
             modifier = Modifier
@@ -225,7 +250,7 @@ fun RlConsoleScreen(
                 leftMeta = "PROFILE: ${activeProfile.code.uppercase()} ${activeProfile.shortLabel}",
                 rightMeta = "HIP %.1f / W %.2f NM".format(Locale.ROOT, activeProfile.hipCapNm, activeProfile.wheelCapNm),
                 accentColor = if (state.confirmedProfileIdx == activeProfile.index) p.spot else p.amber,
-                badgeText = activeProfile.routeShortLabel,
+                badgeText = if (stage0Effective) "STAGE-0" else activeProfile.routeShortLabel,
                 showDitherBackdrop = true
             ) {
                 SegmentedMatrixBar(
@@ -238,11 +263,26 @@ fun RlConsoleScreen(
                     onOledSurface = true,
                     barHeight = 16.dp
                 )
+
+                // Prominent 3-state Stage-0 Auto-PreCrouch pose badge directly beside P0..P5
+                Stage0PoseStatusBanner(
+                    poseEval = poseEval,
+                    batteryVoltageV = state.liveBatteryVoltageV,
+                    onOledSurface = true
+                )
+
                 ProfileSelectorMatrix(
                     selected = activeProfile,
                     confirmedIdx = state.confirmedProfileIdx,
                     enabled = !state.linkConnected || state.isDisarmedForFloorZero,
                     onSelect = { viewModel.setSafeProfile(it.index) }
+                )
+
+                // Launch duration presets (6s / 8s / 10s) right alongside P0..P5 and 0x0D
+                LaunchDurationPresetRow(
+                    selectedSec = runSec,
+                    onSelectSec = viewModel::selectLaunchDurationSec,
+                    onOledSurface = true
                 )
 
                 if (state.activeSafeProfileAck.isNotEmpty()) {
@@ -253,16 +293,162 @@ fun RlConsoleScreen(
                     )
                 }
 
-                val defaultSec = activeProfile.durationMs / 1000
                 HoldToConfirmKey(
-                    text = "启动 ${activeProfile.code.uppercase()} 定时起身 (${defaultSec}s)",
-                    sublabel = "长按 1.2s · 0x0D · ${if (activeProfile.stage0Enabled) "平地自动预蹲" else "35% 探针"}",
+                    text = "启动 ${activeProfile.code.uppercase()} 定时起身 (${runSec}s)",
+                    sublabel = "长按 1.2s · 0x0D · ${if (stage0Effective) "平地自动进蹲 -> RL" else "严格限位直起"}",
                     durationMs = 1200,
                     fillColor = p.spot,
                     fillInkColor = p.spotInk,
                     enabled = state.linkConnected && !t.isArmed,
-                    onConfirm = { viewModel.startTetheredTimedRun(activeProfile.durationMs) },
+                    onConfirm = { viewModel.startTetheredTimedRun(runSec * 1000) },
                     modifier = Modifier.fillMaxWidth()
+                )
+            }
+        }
+
+        // Block 2A+: Stage-0 Auto-PreCrouch runtime options [0x1A] (with graceful fallback on pre-0x1A firmware)
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .background(p.surface)
+                .padding(horizontal = 16.dp, vertical = 12.dp),
+            verticalArrangement = Arrangement.spacedBy(10.dp)
+        ) {
+            val preCfg = state.preCrouchCfg
+            val preSummary = when (preCfg.supported) {
+                true -> "%s · %dms · %.1fNm · FF%d%%".format(
+                    Locale.ROOT,
+                    if (stage0Effective) "ON" else "OFF",
+                    preCfg.rampMs,
+                    preCfg.maxTauCNm / 100f,
+                    preCfg.ffScalePct
+                )
+                false -> "固件默认"
+                null -> if (stage0Effective) "默认开启 · 可查 0x1A" else "P1 默认关闭"
+            }
+            AccordionToggleHeader(
+                title = "Stage-0 自动进蹲姿选项 [0x1A]",
+                expanded = stage0OptsExpanded,
+                trailing = preSummary,
+                borderColor = if (preCfg.supported == true && !stage0Effective) p.amber else null,
+                onToggle = { stage0OptsExpanded = !stage0OptsExpanded }
+            )
+            if (stage0OptsExpanded) {
+                Text(
+                    text = preCfg.statusMessage,
+                    color = if (preCfg.supported == true) p.spotText else p.ink2,
+                    style = Mc02TextStyles.codeTag
+                )
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    SecondaryKey(
+                        text = "查询 [0x1A]",
+                        enabled = state.linkConnected,
+                        onClick = viewModel::queryPreCrouchConfig,
+                        minHeight = 40.dp,
+                        modifier = Modifier.weight(1f)
+                    )
+                    SecondaryKey(
+                        text = "关闭 Stage-0",
+                        accent = p.amber,
+                        enabled = state.linkConnected && state.isDisarmedForFloorZero && preCfg.supported != false,
+                        onClick = viewModel::disablePreCrouch,
+                        minHeight = 40.dp,
+                        modifier = Modifier.weight(1f)
+                    )
+                    SecondaryKey(
+                        text = "开启默认",
+                        accent = p.spot,
+                        enabled = state.linkConnected && state.isDisarmedForFloorZero && preCfg.supported != false,
+                        onClick = { viewModel.enablePreCrouch() },
+                        minHeight = 40.dp,
+                        modifier = Modifier.weight(1f)
+                    )
+                }
+                if (preCfg.supported != false) {
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .background(p.surfaceRaised)
+                            .border(hairline, p.matrixLine)
+                    ) {
+                        TeleopLimitStrip(
+                            paramCode = "RAMP_MS",
+                            label = "预蹲收拢斜坡时长",
+                            rangeTag = "500 —— 2500 ms",
+                            formattedValue = "${preRampMs.roundToInt()} ms",
+                            value = preRampMs,
+                            appliedValue = preCfg.rampMs.toFloat(),
+                            range = 500f..2500f,
+                            scaleLabels = listOf("500", "1000", "1500", "2000", "2500"),
+                            labelColor = p.ink,
+                            faderAccent = p.spot,
+                            onChange = { preRampMs = it }
+                        )
+                        HorizontalDivider(thickness = hairline, color = p.matrixLine)
+                        TeleopLimitStrip(
+                            paramCode = "MAX_TAU",
+                            label = "预蹲单髋力矩上限",
+                            rangeTag = "6.0 —— 18.0 Nm",
+                            formattedValue = "%.1f Nm".format(Locale.ROOT, preMaxTauNm),
+                            value = preMaxTauNm,
+                            appliedValue = preCfg.maxTauCNm / 100f,
+                            range = 6.0f..18.0f,
+                            scaleLabels = listOf("6", "9", "12", "15", "18"),
+                            labelColor = p.ink,
+                            faderAccent = p.spot,
+                            onChange = { preMaxTauNm = it }
+                        )
+                        HorizontalDivider(thickness = hairline, color = p.matrixLine)
+                        TeleopLimitStrip(
+                            paramCode = "FF_SCALE",
+                            label = "重力前馈比例",
+                            rangeTag = "0 —— 100 %",
+                            formattedValue = "${preFfPct.roundToInt()} %",
+                            value = preFfPct,
+                            appliedValue = preCfg.ffScalePct.toFloat(),
+                            range = 0f..100f,
+                            scaleLabels = listOf("0%", "25%", "35%", "70%", "100%"),
+                            labelColor = p.ink,
+                            faderAccent = p.spot,
+                            onChange = { preFfPct = it }
+                        )
+                        HorizontalDivider(thickness = hairline, color = p.matrixLine)
+                        TeleopLimitStrip(
+                            paramCode = "TIMEOUT",
+                            label = "预蹲超时门限",
+                            rangeTag = "1500 —— 4000 ms",
+                            formattedValue = "${preTimeoutMs.roundToInt()} ms",
+                            value = preTimeoutMs,
+                            appliedValue = preCfg.timeoutMs.toFloat(),
+                            range = 1500f..4000f,
+                            scaleLabels = listOf("1.5s", "2.5s", "3.2s", "4.0s"),
+                            labelColor = p.ink,
+                            faderAccent = p.spot,
+                            onChange = { preTimeoutMs = it }
+                        )
+                    }
+                    PrimaryKey(
+                        text = "下发启用 Stage-0 参数 [0x1A op=2]",
+                        ledColor = p.spot,
+                        enabled = state.linkConnected && state.isDisarmedForFloorZero,
+                        onClick = {
+                            viewModel.enablePreCrouch(
+                                rampMs = preRampMs.roundToInt(),
+                                maxTauCNm = (preMaxTauNm * 100f).roundToInt(),
+                                ffScalePct = preFfPct.roundToInt(),
+                                timeoutMs = preTimeoutMs.roundToInt()
+                            )
+                        },
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                }
+                Text(
+                    text = "平地入口：|q|<1.30 rad · 髋差 (-1.28,+1.06) · 倾角 ≤35°；关闭或 P1 切回严格 |q|<0.80 rad",
+                    color = p.ink3,
+                    style = Mc02TextStyles.microLabel
                 )
             }
         }
@@ -1321,10 +1507,9 @@ private fun FloorZeroRecoveryGuidance(state: BalanceUiState) {
         modifier = Modifier.fillMaxWidth().border(1.dp, p.amber).padding(10.dp),
         verticalArrangement = Arrangement.spacedBy(4.dp)
     ) {
-        Text("归零后起身前 · 失能推回双轮", color = p.amberInk, style = Mc02TextStyles.labelUi)
+        Text("归零后起身说明 · Stage-0 平地自动进蹲", color = p.spotText, style = Mc02TextStyles.labelUi)
         Text(
-            "小腿垂直姿态仅用于标定。后髋约 +1.188 rad，超过 p2 的 ±0.80 rad 运行护栏。" +
-                "保持底盘失能，手动将两侧主轮朝车头方向推回。",
+            "小腿垂直姿态后髋约 +1.188 rad。Wave 2 Stage-0（P0/P2–P5）支持直接从平地/垂直姿自动进蹲起立（|q|<1.30 rad，髋差 -1.28..+1.06，无需垫尾或手扶折腿）；仅 P1 或手动关闭 Stage-0 时需先推回至 ±0.80 rad 内。",
             color = p.ink,
             style = Mc02TextStyles.bodyUi
         )
@@ -1378,17 +1563,23 @@ private fun Round1AndLivePolicyPanel(
     val rightDiff = state.hipDiffRightRad
     val lrSym = max(abs(t.qHipRad[0] - t.qHipRad[2]), abs(t.qHipRad[1] - t.qHipRad[3]))
 
+    val stage0Screening = !t.isArmed && state.preCrouchCfg.isEffectiveEnabled(state.selectedGroundProfile)
+    val hipWarnLim = if (stage0Screening) 1.25f else 0.78f
+    val hipFailLim = if (stage0Screening) BridgeProtocol.STAGE0_ENTRY_MAX_ABS_HIP_RAD else BridgeProtocol.RL_STRICT_MAX_ABS_HIP_RAD
+    val diffMinLim = if (stage0Screening) BridgeProtocol.STAGE0_ENTRY_PAIR_DIFF_MIN_RAD else BridgeProtocol.RL_STRICT_PAIR_DIFF_MIN_RAD
+    val diffWarnMin = diffMinLim + 0.02f
+
     val items = listOf(
         ScreeningItem("内环频率 Loop", if (fresh) "${t.loopHz} Hz" else "-- Hz", if (fresh) "目标 490..510Hz" else "WAIT · 无遥测",
             when { !fresh -> ScreeningState.WAIT; t.loopHz in 490..510 -> ScreeningState.PASS; t.loopHz in 450..550 -> ScreeningState.WARN; else -> ScreeningState.FAIL }),
         ScreeningItem("推理耗时 Infer", if (fresh) "${t.inferLastUs} µs" else "-- µs", "PASS <1500 / 2000",
             when { !fresh -> ScreeningState.WAIT; t.inferLastUs < 1500 -> ScreeningState.PASS; t.inferLastUs < 2000 -> ScreeningState.WARN; else -> ScreeningState.FAIL }),
-        ScreeningItem("机身倾角 |R/P|", if (fresh) "%.1f°".format(maxTiltDeg) else "--°", "R1 <14° / CAP 30°",
-            when { !fresh -> ScreeningState.WAIT; maxTiltDeg < 14f -> ScreeningState.PASS; maxTiltDeg < 30f -> ScreeningState.WARN; else -> ScreeningState.FAIL }),
-        ScreeningItem("最大单髋 |q|", if (fresh) "%.3f".format(maxAbsHip) else "--", "rad · <0.78 / 0.80",
-            when { !fresh -> ScreeningState.WAIT; maxAbsHip < 0.78f -> ScreeningState.PASS; maxAbsHip < 0.80f -> ScreeningState.WARN; else -> ScreeningState.FAIL }),
-        ScreeningItem("同侧髋差 Diff", if (fresh) "%+.2f/%+.2f".format(leftDiff, rightDiff) else "--", "(-1.14,+1.04)",
-            when { !fresh -> ScreeningState.WAIT; leftDiff < -1.16f || leftDiff > 1.06f || rightDiff < -1.16f || rightDiff > 1.06f -> ScreeningState.FAIL; leftDiff <= -1.14f || leftDiff >= 1.04f || rightDiff <= -1.14f || rightDiff >= 1.04f -> ScreeningState.WARN; else -> ScreeningState.PASS }),
+        ScreeningItem("机身倾角 |R/P|", if (fresh) "%.1f°".format(maxTiltDeg) else "--°", if (stage0Screening) "Stage-0 ≤35°" else "R1 <14° / CAP 30°",
+            when { !fresh -> ScreeningState.WAIT; maxTiltDeg < (if (stage0Screening) 25f else 14f) -> ScreeningState.PASS; maxTiltDeg < (if (stage0Screening) 35f else 30f) -> ScreeningState.WARN; else -> ScreeningState.FAIL }),
+        ScreeningItem("最大单髋 |q|", if (fresh) "%.3f".format(maxAbsHip) else "--", "rad · <%.2f".format(Locale.ROOT, hipFailLim),
+            when { !fresh -> ScreeningState.WAIT; maxAbsHip < hipWarnLim -> ScreeningState.PASS; maxAbsHip < hipFailLim -> ScreeningState.WARN; else -> ScreeningState.FAIL }),
+        ScreeningItem("同侧髋差 Diff", if (fresh) "%+.2f/%+.2f".format(leftDiff, rightDiff) else "--", "(%.2f,+1.06)".format(Locale.ROOT, diffMinLim),
+            when { !fresh -> ScreeningState.WAIT; leftDiff <= diffMinLim || leftDiff >= 1.06f || rightDiff <= diffMinLim || rightDiff >= 1.06f -> ScreeningState.FAIL; leftDiff <= diffWarnMin || leftDiff >= 1.04f || rightDiff <= diffWarnMin || rightDiff >= 1.04f -> ScreeningState.WARN; else -> ScreeningState.PASS }),
         ScreeningItem("左右对称 |L-R|", if (fresh) "%.3f".format(lrSym) else "--", "rad · PASS <0.08",
             when { !fresh -> ScreeningState.WAIT; lrSym < 0.08f -> ScreeningState.PASS; else -> ScreeningState.WARN }),
         ScreeningItem("电机最高温 Temp", if (fresh) "${t.maxMotorTempC} °C" else "-- °C", "PASS <50°C",

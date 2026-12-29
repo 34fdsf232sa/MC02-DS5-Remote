@@ -35,6 +35,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.semantics.Role
@@ -48,12 +49,15 @@ import com.mc02.balance.protocol.BridgeProtocol
 import com.mc02.balance.protocol.GroundSafeProfile
 import com.mc02.balance.transport.LinkMode
 import com.mc02.balance.ui.theme.Mc02Dimens
+import com.mc02.balance.ui.theme.Mc02ShapeTokens
 import com.mc02.balance.ui.theme.Mc02TextStyles
 import com.mc02.balance.ui.theme.Mc02Theme
 import com.mc02.balance.viewmodel.BalanceUiState
 import com.mc02.balance.viewmodel.BalanceViewModel
 import com.mc02.balance.viewmodel.GuideCalTab
 import com.mc02.balance.viewmodel.NavUiState
+import com.mc02.balance.viewmodel.Stage0PoseClass
+import com.mc02.balance.viewmodel.Stage0PoseEvaluation
 import com.mc02.balance.viewmodel.evaluateProfileLaunchReadiness
 import kotlinx.coroutines.delay
 import java.util.Locale
@@ -120,12 +124,13 @@ fun StandupGuideDialog(
         state.leftLegPose.valid &&
         state.rightLegPose.valid
 
-    val readiness = remember(profile, state.linkConnected, state.hasFreshTelemetry, t) {
+    val readiness = remember(profile, state.linkConnected, state.hasFreshTelemetry, t, state.preCrouchCfg.enabledOverride) {
         evaluateProfileLaunchReadiness(
             profile = profile,
             linkConnected = state.linkConnected,
             fresh = state.hasFreshTelemetry,
-            t = t
+            t = t,
+            stage0EnabledOverride = state.preCrouchCfg.enabledOverride
         )
     }
 
@@ -428,6 +433,12 @@ fun StandupGuideDialog(
                             onSelect = { viewModel.setSafeProfile(it.index) }
                         )
 
+                        // Prominent 3-state Stage-0 Auto-PreCrouch pose status + battery pre-check
+                        Stage0PoseStatusBanner(
+                            poseEval = readiness.poseEval,
+                            batteryVoltageV = state.liveBatteryVoltageV
+                        )
+
                         Text(
                             text = readiness.summary,
                             color = if (readiness.canAttemptLaunch) p.mintInk else p.amberInk,
@@ -551,7 +562,8 @@ fun StandupGuideDialog(
                 }
 
                 else -> {
-                    val runSec = profile.durationMs / 1000
+                    val runSec = nav.launchDurationSec
+                    val stage0Effective = state.preCrouchCfg.isEffectiveEnabled(profile)
                     Column(
                         modifier = Modifier
                             .weight(1f)
@@ -559,11 +571,11 @@ fun StandupGuideDialog(
                             .background(p.surface)
                             .verticalScroll(rememberScrollState())
                             .padding(horizontal = 20.dp, vertical = 20.dp),
-                        verticalArrangement = Arrangement.spacedBy(18.dp)
+                        verticalArrangement = Arrangement.spacedBy(16.dp)
                     ) {
                         Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
                             Text(
-                                text = "03 · 选择档位并独立启动",
+                                text = "03 · 自动进蹲姿与独立启动",
                                 color = p.ink,
                                 style = Mc02TextStyles.titleModule.copy(
                                     fontSize = 20.sp,
@@ -572,17 +584,25 @@ fun StandupGuideDialog(
                                 )
                             )
                             Text(
-                                text = if (profile.stage0Enabled) {
-                                    "当前 ${profile.code.uppercase()} ${profile.shortLabel}（${profile.routeShortLabel} · H%.1f/W%.2f Nm · 入口≤35° 自动预蹲）。长按 1.2s 直接下发，由车端作最终护栏核验。".format(
+                                text = if (stage0Effective) {
+                                    "当前 ${profile.code.uppercase()} ${profile.shortLabel}（${profile.routeShortLabel} · H%.1f/W%.2f Nm · 平地自动进蹲 |q|<1.30 / 差角>-1.28 / ≤35°）。长按 1.2s 直接下发，由车端作最终护栏核验。".format(
                                         Locale.ROOT, profile.hipCapNm, profile.wheelCapNm
                                     )
                                 } else {
-                                    "当前 ${profile.code.uppercase()} ${profile.shortLabel}（35% 探针 · 无自动预蹲 · 须≤15°）。长按 1.2s 直接下发。"
+                                    "当前 ${profile.code.uppercase()} ${profile.shortLabel}（Stage-0 关闭 · 严格限位 |q|<0.80 / 差角>-1.16 / ≤%.0f°）。长按 1.2s 直接下发。".format(
+                                        Locale.ROOT, profile.startTiltDeg
+                                    )
                                 },
                                 color = p.ink2,
                                 style = Mc02TextStyles.bodyUi
                             )
                         }
+
+                        // Prominent 3-state Stage-0 live pose status + battery pre-check
+                        Stage0PoseStatusBanner(
+                            poseEval = readiness.poseEval,
+                            batteryVoltageV = state.liveBatteryVoltageV
+                        )
 
                         ProfileSelectorMatrix(
                             selected = profile,
@@ -590,6 +610,51 @@ fun StandupGuideDialog(
                             enabled = !state.linkConnected || state.isDisarmedForFloorZero,
                             onSelect = { viewModel.setSafeProfile(it.index) }
                         )
+
+                        // Launch duration presets (6s / 8s / 10s) right alongside P0..P5 and 0x0D/0x0C
+                        LaunchDurationPresetRow(
+                            selectedSec = runSec,
+                            onSelectSec = viewModel::selectLaunchDurationSec
+                        )
+
+                        // Compact 0x1A Stage-0 quick toggle & status strip
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clip(Mc02ShapeTokens.KeyChipShape)
+                                .background(p.surfaceRaised, Mc02ShapeTokens.KeyChipShape)
+                                .border(hairline, p.matrixLine, Mc02ShapeTokens.KeyChipShape)
+                                .padding(horizontal = 12.dp, vertical = 9.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                                Text("Stage-0 自动进蹲 [0x1A]", color = p.ink, style = Mc02TextStyles.microLabel)
+                                Text(
+                                    text = state.preCrouchCfg.statusMessage,
+                                    color = if (state.preCrouchCfg.supported == true) p.spotText else p.ink2,
+                                    style = Mc02TextStyles.codeTag
+                                )
+                            }
+                            SecondaryKey(
+                                text = "查询",
+                                enabled = state.linkConnected,
+                                onClick = viewModel::queryPreCrouchConfig,
+                                minHeight = 34.dp
+                            )
+                            if (state.preCrouchCfg.supported != false) {
+                                SecondaryKey(
+                                    text = if (stage0Effective) "关闭" else "开启",
+                                    accent = if (stage0Effective) p.amber else p.spot,
+                                    enabled = state.linkConnected && state.isDisarmedForFloorZero,
+                                    onClick = {
+                                        if (stage0Effective) viewModel.disablePreCrouch()
+                                        else viewModel.enablePreCrouch()
+                                    },
+                                    minHeight = 34.dp
+                                )
+                            }
+                        }
 
                         if (state.activeSafeProfileAck.isNotBlank()) {
                             Text(
@@ -609,12 +674,12 @@ fun StandupGuideDialog(
                         Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
                             HoldToConfirmKey(
                                 text = "起身运行 ${runSec} 秒 · ${profile.code.uppercase()}",
-                                sublabel = "长按 1.2s · 0x0D · 车端实时核验后执行",
+                                sublabel = "长按 1.2s · 0x0D · ${if (stage0Effective) "平地自动进蹲 -> RL" else "严格限位直起"}",
                                 durationMs = 1200,
-                                fillColor = p.amber,
-                                fillInkColor = Color.Black,
+                                fillColor = p.spot,
+                                fillInkColor = p.spotInk,
                                 enabled = state.linkConnected,
-                                onConfirm = { viewModel.startTetheredTimedRun(profile.durationMs) },
+                                onConfirm = { viewModel.startTetheredTimedRun(runSec * 1000) },
                                 modifier = Modifier.fillMaxWidth()
                             )
 
@@ -767,7 +832,7 @@ fun ProfileSelectorMatrix(
             }
         }
         val capLine = if (selected.stage0Enabled) {
-            "%s · %s · H%.1f/W%.2f Nm · 入口≤35° Stage-0 · 交接%.0f°/%.0f°".format(
+            "%s · %s · H%.1f/W%.2f Nm · 平地 Stage-0 (|q|<1.30/差角>-1.28/≤35°) · 交接%.0f°/%.0f°".format(
                 Locale.ROOT,
                 selected.nameTag,
                 selected.routeShortLabel,
@@ -777,7 +842,7 @@ fun ProfileSelectorMatrix(
                 selected.runTiltDeg
             )
         } else {
-            "%s · %s · %d%% · H%.1f/W%.1f Nm · 无 Stage-0 · 入口≤%.0f°".format(
+            "%s · %s · %d%% · H%.1f/W%.1f Nm · 无 Stage-0 (|q|<0.80/差角>-1.16/≤%.0f°)".format(
                 Locale.ROOT,
                 selected.nameTag,
                 selected.routeShortLabel,
@@ -792,5 +857,138 @@ fun ProfileSelectorMatrix(
             color = p.ink3,
             style = Mc02TextStyles.codeTag
         )
+    }
+}
+
+private data class Stage0BannerColors(
+    val accent: Color,
+    val badgeFill: Color,
+    val badgeInk: Color,
+    val bg: Color,
+    val borderColor: Color
+)
+
+/**
+ * Shared 3-state Stage-0 Auto-PreCrouch pose badge + optional low-voltage pre-launch warning.
+ * Used in Strategy Tab 05 (OLED card) and StandupGuide Step 02/03.
+ */
+@Composable
+fun Stage0PoseStatusBanner(
+    poseEval: Stage0PoseEvaluation,
+    batteryVoltageV: Float?,
+    onOledSurface: Boolean = false,
+    modifier: Modifier = Modifier
+) {
+    val p = Mc02Theme.palette
+    val colors = when (poseEval.poseClass) {
+        Stage0PoseClass.CROUCH_DIRECT_RL, Stage0PoseClass.FLAT_STAGE0_READY -> Stage0BannerColors(
+            accent = p.spot,
+            badgeFill = p.spot,
+            badgeInk = p.spotInk,
+            bg = if (onOledSurface) Color(0xFF0A1A13) else p.passSurface,
+            borderColor = p.spot.copy(alpha = 0.72f)
+        )
+        Stage0PoseClass.OUT_OF_BOUNDS -> Stage0BannerColors(
+            accent = p.danger,
+            badgeFill = p.danger,
+            badgeInk = Color.White,
+            bg = if (onOledSurface) Color(0xFF240B10) else p.faultSurface,
+            borderColor = p.danger
+        )
+        Stage0PoseClass.WAITING -> Stage0BannerColors(
+            accent = if (onOledSurface) Color(0xFF626C7E) else p.ink3,
+            badgeFill = if (onOledSurface) Color(0xFF282C36) else p.surfaceRaised,
+            badgeInk = if (onOledSurface) Color(0xFFD0D7E2) else p.ink2,
+            bg = if (onOledSurface) Color(0xFF101319) else p.surfaceRaised,
+            borderColor = if (onOledSurface) Color(0xFF2A2F3A) else p.matrixLine
+        )
+    }
+    val (accent, badgeFill, badgeInk, bg, borderColor) = colors
+    val titleInk = if (onOledSurface) Color(0xFFF5F7FA) else p.ink
+    val detailInk = when {
+        poseEval.poseClass == Stage0PoseClass.OUT_OF_BOUNDS -> p.danger
+        onOledSurface -> Color(0xFF9CA6B8)
+        else -> p.ink2
+    }
+    val lowBattery = batteryVoltageV != null && batteryVoltageV < BridgeProtocol.PRELAUNCH_RECOMMENDED_BATTERY_V
+
+    Column(
+        modifier = modifier
+            .fillMaxWidth()
+            .clip(Mc02ShapeTokens.KeyChipShape)
+            .background(bg, Mc02ShapeTokens.KeyChipShape)
+            .border(1.dp, borderColor, Mc02ShapeTokens.KeyChipShape)
+            .padding(horizontal = 12.dp, vertical = 10.dp),
+        verticalArrangement = Arrangement.spacedBy(6.dp)
+    ) {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.SpaceBetween
+        ) {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(7.dp),
+                modifier = Modifier.weight(1f)
+            ) {
+                OrbitCircleAnchor(size = 7.dp, color = accent)
+                Text(
+                    text = poseEval.headline,
+                    color = titleInk,
+                    style = Mc02TextStyles.labelUi.copy(fontWeight = FontWeight.Bold)
+                )
+            }
+            StatusBlock(
+                text = poseEval.badgeShort,
+                fillColor = badgeFill,
+                textColor = badgeInk,
+                showDot = false
+            )
+        }
+        Text(
+            text = poseEval.detail,
+            color = detailInk,
+            style = Mc02TextStyles.codeTag
+        )
+        if (lowBattery && batteryVoltageV != null) {
+            Text(
+                text = "⚠ 电池电压 %.2f V 偏低（建议 ≥23.0 V 起立，防止峰值压降掉电）".format(Locale.ROOT, batteryVoltageV),
+                color = p.amber,
+                style = Mc02TextStyles.codeTag
+            )
+        }
+    }
+}
+
+/**
+ * Shared 6s / 8s / 10s timed-run duration selector placed right alongside P0..P5 and 0x0D launch controls.
+ */
+@Composable
+fun LaunchDurationPresetRow(
+    selectedSec: Int,
+    onSelectSec: (Int) -> Unit,
+    onOledSurface: Boolean = false,
+    modifier: Modifier = Modifier
+) {
+    val p = Mc02Theme.palette
+    Row(
+        modifier = modifier.fillMaxWidth(),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(6.dp)
+    ) {
+        Text(
+            text = "定时时长",
+            color = if (onOledSurface) Color(0xFF9CA6B8) else p.ink2,
+            style = Mc02TextStyles.microLabel
+        )
+        listOf(6, 8, 10).forEach { sec ->
+            SegmentedKeyChip(
+                label = "${sec}s",
+                selected = selectedSec == sec,
+                onClick = { onSelectSec(sec) },
+                minHeight = 36.dp,
+                modifier = Modifier.weight(1f)
+            )
+        }
     }
 }

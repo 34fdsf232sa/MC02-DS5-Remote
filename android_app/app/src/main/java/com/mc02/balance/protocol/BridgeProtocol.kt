@@ -85,6 +85,7 @@ object BridgeProtocol {
     const val STAND_PREFLIGHT_V1_P2 = 0x5102
     const val ACT_SET_SAFE_PROFILE = 0x18
     const val ACT_SET_BUZZER_CFG = 0x19
+    const val ACT_SET_PRECROUCH_CFG = 0x1A
     const val ACT_BENCH_SWEEP = 0x1E
     const val ACT_SET_HIP_COMP = 0x1F
 
@@ -93,9 +94,38 @@ object BridgeProtocol {
     const val BUZZER_OP_MUTE = 2
     const val BUZZER_OP_TEST = 3
 
-    // Wave 2 Stage-0 Auto-PreCrouch entry gate (tilt <= 35 deg)
+    // 0x1A Stage-0 Auto-PreCrouch runtime options
+    const val PRECROUCH_OP_QUERY = 0
+    const val PRECROUCH_OP_DISABLE = 1
+    const val PRECROUCH_OP_ENABLE = 2
+    const val PRECROUCH_RAMP_MS_MIN = 500
+    const val PRECROUCH_RAMP_MS_MAX = 2500
+    const val PRECROUCH_RAMP_MS_DEFAULT = 1000
+    const val PRECROUCH_MAX_TAU_CNM_MIN = 600
+    const val PRECROUCH_MAX_TAU_CNM_MAX = 1800
+    const val PRECROUCH_MAX_TAU_CNM_DEFAULT = 1200
+    const val PRECROUCH_FF_PCT_MIN = 0
+    const val PRECROUCH_FF_PCT_MAX = 100
+    const val PRECROUCH_FF_PCT_DEFAULT = 35
+    const val PRECROUCH_TIMEOUT_MS_MIN = 1500
+    const val PRECROUCH_TIMEOUT_MS_MAX = 4000
+    const val PRECROUCH_TIMEOUT_MS_DEFAULT = 2500
+    const val PRECROUCH_UNSUPPORTED_FALLBACK = "固件默认随档位自动启用（P0/P2–P5 开启，P1 关闭）"
+
+    // Wave 2 Stage-0 flat-floor entry limits (proven in Run 1 20261229-124228; no rear prop required)
     const val STAGE0_ENTRY_MIN_UP_Z = 0.819f
     const val STAGE0_ENTRY_MAX_TILT_DEG = 35.0f
+    const val STAGE0_ENTRY_MAX_ABS_HIP_RAD = 1.30f
+    const val STAGE0_ENTRY_PAIR_DIFF_MIN_RAD = -1.28f
+    const val STAGE0_ENTRY_PAIR_DIFF_MAX_RAD = 1.06f
+
+    // Strict RL / P1 / Stage-0-OFF hip entry limits
+    const val RL_STRICT_MAX_ABS_HIP_RAD = 0.80f
+    const val RL_STRICT_PAIR_DIFF_MIN_RAD = -1.16f
+    const val RL_STRICT_PAIR_DIFF_MAX_RAD = 1.06f
+
+    // Recommended pre-launch battery threshold (Run 1 sagged 22.70 V -> 19.26 V at 295.5 W / 15.34 A)
+    const val PRELAUNCH_RECOMMENDED_BATTERY_V = 23.0f
 
     // Firmware & CAN bus isolation sync metadata (MC02-Infantry feat/rl-v6.3-deploy Wave 2)
     const val FIRMWARE_SYNC_TAG = "v6.3 Wave 2 · Stage-0 · v3b best"
@@ -103,9 +133,9 @@ object BridgeProtocol {
     const val BUS_FDCAN2_SUMMARY = "FDCAN2 · 2×M3508 (0x202/0x204) + M2006 ID5 (0x205/0x1FF)"
 
     val WAVE2_OPERATING_NOTICES: List<Pair<String, String>> = listOf(
-        "01 平地免垫启动" to "P2/P3/P4/P5 已启用 Stage-0 自动预蹲（入口倾角 ≤35° / up_z≥0.819，无需车尾垫块或手扶收腿）；仅需四髋在硬限位内（|q|<0.80 rad，前后差 -1.16..+1.06 rad）并置于高摩擦防滑橡胶垫（μ≥0.8），切勿在光滑瓷砖直接起身。",
-        "02 零位与 IMU 标定" to "0x14 垂直小腿标定已自动写入 Flash Sector 7 掉电保存，仅拆装腿部或零位漂移时重标；换场地或姿态异常时执行 0x03 静置标定，并核对静态符号（+X 压头 pitch>0 且 up_x<0，+X 推轮 dq_wheel>0）。",
-        "03 档位递进顺序" to "首次上垫建议按 P0（零力矩自检）→ P3（标准 15.5/3.8 Nm，25°/40°）→ P4（全功率 18.0/4.16 Nm，30°/45°）递进；P5 为 LQR→RL 备选路线；P1 为 35% 探针档（无自动预蹲，需 ≤15°）。",
+        "01 平地自动进蹲（Run 1 已实车验证）" to "P0/P2/P3/P4/P5 默认启用 Stage-0 自动进蹲姿：平地/小腿垂直姿无需垫尾、无需手扶折腿，满足 |q|<1.30 rad、前后髋差 (-1.28,+1.06) rad、倾角 ≤35° (up_z≥0.819) 即可直接起立，固件自动收拢至安全窗口后无缝交接 RL；请置于高摩擦防滑橡胶垫（μ≥0.8），切勿在光滑瓷砖起立。",
+        "02 电池电压与零位标定" to "起立前建议检查电池电压 ≥23.0 V（Run 1 实测 22.70 V 峰值 295.5 W / 15.34 A 下压降至 19.26 V）；0x14 小腿垂直标定已自动落盘 Flash Sector 7 掉电保留，换场地或姿态异常时执行 0x03 IMU 静置校准并核对方向符号。",
+        "03 档位递进与时长预设" to "首次上垫建议按 P0（零力矩自检）→ P2/P3（标准起立）→ P4（全功率）递进，可选 6s / 8s / 10s 定时运行；P5 为 LQR→RL 备选路线；P1 探针档（或通过 0x1A 关闭 Stage-0）保持严格 |q|<0.80 rad、髋差 (-1.16,+1.06) 与倾角 ≤15°。",
         "04 RF 补偿与温升护栏" to "固件内置 RF 解耦补偿（180/115/370/2800）与 LF↔RF 双侧同步（MOS≥58°C 或转子≥68°C 停同步，MOS≥65°C 或转子≥75°C 硬停机）；连续测试留意温度，勿下压 LF 限幅，在线健康髋严禁发 0x15 清错。",
         "05 急停优先" to "任意阶段红色急停（0x01）或松开 L1 立即卸力；故障锁存后先卸力复位再启动。"
     )
@@ -336,6 +366,42 @@ object BridgeProtocol {
         )
     }
 
+    fun encodePreCrouchCfg(
+        seq: Int,
+        op: Int,
+        rampMs: Int = 0,
+        maxTauCNm: Int = 0,
+        ffScalePct: Int = 0,
+        timeoutMs: Int = 0
+    ): ByteArray {
+        require(op in PRECROUCH_OP_QUERY..PRECROUCH_OP_ENABLE) { "PreCrouch op must be 0..2" }
+        if (op == PRECROUCH_OP_QUERY || op == PRECROUCH_OP_DISABLE) {
+            require(rampMs == 0 && maxTauCNm == 0 && ffScalePct == 0 && timeoutMs == 0) {
+                "PreCrouch arg_i16 must all be 0 for op=$op"
+            }
+        } else {
+            require(rampMs == 0 || rampMs in PRECROUCH_RAMP_MS_MIN..PRECROUCH_RAMP_MS_MAX) {
+                "PreCrouch ramp_ms must be 0 or $PRECROUCH_RAMP_MS_MIN..$PRECROUCH_RAMP_MS_MAX"
+            }
+            require(maxTauCNm == 0 || maxTauCNm in PRECROUCH_MAX_TAU_CNM_MIN..PRECROUCH_MAX_TAU_CNM_MAX) {
+                "PreCrouch max_tau_cNm must be 0 or $PRECROUCH_MAX_TAU_CNM_MIN..$PRECROUCH_MAX_TAU_CNM_MAX"
+            }
+            require(ffScalePct in PRECROUCH_FF_PCT_MIN..PRECROUCH_FF_PCT_MAX) {
+                "PreCrouch ff_scale_pct must be $PRECROUCH_FF_PCT_MIN..$PRECROUCH_FF_PCT_MAX"
+            }
+            require(timeoutMs == 0 || timeoutMs in PRECROUCH_TIMEOUT_MS_MIN..PRECROUCH_TIMEOUT_MS_MAX) {
+                "PreCrouch timeout_ms must be 0 or $PRECROUCH_TIMEOUT_MS_MIN..$PRECROUCH_TIMEOUT_MS_MAX"
+            }
+        }
+        return encodeAppCommand(
+            seq = seq,
+            cmdId = ACT_SET_PRECROUCH_CFG,
+            argU8 = op,
+            argI16 = intArrayOf(rampMs, maxTauCNm, ffScalePct, timeoutMs),
+            argF32 = FloatArray(3)
+        )
+    }
+
     fun encodePicoGetVersion(seq: Int): ByteArray =
         encodeAction(seq, ACT_PICO_GET_VERSION, 0)
 
@@ -533,6 +599,12 @@ object BridgeProtocol {
                 ACK_ERR_INVALID_ARG -> "轮询租约参数越界（mask 0..15, duration 1..30000ms, interval 8..1000ms）"
                 else -> ackStatusMessage(status, detailU32)
             }
+            ACT_SET_PRECROUCH_CFG -> when (status) {
+                ACK_ERR_UNSUPPORTED -> PRECROUCH_UNSUPPORTED_FALLBACK
+                ACK_ERR_ARMED -> "底盘未完全失能或忙，请先锁定后再修改 Stage-0 配置"
+                ACK_ERR_INVALID_ARG -> "Stage-0 参数越界（ramp 500..2500ms, tau 600..1800cNm, ff 0..100%, timeout 1500..4000ms）"
+                else -> ackStatusMessage(status, detailU32)
+            }
             else -> ackStatusMessage(status, detailU32)
         }
         return when (cmdId) {
@@ -578,6 +650,24 @@ object BridgeProtocol {
                 "蜂鸣器：${if (muted) "已静音" else "已开启"}${if (playing) " · 播放中" else ""} · tone=$tone · tier=$tier"
             } else {
                 "蜂鸣器配置已更新"
+            }
+            ACT_SET_PRECROUCH_CFG -> if (resultI16.size >= 4) {
+                val enabled = (reservedU32 and 1L) != 0L
+                val rampMs = resultI16[0]
+                val maxTauNm = resultI16[1] / 100f
+                val ffPct = resultI16[2]
+                val timeoutMs = resultI16[3]
+                "Stage-0 %s (cfg=v%d) · ramp=%dms · max=%.1fNm · ff=%d%% · timeout=%dms".format(
+                    java.util.Locale.ROOT,
+                    if (enabled) "已启用" else "已关闭",
+                    detailU32,
+                    rampMs,
+                    maxTauNm,
+                    ffPct,
+                    timeoutMs
+                )
+            } else {
+                "Stage-0 配置已更新 (cfg=v$detailU32)"
             }
             ACT_PICO_GET_VERSION -> if (resultI16.size >= 4) {
                 val hashHex = detailU32.toString(16).uppercase().padStart(8, '0')
@@ -635,6 +725,7 @@ object BridgeProtocol {
         ACT_STAND_PREFLIGHT -> "P2 只读起身预检"
         ACT_SET_SAFE_PROFILE -> "切换安全档位 [0x18]"
         ACT_SET_BUZZER_CFG -> "蜂鸣器故障提示音配置 [0x19]"
+        ACT_SET_PRECROUCH_CFG -> "Stage-0 自动进蹲姿配置 [0x1A]"
         ACT_BENCH_SWEEP -> "台架单髋扫频 [0x1E]"
         ACT_SET_HIP_COMP -> "四髋解耦补偿 [0x1F]"
         ACT_PICO_GET_VERSION -> "查询 Pico 2 W 版本 [0x25]"

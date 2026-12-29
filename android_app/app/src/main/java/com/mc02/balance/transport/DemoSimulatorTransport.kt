@@ -101,6 +101,16 @@ class DemoSimulatorTransport(
     private var buzzerMuted: Boolean = false
     @Volatile
     private var buzzerLastTone: Int = 0
+    @Volatile
+    private var preCrouchEnabled: Boolean = true
+    @Volatile
+    private var preCrouchRampMs: Int = BridgeProtocol.PRECROUCH_RAMP_MS_DEFAULT
+    @Volatile
+    private var preCrouchMaxTauCNm: Int = BridgeProtocol.PRECROUCH_MAX_TAU_CNM_DEFAULT
+    @Volatile
+    private var preCrouchFfScalePct: Int = BridgeProtocol.PRECROUCH_FF_PCT_DEFAULT
+    @Volatile
+    private var preCrouchTimeoutMs: Int = BridgeProtocol.PRECROUCH_TIMEOUT_MS_DEFAULT
     private val cliRxAccum = StringBuilder()
     private var cliTxSeq: Int = 0
 
@@ -789,6 +799,7 @@ class DemoSimulatorTransport(
                 standupMode = prof.standupMode.id
                 fullModel = prof.standupMode.isFullVehicle
                 torqueScale = prof.torqueScalePct / 100f
+                preCrouchEnabled = prof.stage0Enabled
                 configVersion++
                 // Raw profile limits (not multiplied by torque_scale) and tilt cdeg via acos(min_up_z)
                 val (hipCnm, wheelCnm, startCdeg, runCdeg) = when (argU8) {
@@ -838,6 +849,53 @@ class DemoSimulatorTransport(
                     resultI16 = intArrayOf(if (buzzerMuted) 1 else 0, 0, buzzerLastTone, 1),
                     detailU32 = 0L,
                     reservedU32 = 0L
+                )
+            }
+            BridgeProtocol.ACT_SET_PRECROUCH_CFG -> {
+                val f32Zero = (14..25).all { raw[it].toInt() == 0 }
+                if (argU8 !in BridgeProtocol.PRECROUCH_OP_QUERY..BridgeProtocol.PRECROUCH_OP_ENABLE || !f32Zero) {
+                    return AckFrame(seq, cmdId, BridgeProtocol.ACK_ERR_INVALID_ARG, IntArray(4), 0L)
+                }
+                if (argU8 == BridgeProtocol.PRECROUCH_OP_QUERY || argU8 == BridgeProtocol.PRECROUCH_OP_DISABLE) {
+                    val i16Zero = (6..13).all { raw[it].toInt() == 0 }
+                    if (!i16Zero) {
+                        return AckFrame(seq, cmdId, BridgeProtocol.ACK_ERR_INVALID_ARG, IntArray(4), 0L)
+                    }
+                }
+                if (argU8 != BridgeProtocol.PRECROUCH_OP_QUERY &&
+                    (armed || recoveryActive || timedRunEndMs > System.currentTimeMillis())
+                ) {
+                    return AckFrame(seq, cmdId, BridgeProtocol.ACK_ERR_ARMED, IntArray(4), 0L)
+                }
+                if (argU8 == BridgeProtocol.PRECROUCH_OP_DISABLE) {
+                    preCrouchEnabled = false
+                    configVersion++
+                } else if (argU8 == BridgeProtocol.PRECROUCH_OP_ENABLE) {
+                    val reqRamp = argI16[0]
+                    val reqTau = argI16[1]
+                    val reqFf = argI16[2]
+                    val reqTimeout = argI16[3]
+                    val rampValid = reqRamp == 0 || reqRamp in BridgeProtocol.PRECROUCH_RAMP_MS_MIN..BridgeProtocol.PRECROUCH_RAMP_MS_MAX
+                    val tauValid = reqTau == 0 || reqTau in BridgeProtocol.PRECROUCH_MAX_TAU_CNM_MIN..BridgeProtocol.PRECROUCH_MAX_TAU_CNM_MAX
+                    val ffValid = reqFf in BridgeProtocol.PRECROUCH_FF_PCT_MIN..BridgeProtocol.PRECROUCH_FF_PCT_MAX
+                    val timeoutValid = reqTimeout == 0 || reqTimeout in BridgeProtocol.PRECROUCH_TIMEOUT_MS_MIN..BridgeProtocol.PRECROUCH_TIMEOUT_MS_MAX
+                    if (!rampValid || !tauValid || !ffValid || !timeoutValid) {
+                        return AckFrame(seq, cmdId, BridgeProtocol.ACK_ERR_INVALID_ARG, IntArray(4), 0L)
+                    }
+                    if (reqRamp != 0) preCrouchRampMs = reqRamp
+                    if (reqTau != 0) preCrouchMaxTauCNm = reqTau
+                    if (reqFf != 0) preCrouchFfScalePct = reqFf
+                    if (reqTimeout != 0) preCrouchTimeoutMs = reqTimeout
+                    preCrouchEnabled = true
+                    configVersion++
+                }
+                AckFrame(
+                    seq = seq,
+                    cmdId = cmdId,
+                    status = BridgeProtocol.ACK_OK,
+                    resultI16 = intArrayOf(preCrouchRampMs, preCrouchMaxTauCNm, preCrouchFfScalePct, preCrouchTimeoutMs),
+                    detailU32 = configVersion,
+                    reservedU32 = if (preCrouchEnabled) 1L else 0L
                 )
             }
             BridgeProtocol.ACT_SET_HIP_COMP -> {

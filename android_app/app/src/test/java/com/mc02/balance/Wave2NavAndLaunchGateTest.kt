@@ -12,7 +12,10 @@ import com.mc02.balance.viewmodel.BalanceUiState
 import com.mc02.balance.viewmodel.DisplayThrottleGate
 import com.mc02.balance.viewmodel.GuideCalTab
 import com.mc02.balance.viewmodel.NavUiState
+import com.mc02.balance.viewmodel.PreCrouchConfigState
 import com.mc02.balance.viewmodel.RlSubSheet
+import com.mc02.balance.viewmodel.Stage0PoseClass
+import com.mc02.balance.viewmodel.classifyStage0Pose
 import com.mc02.balance.viewmodel.evaluateProfileLaunchReadiness
 import com.mc02.balance.viewmodel.toTopBarUiState
 import org.junit.Assert.assertArrayEquals
@@ -143,14 +146,75 @@ class Wave2NavAndLaunchGateTest {
         )
         assertFalse(tooTilted.canAttemptLaunch)
 
-        // Hard hip angle limit |q| >= 0.80 rad rejected on all profiles (e.g., vertical-shin pose +1.188)
-        val verticalPose = evaluateProfileLaunchReadiness(
+        // Run 1 hardware-proven flat-floor pose ([-0.367, +0.812, -0.269, +0.914], no rear prop)
+        // and vertical-shin pose ([+0.724, +1.188, +0.724, +1.189]) MUST PASS Stage-0 profiles (|q|<1.30, pair>-1.28)
+        val run1FlatFloor = healthyTelemetry(
+            upZ = 0.998f,
+            qHip = floatArrayOf(-0.367f, 0.812f, -0.269f, 0.914f)
+        )
+        val run1Ready = evaluateProfileLaunchReadiness(
+            GroundSafeProfile.P3_STAND8_STD, linkConnected = true, fresh = true, t = run1FlatFloor
+        )
+        assertTrue("Run 1 flat-floor pose must pass Stage-0: ${run1Ready.summary}", run1Ready.canAttemptLaunch)
+        assertEquals(Stage0PoseClass.FLAT_STAGE0_READY, run1Ready.poseEval.poseClass)
+
+        val verticalShin = healthyTelemetry(
+            upZ = 0.998f,
+            qHip = floatArrayOf(0.724f, 1.188f, 0.724f, 1.189f)
+        )
+        val vertReady = evaluateProfileLaunchReadiness(
+            GroundSafeProfile.P2_STAND6_SAFE, linkConnected = true, fresh = true, t = verticalShin
+        )
+        assertTrue("Vertical-shin pose must pass Stage-0 flat-floor gate: ${vertReady.summary}", vertReady.canAttemptLaunch)
+        assertEquals(Stage0PoseClass.FLAT_STAGE0_READY, vertReady.poseEval.poseClass)
+
+        // P1 (Stage-0 OFF) or Stage-0 explicitly disabled via 0x1A MUST reject Run 1 flat-floor pose (|q| >= 0.80)
+        val p1Run1 = evaluateProfileLaunchReadiness(
+            GroundSafeProfile.P1_PROBE6, linkConnected = true, fresh = true, t = run1FlatFloor
+        )
+        assertFalse("P1 must enforce strict |q|<0.80", p1Run1.canAttemptLaunch)
+        assertEquals(Stage0PoseClass.OUT_OF_BOUNDS, p1Run1.poseEval.poseClass)
+
+        val p2DisabledRun1 = evaluateProfileLaunchReadiness(
+            GroundSafeProfile.P2_STAND6_SAFE,
+            linkConnected = true,
+            fresh = true,
+            t = run1FlatFloor,
+            stage0EnabledOverride = false
+        )
+        assertFalse("Stage-0 explicitly disabled via 0x1A must enforce strict |q|<0.80", p2DisabledRun1.canAttemptLaunch)
+        assertEquals(Stage0PoseClass.OUT_OF_BOUNDS, p2DisabledRun1.poseEval.poseClass)
+
+        // Stage-0 hard limits: |q| >= 1.30 or pair_diff <= -1.28 MUST be rejected with exact axis reported
+        val over130 = evaluateProfileLaunchReadiness(
             GroundSafeProfile.P3_STAND8_STD,
             linkConnected = true,
             fresh = true,
-            t = healthyTelemetry(qHip = floatArrayOf(0.724f, 1.188f, 0.724f, 1.189f))
+            t = healthyTelemetry(qHip = floatArrayOf(0.10f, 1.31f, 0.10f, 0.50f))
         )
-        assertFalse(verticalPose.canAttemptLaunch)
+        assertFalse(over130.canAttemptLaunch)
+        assertEquals(Stage0PoseClass.OUT_OF_BOUNDS, over130.poseEval.poseClass)
+        assertTrue(over130.poseEval.detail.contains("LR"))
+
+        val overPair128 = evaluateProfileLaunchReadiness(
+            GroundSafeProfile.P3_STAND8_STD,
+            linkConnected = true,
+            fresh = true,
+            t = healthyTelemetry(qHip = floatArrayOf(-0.20f, 1.10f, -0.20f, 0.50f))
+        )
+        assertFalse("pair_diff=-1.30 <= -1.28 must fail Stage-0", overPair128.canAttemptLaunch)
+        assertEquals(Stage0PoseClass.OUT_OF_BOUNDS, overPair128.poseEval.poseClass)
+        assertTrue(overPair128.poseEval.detail.contains("左髋差"))
+
+        // State 1: Symmetric launch crouch skips Stage-0 directly into RL
+        val crouched = classifyStage0Pose(
+            GroundSafeProfile.P2_STAND6_SAFE,
+            linkConnected = true,
+            fresh = true,
+            t = healthyTelemetry(upZ = 0.995f, qHip = floatArrayOf(-0.35f, 0.50f, -0.35f, 0.50f))
+        )
+        assertEquals(Stage0PoseClass.CROUCH_DIRECT_RL, crouched.poseClass)
+        assertTrue(crouched.headline.contains("跳过 Stage-0"))
 
         // Missing wheels or armed or fault blocks launch
         assertFalse(
@@ -207,7 +271,74 @@ class Wave2NavAndLaunchGateTest {
         val imuArmed = requireNotNull(replies.poll(2, TimeUnit.SECONDS))
         assertEquals(BridgeProtocol.ACK_ERR_ARMED, imuArmed.status)
 
-        // Verify all 5 Wave 2 operating notices are present
+        // Verify all 5 Wave 2 operating notices are present and reflect Run 1 flat-floor + >=23 V check
         assertEquals(5, BridgeProtocol.WAVE2_OPERATING_NOTICES.size)
+        val noticeJoined = BridgeProtocol.WAVE2_OPERATING_NOTICES.joinToString("\n") { "${it.first}: ${it.second}" }
+        assertTrue(noticeJoined.contains("1.30"))
+        assertTrue(noticeJoined.contains("-1.28"))
+        assertTrue(noticeJoined.contains("23.0 V"))
+    }
+
+    @Test
+    fun preCrouch0x1AProtocolAndSimulatorEnforceContractAndFallback() {
+        val replies = LinkedBlockingQueue<AckFrame>()
+        val sim = DemoSimulatorTransport(object : TransportListener {
+            override fun onConnectionChanged(connected: Boolean, message: String) = Unit
+            override fun onDownlinkFrame(frame: ParsedDownlinkFrame) {
+                if (frame is AckFrame) replies.add(frame)
+            }
+        })
+
+        // 0x1A op=0 query returns defaults [1000, 1200, 35, 2500] and enabled=1 on P2
+        val qFrame = BridgeProtocol.encodePreCrouchCfg(seq = 30, op = BridgeProtocol.PRECROUCH_OP_QUERY)
+        assertEquals(BridgeProtocol.SIZE_APP_CMD_UP, qFrame.size)
+        assertEquals(BridgeProtocol.ACT_SET_PRECROUCH_CFG, qFrame[4].toInt() and 0xFF)
+        assertEquals(0, qFrame[5].toInt() and 0xFF)
+        assertTrue((6..25).all { qFrame[it].toInt() == 0 })
+        sim.sendCommand(qFrame)
+        val qAck = requireNotNull(replies.poll(2, TimeUnit.SECONDS))
+        assertTrue(qAck.isOk)
+        assertArrayEquals(intArrayOf(1000, 1200, 35, 2500), qAck.resultI16)
+        assertEquals(1L, qAck.reservedU32)
+
+        // 0x1A op=1 disable turns Stage-0 off and bumps config_version
+        sim.sendCommand(BridgeProtocol.encodePreCrouchCfg(seq = 31, op = BridgeProtocol.PRECROUCH_OP_DISABLE))
+        val disAck = requireNotNull(replies.poll(2, TimeUnit.SECONDS))
+        assertTrue(disAck.isOk)
+        assertEquals(0L, disAck.reservedU32)
+        assertTrue(disAck.detailU32 > qAck.detailU32)
+
+        // 0x1A op=2 enable with custom params (0 keeps existing field unchanged)
+        sim.sendCommand(
+            BridgeProtocol.encodePreCrouchCfg(
+                seq = 32,
+                op = BridgeProtocol.PRECROUCH_OP_ENABLE,
+                rampMs = 1200,
+                maxTauCNm = 1400,
+                ffScalePct = 40,
+                timeoutMs = 3000
+            )
+        )
+        val enAck = requireNotNull(replies.poll(2, TimeUnit.SECONDS))
+        assertTrue(enAck.isOk)
+        assertArrayEquals(intArrayOf(1200, 1400, 40, 3000), enAck.resultI16)
+        assertEquals(1L, enAck.reservedU32)
+        assertTrue(enAck.statusMessage.contains("14.0Nm"))
+
+        // Armed rejection on op=1 / op=2
+        sim.sendCommand(BridgeProtocol.encodeAction(seq = 33, cmdId = BridgeProtocol.ACT_ARM_TELEOP, argU8 = 1))
+        requireNotNull(replies.poll(2, TimeUnit.SECONDS))
+        sim.sendCommand(BridgeProtocol.encodePreCrouchCfg(seq = 34, op = BridgeProtocol.PRECROUCH_OP_DISABLE))
+        val armedAck = requireNotNull(replies.poll(2, TimeUnit.SECONDS))
+        assertEquals(BridgeProtocol.ACK_ERR_ARMED, armedAck.status)
+
+        // Unsupported fallback formatting matches exact operator copy
+        val fallbackMsg = BridgeProtocol.formatCommandAckMessage(
+            cmdId = BridgeProtocol.ACT_SET_PRECROUCH_CFG,
+            status = BridgeProtocol.ACK_ERR_UNSUPPORTED
+        )
+        assertEquals(BridgeProtocol.PRECROUCH_UNSUPPORTED_FALLBACK, fallbackMsg)
+        assertTrue(PreCrouchConfigState(supported = false).isEffectiveEnabled(GroundSafeProfile.P2_STAND6_SAFE))
+        assertFalse(PreCrouchConfigState(supported = false).isEffectiveEnabled(GroundSafeProfile.P1_PROBE6))
     }
 }
