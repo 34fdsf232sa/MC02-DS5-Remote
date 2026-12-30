@@ -879,11 +879,11 @@ class E2eUdpWsTest(unittest.TestCase):
                     _, port = await app.start()
                     st, _, body = await _http_get("127.0.0.1", port, "/")
                     self.assertEqual(st, 200)
-                    self.assertIn(b"v4.1.0", body)
+                    self.assertIn(b"v4.2.0", body)
 
                     ws = await _MiniWsClient.connect("127.0.0.1", port)
                     init_msg = await ws.recv_json()
-                    self.assertEqual(init_msg["status"]["version"], "4.1.0")
+                    self.assertEqual(init_msg["status"]["version"], "4.2.0")
                     self.assertEqual(init_msg["stage0_specs"]["launch_duration_presets_s"], [6, 8, 10])
                     self.assertEqual(init_msg["stage0_specs"]["hip_q_limit_rad"], 1.30)
 
@@ -993,7 +993,7 @@ class E2eUdpWsTest(unittest.TestCase):
         self.assertEqual(sim_frames[-1].result_i16, (20, 90, 70, -25))
         self.assertEqual(sim_frames[-1].reserved_u32, 1)
         sim.handle_upstream(proto.encode_set_wheel_tune_cfg(seq=9, op=1))
-        self.assertEqual(sim_frames[-1].result_i16, (15, 100, 65, 50))
+        self.assertEqual(sim_frames[-1].result_i16, (35, 90, 50, 70))
         self.assertEqual(sim_frames[-1].reserved_u32, 0)
 
         # 2. Full UDP/WS E2E with auto_sync_on_connect=True + pre-Run19A 0x18(0xFF) & 0x1B fallbacks
@@ -1006,7 +1006,7 @@ class E2eUdpWsTest(unittest.TestCase):
             loop = asyncio.get_running_loop()
             probe_order = []
             hc_store = {k: list(v) for k, v in proto.HIP_COMP_DEFAULTS.items()}
-            wt_store = [15, 100, 65, 50, 0]
+            wt_store = [35, 90, 50, 70, 0]
             pre_run19a = False
             wt_unsupported = False
 
@@ -1046,7 +1046,7 @@ class E2eUdpWsTest(unittest.TestCase):
                                 ack = proto.AckFrame(seq, cid, proto.ACK_ERR_UNSUPPORTED)
                             else:
                                 if u8 == 1:
-                                    wt_store[:] = [15, 100, 65, 50, 0]
+                                    wt_store[:] = [35, 90, 50, 70, 0]
                                 elif u8 == 2:
                                     g, d, f, p = cmd["arg_i16"]
                                     if g != -1:
@@ -1098,7 +1098,10 @@ class E2eUdpWsTest(unittest.TestCase):
                     self.assertEqual(len(sync_acks), 8)
                     self.assertEqual(app.last_safe_profile["profile_id"], "p4")
                     self.assertEqual(app.last_hip_comp[2]["max_tau_cnm"], 3000)
-                    self.assertEqual(app.last_wheel_tune["fir_alpha_pct"], 65)
+                    self.assertEqual(app.last_wheel_tune["fir_alpha_pct"], 50)
+                    self.assertEqual(app.last_wheel_tune["wheel_gain_pct"], 35)
+                    self.assertEqual(app.last_wheel_tune["dqw_obs_scale_pct"], 90)
+                    self.assertEqual(app.last_wheel_tune["pitch_bias_cdeg"], 70)
 
                     # 0x1F RF update & max_tau > 3000 local reject + 0x1B apply/reset
                     await ws.send_json({"type": "hip_comp", "hip_idx": 2, "kp_scale_pct": 190, "ff_scale_pct": 135, "coulomb_cnm": 260, "max_tau_cnm": 3000})
@@ -1146,6 +1149,196 @@ class E2eUdpWsTest(unittest.TestCase):
                     self.assertTrue(fb1b["graceful_fallback"])
                     self.assertEqual(fb1b["wheel_tune"]["message"], "固件使用内置轮控参数（暂未启用 0x1B 在线调参）")
                     self.assertTrue(launch0d["ok"])
+
+                    await ws.close()
+                finally:
+                    pico_task.cancel()
+                    try:
+                        await pico_task
+                    except asyncio.CancelledError:
+                        pass
+                    pico_sock.close()
+                    await app.stop()
+
+        asyncio.run(_run())
+
+    def test_v420_hip_wrap_0x02_0x07_recovery_and_demo_e2e(self):
+        from mc02_console.demo_sim import DemoSimulator
+
+        # 1. DemoSimulator 0x02 / 0x07 support & guards
+        sim_frames = []
+        sim = DemoSimulator(on_wire_bytes=lambda b: sim_frames.extend(proto.StreamFrameParser().feed(b)))
+        init_offsets = list(sim.hip_offsets_mrad)
+        sim.handle_upstream(proto.encode_ping_sensors(seq=1))
+        self.assertEqual(sim_frames[-1].status, proto.ACK_OK)
+        self.assertEqual(list(sim_frames[-1].result_i16), init_offsets)
+        self.assertEqual(sim_frames[-1].detail_u32, 0x3F)
+
+        sim.armed = True
+        sim.handle_upstream(proto.encode_hip_zero_custom(seq=2, offsets_mrad=[168, -1987, -168, 594]))
+        self.assertEqual(sim_frames[-1].status, proto.ACK_ERR_ARMED)
+
+        sim.armed = False
+        sim.handle_upstream(proto.encode_app_command(3, proto.ACT_SET_HIP_ZERO_CUSTOM, 0, (12501, 0, 0, 0), (0.0, 0.0, 0.0)))
+        self.assertEqual(sim_frames[-1].status, proto.ACK_ERR_INVALID_ARG)
+
+        cfg_before = sim.config_version
+        sim.handle_upstream(proto.encode_hip_zero_custom(seq=4, offsets_mrad=[168, -1987, -168, 594]))
+        self.assertEqual(sim_frames[-1].status, proto.ACK_OK)
+        self.assertEqual(list(sim_frames[-1].result_i16), [168, -1987, -168, 594])
+        self.assertEqual(sim_frames[-1].detail_u32, cfg_before + 1)
+        self.assertEqual(sim_frames[-1].reserved_u32, proto.HIP_ZERO_CUSTOM_RSV_FLASH_OK)
+
+        # 2. Full UDP/WS 0x02 -> 0x07 recovery sequence, manual +/-1 turn & fault==5 launch
+        async def _run():
+            pico_sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+            pico_sock.bind(("127.0.0.1", 0))
+            pico_sock.setblocking(False)
+            pico_port = pico_sock.getsockname()[1]
+
+            loop = asyncio.get_running_loop()
+            offsets_store = [168, -1987, -168, -104]
+            wire_ops = []
+
+            async def mock_mcu():
+                while True:
+                    data, addr = await sock_recvfrom_compat(loop, pico_sock, 1024)
+                    if len(data) < 3 or data[0] != proto.SOF0 or data[1] != proto.SOF1:
+                        continue
+                    mtype = data[2]
+                    if mtype == proto.MSG_APP_HELLO:
+                        tlm = proto.encode_telemetry(
+                            proto.TelemetryFrame(
+                                seq=1,
+                                rl_mode=0,
+                                rl_fault=5,
+                                status_flags=(
+                                    proto.TLM_STATUS_IMU_ONLINE
+                                    | proto.TLM_STATUS_HIPS_ONLINE
+                                    | proto.TLM_STATUS_WHEELS_ONLINE
+                                ),
+                                motor_online_mask=0x3F,
+                                q_hip_rad=(0.40, 0.20, 0.40, 0.20),
+                                p_hip_raw_rad=tuple(
+                                    offsets_store[i] / 1000.0 + proto.HIP_SIGNS[i] * (0.40 if i % 2 == 0 else 0.20)
+                                    for i in range(4)
+                                ),
+                                gyro_rad_s=(0.01, 0.0, 0.0),
+                                up_in_body=(0.0, 0.0, 0.98),
+                                loop_hz=500,
+                            )
+                        )
+                        pico_sock.sendto(tlm, addr)
+                    elif mtype == proto.MSG_APP_CMD_UP:
+                        cmd = proto.decode_app_command(data)
+                        cid, seq = cmd["cmd_id"], cmd["seq"]
+                        wire_ops.append((cid, list(cmd["arg_i16"])))
+                        if cid == proto.ACT_PING_SENSORS:
+                            ack = proto.AckFrame(seq, cid, proto.ACK_OK, tuple(offsets_store), 0x3F, 0)
+                        elif cid == proto.ACT_SET_HIP_ZERO_CUSTOM:
+                            self.assertEqual(data[14:26], b"\x00" * 12)
+                            offsets_store[:] = [int(v) for v in cmd["arg_i16"]]
+                            ack = proto.AckFrame(seq, cid, proto.ACK_OK, tuple(offsets_store), 0x20261231, 1)
+                        elif cid == proto.ACT_TIMED_RUN:
+                            ack = proto.AckFrame(seq, cid, proto.ACK_OK, (8000, 0, 0, 0), 0, 0)
+                        else:
+                            ack = proto.AckFrame(seq, cid, proto.ACK_OK)
+                        pico_sock.sendto(proto.encode_ack(ack), addr)
+
+            pico_task = asyncio.create_task(mock_mcu())
+            with tempfile.TemporaryDirectory() as tmp:
+                app = Mc02ConsoleApp(
+                    web_dir=PC_CONSOLE_DIR / "web",
+                    assets_dir=None,
+                    data_dir=Path(tmp),
+                    bind_host="127.0.0.1",
+                    http_port=0,
+                    initial_mode="udp",
+                    pico_host="127.0.0.1",
+                    pico_port=pico_port,
+                    auto_sync_on_connect=False,
+                )
+                try:
+                    _, port = await app.start()
+                    ws = await _MiniWsClient.connect("127.0.0.1", port)
+                    init_msg = await ws.recv_json()
+                    self.assertIn("last_hip_offsets_mrad", init_msg)
+
+                    # 1-tap recover RR remove_turns_m=+1 (-1 turn): 0x02 first, then 0x07 shifting RR -104 -> +594
+                    await ws.send_json(
+                        {"type": "recover_hip_wrap", "adjustments": [{"hip_idx": 3, "remove_turns_m": 1}]}
+                    )
+                    wrap_res = None
+                    deadline = asyncio.get_running_loop().time() + 2.5
+                    while asyncio.get_running_loop().time() < deadline and wrap_res is None:
+                        msg = await ws.recv_json(timeout=2.0)
+                        if msg["type"] == "hip_wrap_result":
+                            wrap_res = msg["data"]
+                    self.assertIsNotNone(wrap_res)
+                    self.assertTrue(wrap_res["ok"])
+                    self.assertTrue(wrap_res["flash_persisted"])
+                    self.assertEqual(wrap_res["applied_offsets_mrad"], [168, -1987, -168, 594])
+                    self.assertEqual(
+                        wire_ops[:2],
+                        [
+                            (0x02, [0, 0, 0, 0]),
+                            (0x07, [168, -1987, -168, 594]),
+                        ],
+                    )
+                    self.assertEqual(app.last_hip_offsets_mrad, [168, -1987, -168, 594])
+
+                    # Manual adjust_hip_turns: LF delta_q_turns=+1 -> remove_turns_m=-1 -> delta=+698 (168 -> 866)
+                    await ws.send_json({"type": "adjust_hip_turns", "hip_idx": 0, "delta_q_turns": 1})
+                    man_res = None
+                    deadline = asyncio.get_running_loop().time() + 2.5
+                    while asyncio.get_running_loop().time() < deadline and man_res is None:
+                        msg = await ws.recv_json(timeout=2.0)
+                        if msg["type"] == "hip_wrap_result":
+                            man_res = msg["data"]
+                    self.assertTrue(man_res["ok"])
+                    self.assertEqual(man_res["applied_offsets_mrad"], [866, -1987, -168, 594])
+
+                    # Armed guard blocks recover_hip_wrap without touching wire
+                    ops_len_before = len(wire_ops)
+                    app.last_tlm = proto.TelemetryFrame(status_flags=proto.TLM_STATUS_ARMED)
+                    await ws.send_json(
+                        {"type": "recover_hip_wrap", "adjustments": [{"hip_idx": 3, "remove_turns_m": 1}]}
+                    )
+                    armed_res = None
+                    deadline = asyncio.get_running_loop().time() + 2.0
+                    while asyncio.get_running_loop().time() < deadline and armed_res is None:
+                        msg = await ws.recv_json(timeout=1.5)
+                        if msg["type"] == "hip_wrap_result":
+                            armed_res = msg["data"]
+                    self.assertFalse(armed_res["ok"])
+                    self.assertEqual(armed_res["stage"], "armed")
+                    self.assertEqual(len(wire_ops), ops_len_before)
+
+                    # Historical latched rl_fault==5 with green pose still allows 0x0D launch
+                    app.last_tlm = proto.TelemetryFrame(
+                        rl_mode=0,
+                        rl_fault=5,
+                        status_flags=(
+                            proto.TLM_STATUS_IMU_ONLINE
+                            | proto.TLM_STATUS_HIPS_ONLINE
+                            | proto.TLM_STATUS_WHEELS_ONLINE
+                        ),
+                        motor_online_mask=0x3F,
+                        q_hip_rad=(0.40, 0.20, 0.40, 0.20),
+                        up_in_body=(0.0, 0.0, 0.98),
+                    )
+                    s0 = proto.classify_stage0_readiness(app.last_tlm, stage0_active=True, profile_idx=4)
+                    self.assertTrue(s0["ready"])
+                    self.assertTrue(s0["historical_fault5_cleared"])
+                    await ws.send_json({"type": "cmd", "cmd_id": proto.ACT_TIMED_RUN, "arg_i16": [8000, 0, 0, 0]})
+                    launch_ack = None
+                    deadline = asyncio.get_running_loop().time() + 2.0
+                    while asyncio.get_running_loop().time() < deadline and launch_ack is None:
+                        msg = await ws.recv_json(timeout=1.5)
+                        if msg["type"] == "ack" and msg["data"]["cmd_id"] == 0x0D:
+                            launch_ack = msg["data"]
+                    self.assertIsNotNone(launch_ack)
+                    self.assertTrue(launch_ack["ok"])
 
                     await ws.close()
                 finally:

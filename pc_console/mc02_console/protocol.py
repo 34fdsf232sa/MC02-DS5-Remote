@@ -141,17 +141,17 @@ WHEEL_TUNE_OP_RESET = 1
 WHEEL_TUNE_OP_APPLY = 2
 WHEEL_TUNE_GAIN_MIN = 0
 WHEEL_TUNE_GAIN_MAX = 50
-WHEEL_TUNE_GAIN_DEFAULT = 15
+WHEEL_TUNE_GAIN_DEFAULT = 35
 WHEEL_TUNE_UNCHANGED_I16 = -1
 WHEEL_TUNE_DQW_MIN = 50
 WHEEL_TUNE_DQW_MAX = 100
-WHEEL_TUNE_DQW_DEFAULT = 100
+WHEEL_TUNE_DQW_DEFAULT = 90
 WHEEL_TUNE_FIR_MIN = 50
 WHEEL_TUNE_FIR_MAX = 100
-WHEEL_TUNE_FIR_DEFAULT = 65
+WHEEL_TUNE_FIR_DEFAULT = 50
 WHEEL_TUNE_PITCH_BIAS_MIN = -300
 WHEEL_TUNE_PITCH_BIAS_MAX = 300
-WHEEL_TUNE_PITCH_BIAS_DEFAULT = 50
+WHEEL_TUNE_PITCH_BIAS_DEFAULT = 70
 WHEEL_TUNE_PITCH_UNCHANGED = -32768
 WHEEL_TUNE_FLAG_MODIFIED = 1 << 0
 WHEEL_TUNE_UNSUPPORTED_FALLBACK_MSG = "固件使用内置轮控参数（暂未启用 0x1B 在线调参）"
@@ -182,7 +182,7 @@ ZERO_FLOOR_OP_COMMIT = 1
 ZERO_FLOOR_OP_SHOW = 2
 
 # Firmware sync & bus isolation metadata
-FIRMWARE_SYNC_TAG = "v6.3 Wave 2 · Run 18+ · 自适应"
+FIRMWARE_SYNC_TAG = "v6.3 Wave 2 · BOOT-3 P4 · 自适应"
 BUS_FDCAN1_SUMMARY = "FDCAN1: 四髖 CyberGear (LF=5, LR=3, RF=4, RR=2) · 獨立匯流排"
 BUS_FDCAN2_SUMMARY = "FDCAN2: 雙輪電調 / 雲台 (與四髖 FDCAN1 硬隔離)"
 
@@ -254,10 +254,33 @@ PICO_CAP_PROFILE_0X18 = 1 << 1
 PICO_CAP_SWD_STAGE = 1 << 2
 PICO_CAP_SELF_OTA = 1 << 3
 
+# 0x07 custom hip zero offsets & 9:1 single-turn wrap recovery (v4.2.0)
+HIP_ZERO_CUSTOM_LIMIT_MRAD = 12500
+HIP_ZERO_CUSTOM_RSV_FLASH_OK = 1 << 0
+HIP_ZERO_CUSTOM_RSV_FLASH_ERR = 1 << 1
+ONE_ROTOR_TURN_RAD = 2.0 * math.pi / 9.0
+ONE_ROTOR_TURN_MRAD = ONE_ROTOR_TURN_RAD * 1000.0
+HIP_SIGNS: Tuple[float, float, float, float] = (-1.0, -1.0, 1.0, 1.0)
+HIP_MIRROR_INDEX: Tuple[int, int, int, int] = (2, 3, 0, 1)
+HIP_WRAP_STATIONARY_GYRO_MAX_RAD_S = 0.15
+HIP_WRAP_ASYM_TRIGGER_RAD = 0.50
+HIP_WRAP_VALID_Q_MAX_RAD = 1.25
+HIP_WRAP_VALID_PAIR_DIFF_MIN_RAD = -1.24
+HIP_WRAP_VALID_PAIR_DIFF_MAX_RAD = 1.02
+HIP_WRAP_MIRROR_TOL_RAD = 0.25
+HIP_WRAP_SAFETY_CONFIRM_MSG = "仅在未动车/物理姿态与对侧对称时使用"
+HISTORICAL_FAULT5_CLEARED_MSG = "上次锁存故障: 超限 (已修正，可直接起立)"
+
 # Reserved future gimbal/shoot/referee command ID block
 RESERVED_GIMBAL_CMD_RANGE = (0x30, 0x3F)
 
-DEPRECATED_ACT_IDS = frozenset(range(0x02, 0x09))
+DEPRECATED_ACT_IDS = frozenset({
+    ACT_CALIBRATE_IMU,
+    ACT_SET_IMU_AXIS_MAP,
+    ACT_ZERO_HIPS_NOMINAL,
+    ACT_ZERO_HIPS_PRESET,
+    ACT_SET_WHEEL_MAP,
+})
 RETIRED_ACT_IDS = frozenset({ACT_ZERO_HIPS_FLOOR})
 
 # 0x83 ACK status codes
@@ -568,6 +591,38 @@ def ack_detail_message(
         elif reserved_u32 != 0:
             parts.append(f"rsv=0x{reserved_u32:X}")
         return ", ".join(parts)
+    if cmd_id == ACT_PING_SENSORS:
+        if status == ACK_OK and len(result_i16) >= 4:
+            return (
+                f"offsets LF/LR/RF/RR={int(result_i16[0])}/{int(result_i16[1])}/"
+                f"{int(result_i16[2])}/{int(result_i16[3])} mrad, online=0x{detail_u32:02X}"
+            )
+        if detail_u32 != 0:
+            return f"detail=0x{detail_u32:X}"
+        return ""
+    if cmd_id == ACT_SET_HIP_ZERO_CUSTOM:
+        parts: List[str] = []
+        if status == ACK_OK and len(result_i16) >= 4:
+            parts.append(
+                f"applied LF/LR/RF/RR={int(result_i16[0])}/{int(result_i16[1])}/"
+                f"{int(result_i16[2])}/{int(result_i16[3])} mrad"
+            )
+            parts.append(f"cfg=0x{detail_u32:08X}")
+            if (reserved_u32 & HIP_ZERO_CUSTOM_RSV_FLASH_OK) != 0:
+                parts.append("Sector 7 Flash persisted OK")
+            elif (reserved_u32 & HIP_ZERO_CUSTOM_RSV_FLASH_ERR) != 0:
+                parts.append("Sector 7 Flash write error (RAM updated)")
+            else:
+                parts.append("legacy RAM-only")
+            extra_rsv = reserved_u32 & ~(HIP_ZERO_CUSTOM_RSV_FLASH_OK | HIP_ZERO_CUSTOM_RSV_FLASH_ERR)
+            if extra_rsv != 0:
+                parts.append(f"rsv=0x{reserved_u32:X}")
+            return ", ".join(parts)
+        if detail_u32 != 0:
+            parts.append(f"detail=0x{detail_u32:X}")
+        if reserved_u32 != 0:
+            parts.append(f"rsv=0x{reserved_u32:X}")
+        return ", ".join(parts)
     if (
         cmd_id == ACT_CLEAR_HIP_ERROR
         and status == ACK_ERR_UNSUPPORTED
@@ -673,12 +728,12 @@ def ack_detail_message(
 def cmd_name(cmd_id: int) -> str:
     return {
         ACT_EMERGENCY_STOP: "緊急停機",
-        ACT_PING_SENSORS: "總線零增益體檢 [已棄用]",
+        ACT_PING_SENSORS: "讀取四髖零點與在線狀態 [0x02]",
         ACT_CALIBRATE_IMU: "IMU 靜止校準 [已棄用]",
         ACT_SET_IMU_AXIS_MAP: "寫入 IMU 軸映射 [已棄用]",
         ACT_ZERO_HIPS_NOMINAL: "捕獲四髖零點 [已棄用]",
         ACT_ZERO_HIPS_PRESET: "應用預設零點 [已棄用]",
-        ACT_SET_HIP_ZERO_CUSTOM: "微調四髖零點 [已棄用]",
+        ACT_SET_HIP_ZERO_CUSTOM: "設定自訂四髖零點 [0x07]",
         ACT_SET_WHEEL_MAP: "更新雙輪映射 [已棄用]",
         ACT_SET_MODEL_AND_MIT: "切換策略模型 / MIT 模式",
         ACT_SET_TORQUE_SCALE: "更新力矩安全總增益",
@@ -992,6 +1047,71 @@ def evaluate_screening(
     return {"overall": overall, "checks": checks}
 
 
+def is_historical_fault5_nonblocking(
+    tlm: Optional["TelemetryFrame"],
+    stage0_result: Optional[Dict[str, object]],
+) -> bool:
+    """True when latched rl_fault==5 may be bypassed cleanly on next arming."""
+    if tlm is None or stage0_result is None or not bool(stage0_result.get("ready")):
+        return False
+    return (
+        not tlm.is_armed
+        and not tlm.is_hw_enabled
+        and not tlm.is_ds5_deadman
+        and tlm.rl_mode == 0
+        and tlm.rl_fault == 5
+        and (tlm.motor_online_mask & 0x3F) == 0x3F
+        and tlm.are_hips_online
+        and tlm.are_wheels_online
+        and tlm.is_imu_online
+    )
+
+
+def _apply_fault_policy(
+    result: Dict[str, object],
+    tlm: Optional["TelemetryFrame"],
+) -> Dict[str, object]:
+    """Attach historical latched fault==5 non-blocking metadata to Stage-0 readiness."""
+    result["historical_fault5_cleared"] = False
+    result["fault_blocked"] = False
+    result["fault_notice"] = ""
+    if tlm is None or (tlm.rl_fault == 0 and tlm.rl_mode != 3):
+        return result
+    if is_historical_fault5_nonblocking(tlm, result):
+        result["historical_fault5_cleared"] = True
+        result["fault_notice"] = HISTORICAL_FAULT5_CLEARED_MSG
+        return result
+
+    axes = list(result.get("violating_axes") or [])
+    viols = list(result.get("violations") or [])
+    if tlm.rl_mode == 3:
+        msg = f"rl_mode=3 故障鎖態 ({rl_fault_name(tlm.rl_fault)})"
+        if "fault" not in axes:
+            axes.append("fault")
+        viols.append(msg)
+    elif tlm.rl_fault != 5 and tlm.rl_fault != 0:
+        msg = f"鎖存故障 {rl_fault_name(tlm.rl_fault)} 不可自動放行"
+        if "fault" not in axes:
+            axes.append("fault")
+        viols.append(msg)
+    else:
+        if (tlm.motor_online_mask & 0x3F) != 0x3F or not tlm.are_hips_online or not tlm.are_wheels_online or not tlm.is_imu_online:
+            msg = f"電機/IMU 未全部在線 (mask=0x{tlm.motor_online_mask & 0x3F:02X})"
+            if "nodes" not in axes:
+                axes.append("nodes")
+            viols.append(msg)
+        else:
+            msg = "上次鎖存故障: 超限 (當前姿態尚未恢復綠燈)"
+    result["state"] = "blocked"
+    result["state_num"] = 3
+    result["ready"] = False
+    result["fault_blocked"] = True
+    result["fault_notice"] = msg
+    result["violating_axes"] = axes
+    result["violations"] = viols
+    return result
+
+
 def classify_stage0_readiness(
     tlm: Optional["TelemetryFrame"],
     stage0_active: bool = True,
@@ -1053,6 +1173,9 @@ def classify_stage0_readiness(
             "metrics": None,
             "violating_axes": [],
             "violations": [],
+            "historical_fault5_cleared": False,
+            "fault_blocked": False,
+            "fault_notice": "",
         }
 
     q0, q1, q2, q3 = (float(v) for v in tlm.q_hip_rad)
@@ -1091,18 +1214,21 @@ def classify_stage0_readiness(
         and up_z >= STRICT_RL_MIN_UP_Z
     )
     if crouch_ok:
-        return {
-            "state": "crouch_direct",
-            "state_num": 1,
-            "ready": True,
-            "label": "已满足蹲姿（将跳过 Stage-0 直起）",
-            "stage0_active": bool(stage0_active),
-            "profile_idx": int(profile_idx),
-            "limits": limits,
-            "metrics": metrics,
-            "violating_axes": [],
-            "violations": [],
-        }
+        return _apply_fault_policy(
+            {
+                "state": "crouch_direct",
+                "state_num": 1,
+                "ready": True,
+                "label": "已满足蹲姿（将跳过 Stage-0 直起）",
+                "stage0_active": bool(stage0_active),
+                "profile_idx": int(profile_idx),
+                "limits": limits,
+                "metrics": metrics,
+                "violating_axes": [],
+                "violations": [],
+            },
+            tlm,
+        )
 
     if (
         stage0_active
@@ -1111,18 +1237,21 @@ def classify_stage0_readiness(
         and STAGE0_PAIR_DIFF_MIN_RAD < diff_r < STAGE0_PAIR_DIFF_MAX_RAD
         and up_z >= lim_upz
     ):
-        return {
-            "state": "stage0_ready",
-            "state_num": 2,
-            "ready": True,
-            "label": "平地自动进蹲姿就绪（Stage-0 -> RL）",
-            "stage0_active": True,
-            "profile_idx": int(profile_idx),
-            "limits": limits,
-            "metrics": metrics,
-            "violating_axes": [],
-            "violations": [],
-        }
+        return _apply_fault_policy(
+            {
+                "state": "stage0_ready",
+                "state_num": 2,
+                "ready": True,
+                "label": "平地自动进蹲姿就绪（Stage-0 -> RL）",
+                "stage0_active": True,
+                "profile_idx": int(profile_idx),
+                "limits": limits,
+                "metrics": metrics,
+                "violating_axes": [],
+                "violations": [],
+            },
+            tlm,
+        )
 
     violating_axes: List[str] = []
     violations: List[str] = []
@@ -1145,18 +1274,21 @@ def classify_stage0_readiness(
             f"swing={swing_l:+.2f}/{swing_r:+.2f}, asym={asym:.3f})"
         )
 
-    return {
-        "state": "blocked",
-        "state_num": 3,
-        "ready": False,
-        "label": "超限拦截",
-        "stage0_active": bool(stage0_active),
-        "profile_idx": int(profile_idx),
-        "limits": limits,
-        "metrics": metrics,
-        "violating_axes": violating_axes,
-        "violations": violations,
-    }
+    return _apply_fault_policy(
+        {
+            "state": "blocked",
+            "state_num": 3,
+            "ready": False,
+            "label": "超限拦截",
+            "stage0_active": bool(stage0_active),
+            "profile_idx": int(profile_idx),
+            "limits": limits,
+            "metrics": metrics,
+            "violating_axes": violating_axes,
+            "violations": violations,
+        },
+        tlm,
+    )
 
 
 @dataclass
@@ -1980,6 +2112,245 @@ def parse_precrouch_cfg_ack(ack: AckFrame) -> Dict[str, object]:
         "timeout_ms": PRECROUCH_TIMEOUT_MS_DEFAULT,
         "config_version": 0,
         "message": ack_status_message(ack.status),
+    }
+
+
+def encode_ping_sensors(seq: int) -> bytes:
+    """Encode 0x02 read-only hip zero offsets & online mask query; bytes [5..25] zero."""
+    return encode_app_command(
+        seq=seq,
+        cmd_id=ACT_PING_SENSORS,
+        arg_u8=0,
+        arg_i16=(0, 0, 0, 0),
+        arg_f32=(0.0, 0.0, 0.0),
+    )
+
+
+def parse_ping_sensors_ack(ack: AckFrame) -> Dict[str, object]:
+    """Decode 0x02 ACK: result_i16=[LF,LR,RF,RR] mrad, detail_u32=motor_online_mask."""
+    offsets = [int(ack.result_i16[i]) for i in range(4)] if len(ack.result_i16) >= 4 else [0, 0, 0, 0]
+    mask = ack.detail_u32 & 0x3F
+    return {
+        "ok": ack.cmd_id == ACT_PING_SENSORS and ack.is_ok and len(ack.result_i16) >= 4,
+        "status": ack.status,
+        "offsets_mrad": offsets,
+        "motor_online_mask": mask,
+        "detail_u32": ack.detail_u32 & 0xFFFFFFFF,
+    }
+
+
+def encode_hip_zero_custom(seq: int, offsets_mrad: Sequence[int]) -> bytes:
+    """Encode 0x07 custom 4-hip zero offsets (mrad, each within [-12500, +12500])."""
+    vals = list(offsets_mrad)
+    if len(vals) != 4:
+        raise ValueError(f"offsets_mrad must contain exactly 4 integers, got {len(vals)}")
+    clean: List[int] = []
+    for i, v in enumerate(vals):
+        if isinstance(v, bool) or not isinstance(v, int):
+            raise ValueError(f"offsets_mrad[{i}] must be int, got {v!r}")
+        if not (-HIP_ZERO_CUSTOM_LIMIT_MRAD <= v <= HIP_ZERO_CUSTOM_LIMIT_MRAD):
+            raise ValueError(
+                f"offsets_mrad[{i}]={v} out of range "
+                f"[{-HIP_ZERO_CUSTOM_LIMIT_MRAD}, +{HIP_ZERO_CUSTOM_LIMIT_MRAD}]"
+            )
+        clean.append(v)
+    return encode_app_command(
+        seq=seq,
+        cmd_id=ACT_SET_HIP_ZERO_CUSTOM,
+        arg_u8=0,
+        arg_i16=(clean[0], clean[1], clean[2], clean[3]),
+        arg_f32=(0.0, 0.0, 0.0),
+    )
+
+
+def parse_hip_zero_custom_ack(ack: AckFrame) -> Dict[str, object]:
+    """Decode 0x07 ACK including Sector 7 Flash persist status in reserved_u32."""
+    offsets = [int(ack.result_i16[i]) for i in range(4)] if len(ack.result_i16) >= 4 else [0, 0, 0, 0]
+    rsv = ack.reserved_u32 & 0xFFFFFFFF
+    flash_ok = (rsv & HIP_ZERO_CUSTOM_RSV_FLASH_OK) != 0
+    flash_err = (rsv & HIP_ZERO_CUSTOM_RSV_FLASH_ERR) != 0
+    if flash_ok:
+        flash_status = "persisted"
+        flash_label = "Sector 7 Flash persisted OK"
+    elif flash_err:
+        flash_status = "flash_error"
+        flash_label = "Sector 7 Flash write error (RAM updated)"
+    else:
+        flash_status = "ram_only"
+        flash_label = "legacy RAM-only"
+    return {
+        "ok": ack.cmd_id == ACT_SET_HIP_ZERO_CUSTOM and ack.is_ok and len(ack.result_i16) >= 4,
+        "status": ack.status,
+        "offsets_mrad": offsets,
+        "config_version": ack.detail_u32 & 0xFFFFFFFF,
+        "reserved_u32": rsv,
+        "flash_persisted": flash_ok,
+        "flash_error": flash_err,
+        "flash_status": flash_status,
+        "flash_label": flash_label,
+    }
+
+
+def hip_wrap_delta_offset_mrad(hip_idx: int, remove_turns_m: int) -> int:
+    """Offset shift in mrad to remove +m rotor turns from q[k]: q' = q - m * 2*pi/9."""
+    if isinstance(hip_idx, bool) or not isinstance(hip_idx, int) or not (0 <= hip_idx <= 3):
+        raise ValueError(f"hip_idx must be int in 0..3, got {hip_idx!r}")
+    if isinstance(remove_turns_m, bool) or not isinstance(remove_turns_m, int):
+        raise ValueError(f"remove_turns_m must be int, got {remove_turns_m!r}")
+    return int(round(HIP_SIGNS[hip_idx] * remove_turns_m * ONE_ROTOR_TURN_MRAD))
+
+
+def detect_hip_wrap(
+    tlm: Optional["TelemetryFrame"],
+    *,
+    connected: bool = True,
+    fresh: bool = True,
+    known_offsets_mrad: Optional[Sequence[int]] = None,
+) -> Dict[str, object]:
+    """Detect Xiaomi 9:1 single-turn power-cycle wrap jump (+/- 40 deg per rotor turn)."""
+    if not connected or not fresh or tlm is None:
+        return {"detected": False, "reason": "not_connected_or_stale", "adjustments": []}
+    if tlm.is_armed or tlm.is_hw_enabled or tlm.is_ds5_deadman or tlm.rl_mode != 0:
+        return {"detected": False, "reason": "not_disarmed", "adjustments": []}
+    if (
+        (tlm.motor_online_mask & 0x3F) != 0x3F
+        or not tlm.are_hips_online
+        or not tlm.are_wheels_online
+    ):
+        return {"detected": False, "reason": "motors_offline", "adjustments": []}
+    if len(tlm.q_hip_rad) != 4 or len(tlm.p_hip_raw_rad) != 4 or len(tlm.gyro_rad_s) != 3:
+        return {"detected": False, "reason": "missing_fields", "adjustments": []}
+    q = [float(v) for v in tlm.q_hip_rad]
+    p_raw = [float(v) for v in tlm.p_hip_raw_rad]
+    gyro = [float(v) for v in tlm.gyro_rad_s]
+    if not all(math.isfinite(v) for v in (*q, *p_raw, *gyro)):
+        return {"detected": False, "reason": "non_finite", "adjustments": []}
+    gyro_norm = math.sqrt(gyro[0] * gyro[0] + gyro[1] * gyro[1] + gyro[2] * gyro[2])
+    if gyro_norm >= HIP_WRAP_STATIONARY_GYRO_MAX_RAD_S:
+        return {"detected": False, "reason": "not_stationary", "adjustments": []}
+
+    offending: set[int] = set()
+    for k in range(4):
+        if abs(q[k]) >= STAGE0_HIP_Q_LIMIT_RAD:
+            offending.add(k)
+    diff_l = q[0] - q[1]
+    diff_r = q[2] - q[3]
+    if diff_l <= STAGE0_PAIR_DIFF_MIN_RAD or diff_l >= STAGE0_PAIR_DIFF_MAX_RAD:
+        offending.update((0, 1))
+    if diff_r <= STAGE0_PAIR_DIFF_MIN_RAD or diff_r >= STAGE0_PAIR_DIFF_MAX_RAD:
+        offending.update((2, 3))
+    if abs(q[0] - q[2]) > HIP_WRAP_ASYM_TRIGGER_RAD:
+        offending.update((0, 2))
+    if abs(q[1] - q[3]) > HIP_WRAP_ASYM_TRIGGER_RAD:
+        offending.update((1, 3))
+    if not offending:
+        return {"detected": False, "reason": "no_trigger", "adjustments": []}
+
+    if (
+        known_offsets_mrad is not None
+        and len(known_offsets_mrad) == 4
+        and all(not isinstance(v, bool) and isinstance(v, (int, float)) for v in known_offsets_mrad)
+    ):
+        base_offsets = [int(round(float(v))) for v in known_offsets_mrad]
+    else:
+        base_offsets = [int(round((p_raw[k] - HIP_SIGNS[k] * q[k]) * 1000.0)) for k in range(4)]
+
+    def _eval_candidate(moves: Tuple[Tuple[int, int], ...]):
+        q_new = list(q)
+        move_details = []
+        total_abs_m = 0
+        residuals: List[float] = []
+        for k, m in moves:
+            q_after = q[k] - m * ONE_ROTOR_TURN_RAD
+            q_new[k] = q_after
+            delta_mrad = hip_wrap_delta_offset_mrad(k, m)
+            est_off = base_offsets[k] + delta_mrad
+            if not (-HIP_ZERO_CUSTOM_LIMIT_MRAD <= est_off <= HIP_ZERO_CUSTOM_LIMIT_MRAD):
+                return None
+            total_abs_m += abs(m)
+            move_details.append((k, m, q_after, delta_mrad, est_off))
+        if any(abs(val) >= HIP_WRAP_VALID_Q_MAX_RAD for val in q_new):
+            return None
+        diff_l_new = q_new[0] - q_new[1]
+        diff_r_new = q_new[2] - q_new[3]
+        if not (HIP_WRAP_VALID_PAIR_DIFF_MIN_RAD < diff_l_new < HIP_WRAP_VALID_PAIR_DIFF_MAX_RAD):
+            return None
+        if not (HIP_WRAP_VALID_PAIR_DIFF_MIN_RAD < diff_r_new < HIP_WRAP_VALID_PAIR_DIFF_MAX_RAD):
+            return None
+        adjs = []
+        for k, m, q_after, delta_mrad, est_off in move_details:
+            res = abs(q_new[k] - q_new[HIP_MIRROR_INDEX[k]])
+            if res > HIP_WRAP_MIRROR_TOL_RAD:
+                return None
+            residuals.append(res)
+            adjs.append(
+                {
+                    "hip_idx": k,
+                    "hip_code": HIP_COMP_CODES[k],
+                    "remove_turns_m": m,
+                    "delta_q_turns": -m,
+                    "q_before": round(q[k], 4),
+                    "q_after": round(q_after, 4),
+                    "delta_offset_mrad": delta_mrad,
+                    "estimated_offset_mrad": est_off,
+                    "mirror_residual_rad": round(res, 4),
+                }
+            )
+        rank = (total_abs_m, max(residuals), sum(residuals))
+        return (rank, adjs, q_new, [round(diff_l_new, 4), round(diff_r_new, 4)])
+
+    turns_order = (-1, 1, -2, 2)
+    best = None
+    best_pass = 0
+    for k in sorted(offending):
+        if abs(q[HIP_MIRROR_INDEX[k]]) >= STAGE0_HIP_Q_LIMIT_RAD:
+            continue
+        for m in turns_order:
+            cand = _eval_candidate(((k, m),))
+            if cand is not None and (best is None or cand[0] < best[0]):
+                best = cand
+                best_pass = 1
+
+    if best is None:
+        for k_front in (0, 2):
+            if k_front not in offending or abs(q[HIP_MIRROR_INDEX[k_front]]) >= STAGE0_HIP_Q_LIMIT_RAD:
+                continue
+            for k_rear in (1, 3):
+                if k_rear not in offending or abs(q[HIP_MIRROR_INDEX[k_rear]]) >= STAGE0_HIP_Q_LIMIT_RAD:
+                    continue
+                for m1 in turns_order:
+                    for m2 in turns_order:
+                        cand = _eval_candidate(((k_front, m1), (k_rear, m2)))
+                        if cand is not None and (best is None or cand[0] < best[0]):
+                            best = cand
+                            best_pass = 2
+
+    if best is None:
+        return {"detected": False, "reason": "no_valid_wrap_candidate", "adjustments": []}
+
+    _, adjs, q_new, pair_diff_after = best
+    if len(adjs) == 1:
+        a = adjs[0]
+        summary = (
+            f"检测到上电单髋跳圈（未动车 9:1 编码器 ±40° 边界跳变）: "
+            f"{a['hip_code']} {a['q_before']:+.3f} -> {a['q_after']:+.3f} rad ({a['delta_q_turns']:+d} 圈)"
+        )
+    else:
+        parts = [
+            f"{a['hip_code']} {a['q_before']:+.3f} -> {a['q_after']:+.3f} rad ({a['delta_q_turns']:+d} 圈)"
+            for a in adjs
+        ]
+        summary = f"检测到上电双髋跳圈（未动车 9:1 编码器 ±40° 边界跳变）: {', '.join(parts)}"
+
+    return {
+        "detected": True,
+        "reason": "wrap_detected",
+        "pass_num": best_pass,
+        "adjustments": adjs,
+        "q_after_rad": [round(v, 4) for v in q_new],
+        "pair_diff_after_rad": pair_diff_after,
+        "summary": summary,
+        "confirm_prompt": HIP_WRAP_SAFETY_CONFIRM_MSG,
     }
 
 

@@ -47,7 +47,14 @@
     hipCompEditIdx: 2,
     hipCompDraft: { kp_scale_pct: 180, ff_scale_pct: 130, coulomb_cnm: 240, max_tau_cnm: 3000 },
     lastWheelTune: null,
-    wheelTuneDraft: { wheel_gain_pct: 15, dqw_obs_scale_pct: 100, fir_alpha_pct: 65, pitch_bias_cdeg: 50 },
+    wheelTuneDraft: { wheel_gain_pct: 35, dqw_obs_scale_pct: 90, fir_alpha_pct: 50, pitch_bias_cdeg: 70 },
+    lastHipOffsetsMrad: null,
+    lastHipZeroAck: null,
+    lastWrapEcho: "",
+    pendingWrapRecover: false,
+    wrapConfirmTimer: null,
+    manualTurnPreview: null,
+    lastDetectedWrap: null,
     picoVersion: null,
     buzzerToneId: 0,
     uiProfileIdx: 4,
@@ -540,11 +547,25 @@
     const upSec = tlm ? Math.floor((tlm.uptime_ms || 0) / 1000) : 0;
     put("top-rx", `${st.rx_tlm_count || 0} / ${String(Math.floor(upSec / 60)).padStart(2, "0")}:${String(upSec % 60).padStart(2, "0")}`);
 
+    const ui = window.MC02Ui;
+    const histF5Ok = Boolean(
+      tlm && tlm.rl_fault === 5 && ui && ui.isHistoricalFault5NonBlocking
+      && ui.isHistoricalFault5NonBlocking(
+        tlm,
+        ui.classifyStage0Readiness(
+          online && !stale ? tlm : null,
+          ui.resolveStage0Active(state, ui.resolveActiveProfileIdx(state)),
+          ui.resolveActiveProfileIdx(state),
+          state.lastSafeProfile
+        )
+      )
+    );
+
     const stateEl = $("top-state");
     if (tlm) {
-      const modeLbl = tlm.rl_fault ? "FAULT" : tlm.is_hw_enabled ? "ACTIVE" : tlm.is_armed ? "ARMED" : "LOCKED";
+      const modeLbl = (tlm.rl_fault && !histF5Ok) ? "FAULT" : tlm.is_hw_enabled ? "ACTIVE" : tlm.is_armed ? "ARMED" : "LOCKED";
       stateEl.textContent = modeLbl;
-      stateEl.className = "badge " + (tlm.rl_fault ? "fail" : tlm.is_hw_enabled ? "" : tlm.is_armed ? "warn" : "knock");
+      stateEl.className = "badge " + ((tlm.rl_fault && !histF5Ok) ? "fail" : tlm.is_hw_enabled ? "" : tlm.is_armed ? "warn" : "knock");
     } else {
       stateEl.textContent = "LOCKED";
       stateEl.className = "badge knock";
@@ -562,10 +583,14 @@
     if (lanBadge) lanBadge.hidden = st.bind_host !== "0.0.0.0";
 
     const faultStrip = $("fault-strip");
-    if (tlm && tlm.rl_fault) {
+    if (tlm && tlm.rl_fault && !histF5Ok) {
       faultStrip.hidden = false;
       faultStrip.className = "";
       faultStrip.textContent = `FAULT // ${tlm.rl_fault_name || "FAULT"} — 按 [SPACE] 急停`;
+    } else if (histF5Ok) {
+      faultStrip.hidden = false;
+      faultStrip.className = "stale";
+      faultStrip.textContent = ui.HISTORICAL_FAULT5_CLEARED_MSG;
     } else if (stale) {
       faultStrip.hidden = false;
       faultStrip.className = "stale";
@@ -581,7 +606,6 @@
       if (themeBtn.textContent !== tLbl) themeBtn.textContent = tLbl;
     }
 
-    const ui = window.MC02Ui;
     if (ui && ui.computeOrbitStatus) {
       const orbit = ui.computeOrbitStatus(state);
       if (orbit.ghostText !== state._lastGhostText) {
@@ -613,12 +637,76 @@
       }
     }
 
-    put("footer-left", `MC02 PC CONSOLE v${st.version || "4.1.0"} // ORBIT × DITHER // PROTOCOL 0xA55A`);
+    put("footer-left", `MC02 PC CONSOLE v${st.version || "4.2.0"} // ORBIT × DITHER // PROTOCOL 0xA55A`);
     put("footer-right", `WS: ${state.wsConnected ? "LIVE" : "RECONNECTING"} // SPACE = E-STOP`);
+  }
+
+  function paintWrapCardsAndPreview() {
+    const ui = window.MC02Ui;
+    const st = state.status || {};
+    const tlm = state.tlm;
+    if (!ui || !ui.detectHipWrap) return;
+    const wrap = ui.detectHipWrap(tlm, {
+      connected: Boolean(st.link_connected),
+      fresh: !st.is_stale,
+      knownOffsetsMrad: state.lastHipOffsetsMrad,
+    });
+    state.lastDetectedWrap = wrap;
+    ["link", "policy"].forEach((prefix) => {
+      const card = $(`wrap-card-${prefix}`);
+      if (!card) return;
+      card.hidden = !wrap.detected;
+      if (wrap.detected) {
+        put(`wrap-summary-${prefix}`, wrap.summary || "");
+        const btn = $(`wrap-btn-${prefix}`);
+        if (btn) {
+          btn.textContent = state.pendingWrapRecover ? "再次點擊確認執行 0x02→0x07" : "一鍵恢復 (0x02→0x07)";
+          btn.className = state.pendingWrapRecover ? "danger" : "caution-btn";
+        }
+        put(`wrap-echo-${prefix}`, state.lastWrapEcho || "");
+      }
+    });
+    if (state.tab === 2) {
+      for (let i = 0; i < 4; i++) {
+        put(`hturn-q-${i}`, (tlm && Array.isArray(tlm.q_hip_rad)) ? `${Number(tlm.q_hip_rad[i]).toFixed(3)} rad` : "--");
+      }
+      const box = $("hip-turn-preview-box");
+      if (box) {
+        const pv = state.manualTurnPreview;
+        if (!pv) {
+          box.hidden = true;
+        } else {
+          box.hidden = false;
+          const hIdx = Number(pv.hipIdx);
+          const dqTurns = Number(pv.deltaQTurns);
+          const removeM = -dqTurns;
+          const deltaMrad = ui.hipWrapDeltaOffsetMrad(hIdx, removeM);
+          const curQ = (tlm && Array.isArray(tlm.q_hip_rad) && tlm.q_hip_rad.length === 4)
+            ? tlm.q_hip_rad.map(Number) : [0, 0, 0, 0];
+          const nextQ = curQ.slice();
+          nextQ[hIdx] += dqTurns * ui.ONE_ROTOR_TURN_RAD;
+          const dL = nextQ[0] - nextQ[1];
+          const dR = nextQ[2] - nextQ[3];
+          const disarmed = Boolean(!tlm || (!tlm.is_armed && !tlm.is_hw_enabled && !tlm.is_ds5_deadman && Number(tlm.rl_mode || 0) === 0));
+          const esc = ui.esc;
+          const nextHtml = `<div class="between" style="flex-wrap:wrap;gap:6px">
+            <strong>預覽 ${esc(ui.HIP_CODES[hIdx])} ${dqTurns > 0 ? "+1 圈 (+40°)" : "-1 圈 (-40°)"} · Δoffset = ${deltaMrad >= 0 ? "+" : ""}${deltaMrad} mrad</strong>
+            <div class="row" style="flex:0 0 auto;gap:6px">
+              <button type="button" data-act="hip-turn-apply" class="primary" ${disarmed ? "" : "disabled"} style="min-height:28px">確認執行 0x02→0x07</button>
+              <button type="button" data-act="hip-turn-cancel" style="min-height:28px">取消</button>
+            </div>
+          </div>
+          <small class="mono">q_after=[${nextQ.map((v) => v.toFixed(3)).join(", ")}] rad | pair_diff L/R=${dL.toFixed(3)} / ${dR.toFixed(3)} rad</small>
+          <small class="warnText">${esc(ui.HIP_WRAP_SAFETY_CONFIRM_MSG)}</small>`;
+          if (box.innerHTML !== nextHtml) box.innerHTML = nextHtml;
+        }
+      }
+    }
   }
 
   function paintDynamic() {
     paintTopChrome();
+    paintWrapCardsAndPreview();
     const st = state.status || {};
     const tlm = state.tlm;
     const ext = state.ext;
@@ -1020,6 +1108,14 @@
           if (s0d.textContent !== txt) s0d.textContent = txt;
           s0d.className = s0.state === "blocked" ? "failText" : (s0.ready ? "passText" : "");
         }
+        const s0f = $("s0-fault-note");
+        if (s0f) {
+          s0f.hidden = !s0.historicalFault5Cleared;
+          if (s0.historicalFault5Cleared) {
+            const strongEl = s0f.querySelector("strong");
+            if (strongEl) strongEl.textContent = s0.faultNotice || window.MC02Ui.HISTORICAL_FAULT5_CLEARED_MSG;
+          }
+        }
       }
 
       // Round 1 8-item live screening board & passive rl dump
@@ -1141,13 +1237,15 @@
         state.lastWheelTune = msg.last_wheel_tune;
         if (msg.last_wheel_tune.supported) {
           state.wheelTuneDraft = {
-            wheel_gain_pct: Number(msg.last_wheel_tune.wheel_gain_pct ?? 15),
-            dqw_obs_scale_pct: Number(msg.last_wheel_tune.dqw_obs_scale_pct ?? 100),
-            fir_alpha_pct: Number(msg.last_wheel_tune.fir_alpha_pct ?? 65),
-            pitch_bias_cdeg: Number(msg.last_wheel_tune.pitch_bias_cdeg ?? 50),
+            wheel_gain_pct: Number(msg.last_wheel_tune.wheel_gain_pct ?? 35),
+            dqw_obs_scale_pct: Number(msg.last_wheel_tune.dqw_obs_scale_pct ?? 90),
+            fir_alpha_pct: Number(msg.last_wheel_tune.fir_alpha_pct ?? 50),
+            pitch_bias_cdeg: Number(msg.last_wheel_tune.pitch_bias_cdeg ?? 70),
           };
         }
       }
+      if (Array.isArray(msg.last_hip_offsets_mrad)) state.lastHipOffsetsMrad = msg.last_hip_offsets_mrad.slice(0, 4);
+      if (msg.last_hip_zero_ack) state.lastHipZeroAck = msg.last_hip_zero_ack;
       if (msg.pico_version) state.picoVersion = msg.pico_version;
       state.rlDump = msg.rl_dump || msg.status?.rl_dump || null;
       if (!msg.last_safe_profile && /^p[0-5]$/.test(String(state.rlDump?.profile || ""))) {
@@ -1289,13 +1387,22 @@
         state.lastWheelTune = a.wheel_tune;
         if (a.wheel_tune.supported && a.wheel_tune.ok) {
           state.wheelTuneDraft = {
-            wheel_gain_pct: Number(a.wheel_tune.wheel_gain_pct ?? 15),
-            dqw_obs_scale_pct: Number(a.wheel_tune.dqw_obs_scale_pct ?? 100),
-            fir_alpha_pct: Number(a.wheel_tune.fir_alpha_pct ?? 65),
-            pitch_bias_cdeg: Number(a.wheel_tune.pitch_bias_cdeg ?? 50),
+            wheel_gain_pct: Number(a.wheel_tune.wheel_gain_pct ?? 35),
+            dqw_obs_scale_pct: Number(a.wheel_tune.dqw_obs_scale_pct ?? 90),
+            fir_alpha_pct: Number(a.wheel_tune.fir_alpha_pct ?? 50),
+            pitch_bias_cdeg: Number(a.wheel_tune.pitch_bias_cdeg ?? 70),
           };
         }
         if (state.tab === 4) renderActiveTab(true);
+      } else if (a.cmd_id === 0x02 && a.ping_sensors && a.ok) {
+        state.lastHipOffsetsMrad = a.ping_sensors.offsets_mrad.slice(0, 4);
+        state.lastWrapEcho = `${a.ts || ""} [0x02] ${a.detail_message || "OK"}`;
+        if (state.tab === 2) put("v63-wrap-echo", state.lastWrapEcho);
+      } else if (a.cmd_id === 0x07 && a.hip_zero_custom && a.ok) {
+        state.lastHipOffsetsMrad = a.hip_zero_custom.offsets_mrad.slice(0, 4);
+        state.lastHipZeroAck = a.hip_zero_custom;
+        state.lastWrapEcho = `${a.ts || ""} [0x07] ${a.detail_message || a.hip_zero_custom.flash_label}`;
+        if (state.tab === 2) put("v63-wrap-echo", state.lastWrapEcho);
       } else if (a.cmd_id === 0x1F && a.hip_comp && a.ok) {
         const hidx = Number(a.hip_comp.hip_idx);
         state.hipComp[String(hidx)] = a.hip_comp;
@@ -1352,6 +1459,16 @@
           renderActiveTab(true);
         }
       }
+    } else if (type === "hip_wrap_result") {
+      const r = msg.data || {};
+      state.lastWrapEcho = r.message || (r.ok ? "0x02→0x07 完成" : "0x02→0x07 失敗");
+      if (Array.isArray(r.applied_offsets_mrad)) state.lastHipOffsetsMrad = r.applied_offsets_mrad.slice(0, 4);
+      else if (Array.isArray(r.base_offsets_mrad)) state.lastHipOffsetsMrad = r.base_offsets_mrad.slice(0, 4);
+      state.pendingWrapRecover = false;
+      clearTimeout(state.wrapConfirmTimer);
+      showAckBanner(`[0x02→0x07] ${state.lastWrapEcho}`, Boolean(r.ok));
+      if (state.tab === 2) put("v63-wrap-echo", state.lastWrapEcho);
+      paintWrapCardsAndPreview();
     } else if (type === "serial_ports") {
       state.serialPorts = msg.ports || [];
       if (state.status) state.status.pyserial_available = Boolean(msg.pyserial);
@@ -1634,6 +1751,57 @@
         state.guide.showGhost = !state.guide.showGhost;
         applyGuideFrame(false);
         renderActiveTab(true);
+        return;
+      case "hip-ping-sensors":
+        sendWs({ type: "ping_sensors" });
+        return;
+      case "hip-wrap-recover": {
+        const wrap = state.lastDetectedWrap;
+        if (!wrap || !wrap.detected || !Array.isArray(wrap.adjustments) || !wrap.adjustments.length) {
+          showAckBanner("目前無可自動恢復的 9:1 單圈跳變", false);
+          return;
+        }
+        if (!state.pendingWrapRecover) {
+          state.pendingWrapRecover = true;
+          clearTimeout(state.wrapConfirmTimer);
+          state.wrapConfirmTimer = setTimeout(() => {
+            state.pendingWrapRecover = false;
+            paintWrapCardsAndPreview();
+          }, 5000);
+          showAckBanner(`請在 5 秒內再次點擊確認執行 0x02→0x07（${window.MC02Ui.HIP_WRAP_SAFETY_CONFIRM_MSG}）`, false);
+          paintWrapCardsAndPreview();
+        } else {
+          clearTimeout(state.wrapConfirmTimer);
+          state.pendingWrapRecover = false;
+          sendWs({
+            type: "recover_hip_wrap",
+            adjustments: wrap.adjustments.map((a) => ({ hip_idx: a.hip_idx, remove_turns_m: a.remove_turns_m })),
+          });
+          paintWrapCardsAndPreview();
+        }
+        return;
+      }
+      case "hip-turn-preview": {
+        const parts = String(arg).split(":");
+        const hipIdx = Number(parts[0]);
+        const deltaQTurns = Number(parts[1]);
+        if (Number.isInteger(hipIdx) && hipIdx >= 0 && hipIdx <= 3 && (deltaQTurns === -1 || deltaQTurns === 1)) {
+          state.manualTurnPreview = { hipIdx, deltaQTurns };
+          paintWrapCardsAndPreview();
+        }
+        return;
+      }
+      case "hip-turn-apply": {
+        const pv = state.manualTurnPreview;
+        if (!pv) return;
+        state.manualTurnPreview = null;
+        sendWs({ type: "adjust_hip_turns", hip_idx: pv.hipIdx, delta_q_turns: pv.deltaQTurns });
+        paintWrapCardsAndPreview();
+        return;
+      }
+      case "hip-turn-cancel":
+        state.manualTurnPreview = null;
+        paintWrapCardsAndPreview();
         return;
       case "v63-zero": {
         const op = Number(arg);
