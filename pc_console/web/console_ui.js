@@ -129,7 +129,20 @@
     let badgeText = "UNIT 04";
     let badgeTone = "";
 
-    if (tlm && tlm.rl_fault) {
+    const histF5Ok = Boolean(
+      tlm && tlm.rl_fault === 5
+      && isHistoricalFault5NonBlocking(
+        tlm,
+        classifyStage0Readiness(
+          online && !stale ? tlm : null,
+          resolveStage0Active(st, resolveActiveProfileIdx(st)),
+          resolveActiveProfileIdx(st),
+          st ? st.lastSafeProfile : null
+        )
+      )
+    );
+
+    if (tlm && tlm.rl_fault && !histF5Ok) {
       ghostText = "FAULT";
       badgeText = "FAULT";
       badgeTone = "fail";
@@ -428,6 +441,7 @@
     `;
 
     return bandHtml(1, "無線鏈路與手柄橋接", "TRANSPORT // UDP-14550 // SERIAL // SIM", "", st, SVG_ICONS.dotArray(3, 10))
+      + renderWrapAlertHtml(st, "link")
       + `<div class="panels">
         ${panel(1, "傳輸模式選擇", activeMode.toUpperCase(), transportBody, false, { dotTitle: "TRANSPORT" })}
         ${panel(2, "鏈路健康與統計", "RX // 50HZ", healthBody, false, { dotTitle: "LINK HZ", spotTitle: true })}
@@ -722,6 +736,27 @@
             <button type="button" data-act="v63-zero:3" class="${st.pendingZeroOp === 3 ? "danger" : "caution-btn"}" ${disarmed ? "" : "disabled"} style="min-height:36px">${st.pendingZeroOp === 3 ? "再點確認寫 RAM (op=3)" : "小腿垂直寫入 RAM (op=3)"}</button>
           </div>
           <div class="well mono v63-echo" id="v63-zero-echo">${esc(st.lastZeroEcho || "尚未收到 0x14 標定應答")}</div>
+        </div>
+
+        <div class="well stack">
+          <div class="between">
+            <strong>9:1 單圈跳圈手動修正 (0x02 → 0x07 · 失能態)</strong>
+            <button type="button" data-act="hip-ping-sensors" style="flex:0 0 130px;min-height:28px">讀取零點 (0x02)</button>
+          </div>
+          <small>每 1 圈 = <code>±2π/9 rad (±698 mrad = ±40.0°)</code>。先點 <code>-1 圈</code> / <code>+1 圈</code> 預覽目標 <code>q_hip</code> 與 <code>pair_diff</code>，確認後依序執行 <code>0x02 → 0x07</code>（寫入 Sector 7 Flash，零上力）。</small>
+          <div class="wrap-turn-grid">
+            ${["LF", "LR", "RF", "RR"].map((code, i) => `
+              <div class="wrap-turn-row">
+                <div class="stack" style="gap:0"><strong>${code} (${i})</strong><small class="mono" id="hturn-q-${i}">${(st.tlm && Array.isArray(st.tlm.q_hip_rad)) ? `${Number(st.tlm.q_hip_rad[i]).toFixed(3)} rad` : "--"}</small></div>
+                <div class="row" style="flex:0 0 auto;gap:4px">
+                  <button type="button" data-act="hip-turn-preview:${i}:-1" ${disarmed ? "" : "disabled"}>-1 圈 (-40°)</button>
+                  <button type="button" data-act="hip-turn-preview:${i}:+1" ${disarmed ? "" : "disabled"}>+1 圈 (+40°)</button>
+                </div>
+              </div>
+            `).join("")}
+          </div>
+          <div class="well wrap-preview stack" id="hip-turn-preview-box" ${st.manualTurnPreview ? "" : "hidden"}></div>
+          <div class="well mono v63-echo" id="v63-wrap-echo">${esc(st.lastWrapEcho || (Array.isArray(st.lastHipOffsetsMrad) ? `已讀取零點 mrad: [${st.lastHipOffsetsMrad.join(", ")}]` : "尚未執行 0x02 / 0x07 零點讀寫"))}</div>
         </div>
 
         <div class="well stack">
@@ -1027,7 +1062,7 @@
         : (pc && pc.message ? pc.message : "尚未查詢 0x1A Stage-0 配置（預設 ramp=1200 / tau=1400 / ff=45 / timeout=3000）"));
 
     const wt = st.lastWheelTune || null;
-    const wtDraft = st.wheelTuneDraft || { wheel_gain_pct: 15, dqw_obs_scale_pct: 100, fir_alpha_pct: 65, pitch_bias_cdeg: 50 };
+    const wtDraft = st.wheelTuneDraft || { wheel_gain_pct: 35, dqw_obs_scale_pct: 90, fir_alpha_pct: 50, pitch_bias_cdeg: 70 };
     const wtUnsupported = Boolean(wt && wt.supported === false);
     const wtBadgeTxt = wtUnsupported ? "內置參數" : (wt && wt.ok ? (wt.modified ? "MODIFIED" : "DEFAULT") : "STANDBY");
     const wtBadgeCls = wtUnsupported ? "outline" : (wt && wt.ok ? (wt.modified ? "warn" : "") : "outline");
@@ -1035,7 +1070,7 @@
       ? (wt.message || WHEEL_TUNE_UNSUPPORTED_FALLBACK_MSG)
       : (wt && wt.ok
         ? `gain=${wt.wheel_gain_pct}% | dqw_obs=${wt.dqw_obs_scale_pct}% | fir_alpha=${wt.fir_alpha_pct}% | pitch_bias=${Number(wt.pitch_bias_deg).toFixed(2)}° (${wt.pitch_bias_cdeg}cdeg) | ${wt.modified ? "MOD" : "DEF"} | cfg=0x${Number(wt.config_version || 0).toString(16).padStart(8, "0").toUpperCase()}`
-        : (wt && wt.message ? wt.message : "尚未查詢 0x1B 輪控參數（預設 15% / 100% / 65% / +50cdeg）"));
+        : (wt && wt.message ? wt.message : "尚未查詢 0x1B 輪控參數（BOOT-3 預設 35% / 90% / 50% / +70cdeg）"));
 
     const hcMap = st.hipComp || {};
     const hcIdx = Number(st.hipCompEditIdx ?? 2);
@@ -1101,7 +1136,11 @@
           <div><label>|asym| (≤0.08)</label><output id="s0-val-asym">${s0m ? `${s0m.asym.toFixed(3)}` : "--"}</output></div>
         </div>
         <small id="s0-detail" class="${s0.state === "blocked" ? "failText" : (s0.ready ? "passText" : "")}">${s0.state === "blocked" ? esc(`超限軸: ${s0.violations.join(" | ")}`) : (s0.ready ? (s0.state === "crouch_direct" ? "當前已處於蹲姿窗口，啟動後將跳過 Stage-0 直接起立。" : "平地免墊啟動就緒：可直接從垂直小腿 / 未墊車尾狀態啟動 Stage-0 -> RL。") : "等待新鮮 0x82 遙測以評估平地起立就緒狀態。")}</small>
+        <div id="s0-fault-note" class="fault5-cleared-note" ${s0.historicalFault5Cleared ? "" : "hidden"}>
+          <small class="warnText"><strong>${esc(s0.faultNotice || HISTORICAL_FAULT5_CLEARED_MSG)}</strong></small>
+        </div>
       </div>
+      ${renderWrapAlertHtml(st, "policy")}
       <div class="well row" style="flex-wrap:wrap;gap:8px">
         <div class="group" style="flex:0 0 auto;min-width:210px">
           <button type="button" data-act="tr-preset:6000" aria-pressed="${launchDurMs === 6000}">6s</button>
@@ -1143,10 +1182,10 @@
           <span class="badge ${wtBadgeCls}" id="wt-badge">${esc(wtBadgeTxt)}</span>
         </div>
         <div class="grid-4">
-          <label class="stack"><small>wheel_gain_pct (0..50, 默15)</small><input type="number" id="wt-gain" min="-1" max="50" step="1" value="${esc(wtDraft.wheel_gain_pct)}"></label>
-          <label class="stack"><small>dqw_obs_scale_pct (50..100, 默100)</small><input type="number" id="wt-dqw" min="-1" max="100" step="1" value="${esc(wtDraft.dqw_obs_scale_pct)}"></label>
-          <label class="stack"><small>fir_alpha_pct (50..100, 默65)</small><input type="number" id="wt-fir" min="-1" max="100" step="1" value="${esc(wtDraft.fir_alpha_pct)}"></label>
-          <label class="stack"><small>pitch_bias_cdeg (-300..300, 默+50)</small><input type="number" id="wt-pitch" min="-300" max="300" step="5" value="${esc(wtDraft.pitch_bias_cdeg)}"></label>
+          <label class="stack"><small>wheel_gain_pct (0..50, 默35)</small><input type="number" id="wt-gain" min="-1" max="50" step="1" value="${esc(wtDraft.wheel_gain_pct)}"></label>
+          <label class="stack"><small>dqw_obs_scale_pct (50..100, 默90)</small><input type="number" id="wt-dqw" min="-1" max="100" step="1" value="${esc(wtDraft.dqw_obs_scale_pct)}"></label>
+          <label class="stack"><small>fir_alpha_pct (50..100, 默50)</small><input type="number" id="wt-fir" min="-1" max="100" step="1" value="${esc(wtDraft.fir_alpha_pct)}"></label>
+          <label class="stack"><small>pitch_bias_cdeg (-300..300, 默+70)</small><input type="number" id="wt-pitch" min="-300" max="300" step="5" value="${esc(wtDraft.pitch_bias_cdeg)}"></label>
         </div>
         <div class="row" style="flex-wrap:wrap">
           <button type="button" data-act="v63-wt:0">查詢輪控 (op=0)</button>
@@ -1182,9 +1221,11 @@
         <div class="well mono v63-echo" id="v63-hc-echo">${esc(hcEchoTxt)}</div>
       </div>
       <div class="well notice-list stack" style="gap:4px">
-        <strong>v4.1.0 Run 18+ 平地實車啟動須知</strong>
+        <strong>v4.2.0 BOOT-3 P4 平地實車啟動須知</strong>
+        <small>• <strong>P4 冷啟動預設 &amp; BOOT-3 輪控預設</strong>：冷啟動預設 <code>P4 stand8_full</code>（8s，<code>18.0/4.1633 Nm</code>，<code>start 40° (0.766) / run 50° (0.643)</code>，<code>timeout 4.0s</code>，Stage-0 <code>1200/1400/45/3000</code>）；<code>0x1B</code> BOOT-3 凍結預設為 <code>[35, 90, 50, +70 cdeg]</code>（<code>wheel_gain 35%</code> / <code>dqw_obs 90%</code> / <code>fir_alpha 50%</code> / <code>pitch_bias +0.70°</code>）。</small>
+        <small>• <strong>9:1 上電單髖跳圈自動恢復 (0x02 → 0x07)</strong>：未動車斷電重上電後，若單髖邊界跳變 <code>±2π/9 rad (±698 mrad = ±40°)</code>，可在失能靜止態一鍵執行 <code>0x02 → 0x07</code> 寫入 Sector 7 Flash（零上力、免重標定），或於 <code>03 POSE</code> 使用手動 <code>±1 圈</code> 預覽修正。</small>
         <small>• <strong>≥2s 靜止再上力</strong>：失能態 Mahony <code>kp=1.50 / ki=0.02</code> 需至少靜置 2 秒收斂陀螺零偏，上力切換至運行態 <code>0.08 / 0.002</code> 前切勿搬動車體。</small>
-        <small>• <strong>P4 主力平地自主起身（40°/50°）</strong>：<code>P4 stand8_full</code>（8s，<code>18.0/4.1633 Nm</code>，<code>start 40° (0.766) / run 50° (0.643)</code>，<code>timeout 4.0s</code>，Stage-0 預設 <code>1200/1400/45/3000</code>）為主力預設檔位，UI 門檻由 <code>0x18 0xFF</code> 實車 ACK 自動覆蓋。</small>
+        <small>• <strong>歷史鎖存 fault==5 非阻塞</strong>：失能且 <code>rl_mode=0</code>、全 6 電機與 IMU 在線且即時姿態綠燈時，舊 <code>rl_fault=5</code> 不再阻塞起立。</small>
         <small>• <strong>RF 解耦補償預設</strong>：<code>{180, 130, 240, 3000}</code>（LF/LR/RR <code>{100, 100, 0, 1800}</code>），UI 硬上限 <code>max_tau ≤ 3000 cNm</code>；在線健康髖嚴禁發 <code>0x15</code> 清錯。</small>
         <small>• <strong>啟動前電池電壓檢查</strong>：建議靜置電壓 <strong>≥ 23.0 V</strong>；實測 Run 1 峰值負載 <code>295.5 W / 15.34 A</code> 時母線電壓由 <code>22.70 V</code> 壓降至 <code>19.26 V</code>，低電量測試前請先充電或監控 WPM-PRO 壓降。</small>
       </div>
@@ -1212,7 +1253,7 @@
     const disarmedNow = !tlm.is_armed && !tlm.is_hw_enabled && !tlm.is_ds5_deadman;
     const v63QuickBody = `
       <div class="v63-sync-strip">
-        <span class="badge knock">${esc(specs.firmware_sync_tag || "v6.3 Wave 2 · Run 18+ · 自适应")}</span>
+        <span class="badge knock">${esc(specs.firmware_sync_tag || "v6.3 Wave 2 · BOOT-3 P4 · 自适应")}</span>
         <div class="bus-iso-chip"><strong>FDCAN1</strong><span>${esc(specs.bus_fdcan1_summary || "FDCAN1: 四髖 CyberGear (LF=5, LR=3, RF=4, RR=2)")}</span></div>
         <div class="bus-iso-chip"><strong>FDCAN2</strong><span>${esc(specs.bus_fdcan2_summary || "FDCAN2: 雙輪電調 / 雲台 (硬隔離)")}</span></div>
       </div>
@@ -1486,6 +1527,239 @@
 
   const PRECROUCH_UNSUPPORTED_FALLBACK_MSG = "固件默认随档位自动启用（P0/P2–P5 开启，P1 关闭）";
   const WHEEL_TUNE_UNSUPPORTED_FALLBACK_MSG = "固件使用内置轮控参数（暂未启用 0x1B 在线调参）";
+  const ONE_ROTOR_TURN_RAD = (2 * Math.PI) / 9;
+  const ONE_ROTOR_TURN_MRAD = ONE_ROTOR_TURN_RAD * 1000;
+  const HIP_SIGNS = [-1, -1, 1, 1];
+  const HIP_MIRROR_INDEX = [2, 3, 0, 1];
+  const HIP_CODES = ["LF", "LR", "RF", "RR"];
+  const HIP_ZERO_CUSTOM_LIMIT_MRAD = 12500;
+  const HIP_WRAP_SAFETY_CONFIRM_MSG = "仅在未动车/物理姿态与对侧对称时使用";
+  const HISTORICAL_FAULT5_CLEARED_MSG = "上次锁存故障: 超限 (已修正，可直接起立)";
+
+  function hipWrapDeltaOffsetMrad(hipIdx, removeTurnsM) {
+    if (!Number.isInteger(hipIdx) || hipIdx < 0 || hipIdx > 3 || !Number.isInteger(removeTurnsM)) {
+      throw new Error(`Invalid hip wrap args: hipIdx=${hipIdx}, removeTurnsM=${removeTurnsM}`);
+    }
+    return Math.round(HIP_SIGNS[hipIdx] * removeTurnsM * ONE_ROTOR_TURN_MRAD);
+  }
+
+  function fmtSigned(v, d = 3) {
+    const n = Number(v || 0);
+    return `${n >= 0 ? "+" : ""}${n.toFixed(d)}`;
+  }
+
+  function detectHipWrap(tlm, opts = {}) {
+    const connected = opts.connected !== undefined ? Boolean(opts.connected) : true;
+    const fresh = opts.fresh !== undefined ? Boolean(opts.fresh) : true;
+    const knownOffsets = Array.isArray(opts.knownOffsetsMrad) ? opts.knownOffsetsMrad : null;
+    if (!connected || !fresh || !tlm) return { detected: false, reason: "not_connected_or_stale", adjustments: [] };
+    if (tlm.is_armed || tlm.is_hw_enabled || tlm.is_ds5_deadman || Number(tlm.rl_mode || 0) !== 0) {
+      return { detected: false, reason: "not_disarmed", adjustments: [] };
+    }
+    const mask = Number(tlm.motor_online_mask || 0);
+    if ((mask & 0x3F) !== 0x3F || !tlm.are_hips_online || !tlm.are_wheels_online) {
+      return { detected: false, reason: "motors_offline", adjustments: [] };
+    }
+    if (!Array.isArray(tlm.q_hip_rad) || tlm.q_hip_rad.length !== 4
+      || !Array.isArray(tlm.p_hip_raw_rad) || tlm.p_hip_raw_rad.length !== 4
+      || !Array.isArray(tlm.gyro_rad_s) || tlm.gyro_rad_s.length !== 3) {
+      return { detected: false, reason: "missing_fields", adjustments: [] };
+    }
+    const q = tlm.q_hip_rad.map(Number);
+    const pRaw = tlm.p_hip_raw_rad.map(Number);
+    const gyro = tlm.gyro_rad_s.map(Number);
+    if (![...q, ...pRaw, ...gyro].every(Number.isFinite)) {
+      return { detected: false, reason: "non_finite", adjustments: [] };
+    }
+    const gyroNorm = Math.hypot(gyro[0], gyro[1], gyro[2]);
+    if (gyroNorm >= 0.15) return { detected: false, reason: "not_stationary", adjustments: [] };
+
+    const offending = new Set();
+    for (let k = 0; k < 4; k++) {
+      if (Math.abs(q[k]) >= 1.30) offending.add(k);
+    }
+    const diffL = q[0] - q[1];
+    const diffR = q[2] - q[3];
+    if (diffL <= -1.28 || diffL >= 1.06) { offending.add(0); offending.add(1); }
+    if (diffR <= -1.28 || diffR >= 1.06) { offending.add(2); offending.add(3); }
+    if (Math.abs(q[0] - q[2]) > 0.50) { offending.add(0); offending.add(2); }
+    if (Math.abs(q[1] - q[3]) > 0.50) { offending.add(1); offending.add(3); }
+    if (!offending.size) return { detected: false, reason: "no_trigger", adjustments: [] };
+
+    const hasKnown = knownOffsets && knownOffsets.length === 4 && knownOffsets.every((v) => Number.isFinite(Number(v)));
+    const baseOffsets = [0, 1, 2, 3].map((k) => (
+      hasKnown ? Math.round(Number(knownOffsets[k])) : Math.round((pRaw[k] - HIP_SIGNS[k] * q[k]) * 1000)
+    ));
+
+    function evalCandidate(moves) {
+      const qNew = q.slice();
+      const details = [];
+      let totalAbsM = 0;
+      for (const [k, m] of moves) {
+        const qAfter = q[k] - m * ONE_ROTOR_TURN_RAD;
+        qNew[k] = qAfter;
+        const deltaMrad = hipWrapDeltaOffsetMrad(k, m);
+        const estOff = baseOffsets[k] + deltaMrad;
+        if (estOff < -HIP_ZERO_CUSTOM_LIMIT_MRAD || estOff > HIP_ZERO_CUSTOM_LIMIT_MRAD) return null;
+        totalAbsM += Math.abs(m);
+        details.push([k, m, qAfter, deltaMrad, estOff]);
+      }
+      if (qNew.some((v) => Math.abs(v) >= 1.25)) return null;
+      const diffLNew = qNew[0] - qNew[1];
+      const diffRNew = qNew[2] - qNew[3];
+      if (!(diffLNew > -1.24 && diffLNew < 1.02 && diffRNew > -1.24 && diffRNew < 1.02)) return null;
+      const adjs = [];
+      let maxRes = 0;
+      let sumRes = 0;
+      for (const [k, m, qAfter, deltaMrad, estOff] of details) {
+        const res = Math.abs(qNew[k] - qNew[HIP_MIRROR_INDEX[k]]);
+        if (res > 0.25) return null;
+        if (res > maxRes) maxRes = res;
+        sumRes += res;
+        adjs.push({
+          hip_idx: k,
+          hip_code: HIP_CODES[k],
+          remove_turns_m: m,
+          delta_q_turns: -m,
+          q_before: Number(q[k].toFixed(4)),
+          q_after: Number(qAfter.toFixed(4)),
+          delta_offset_mrad: deltaMrad,
+          estimated_offset_mrad: estOff,
+          mirror_residual_rad: Number(res.toFixed(4)),
+        });
+      }
+      return {
+        rank: [totalAbsM, maxRes, sumRes],
+        adjs,
+        qNew: qNew.map((v) => Number(v.toFixed(4))),
+        pairDiffAfter: [Number(diffLNew.toFixed(4)), Number(diffRNew.toFixed(4))],
+      };
+    }
+
+    function better(a, b) {
+      if (!b) return true;
+      for (let i = 0; i < 3; i++) {
+        if (a.rank[i] !== b.rank[i]) return a.rank[i] < b.rank[i];
+      }
+      return false;
+    }
+
+    const turnsOrder = [-1, 1, -2, 2];
+    let best = null;
+    let bestPass = 0;
+    const sortedOff = Array.from(offending).sort((a, b) => a - b);
+    for (const k of sortedOff) {
+      if (Math.abs(q[HIP_MIRROR_INDEX[k]]) >= 1.30) continue;
+      for (const m of turnsOrder) {
+        const cand = evalCandidate([[k, m]]);
+        if (cand && better(cand, best)) { best = cand; bestPass = 1; }
+      }
+    }
+    if (!best) {
+      for (const kf of [0, 2]) {
+        if (!offending.has(kf) || Math.abs(q[HIP_MIRROR_INDEX[kf]]) >= 1.30) continue;
+        for (const kr of [1, 3]) {
+          if (!offending.has(kr) || Math.abs(q[HIP_MIRROR_INDEX[kr]]) >= 1.30) continue;
+          for (const m1 of turnsOrder) {
+            for (const m2 of turnsOrder) {
+              const cand = evalCandidate([[kf, m1], [kr, m2]]);
+              if (cand && better(cand, best)) { best = cand; bestPass = 2; }
+            }
+          }
+        }
+      }
+    }
+    if (!best) return { detected: false, reason: "no_valid_wrap_candidate", adjustments: [] };
+
+    const parts = best.adjs.map((a) => `${a.hip_code} ${fmtSigned(a.q_before, 3)} -> ${fmtSigned(a.q_after, 3)} rad (${a.delta_q_turns >= 0 ? "+" : ""}${a.delta_q_turns} 圈)`);
+    const summary = best.adjs.length === 1
+      ? `检测到上电单髋跳圈（未动车 9:1 编码器 ±40° 边界跳变）: ${parts[0]}`
+      : `检测到上电双髋跳圈（未动车 9:1 编码器 ±40° 边界跳变）: ${parts.join(", ")}`;
+    return {
+      detected: true,
+      reason: "wrap_detected",
+      pass_num: bestPass,
+      adjustments: best.adjs,
+      q_after_rad: best.qNew,
+      pair_diff_after_rad: best.pairDiffAfter,
+      summary,
+      confirm_prompt: HIP_WRAP_SAFETY_CONFIRM_MSG,
+    };
+  }
+
+  function renderWrapAlertHtml(st, idPrefix) {
+    const wrap = st && st.lastDetectedWrap && st.lastDetectedWrap.detected ? st.lastDetectedWrap : null;
+    const pending = Boolean(st && st.pendingWrapRecover);
+    const echo = st && st.lastWrapEcho ? String(st.lastWrapEcho) : "";
+    return `<div id="wrap-card-${esc(idPrefix)}" class="well wrap-card stack" style="gap:6px;margin-bottom:10px" ${wrap ? "" : "hidden"}>
+      <div class="between" style="flex-wrap:wrap;gap:6px">
+        <strong id="wrap-summary-${esc(idPrefix)}" class="warnText">${wrap ? esc(wrap.summary) : ""}</strong>
+        <button type="button" id="wrap-btn-${esc(idPrefix)}" data-act="hip-wrap-recover" class="${pending ? "danger" : "caution-btn"}" style="flex:0 0 auto">${pending ? "再次點擊確認執行 0x02→0x07" : "一鍵恢復 (0x02→0x07)"}</button>
+      </div>
+      <div class="between" style="flex-wrap:wrap;gap:6px">
+        <small>${esc(HIP_WRAP_SAFETY_CONFIRM_MSG)}（僅寫入目標髖零點至 Sector 7 Flash，零上力）</small>
+        <small id="wrap-echo-${esc(idPrefix)}" class="mono">${esc(echo)}</small>
+      </div>
+    </div>`;
+  }
+
+  function isHistoricalFault5NonBlocking(tlm, stage0Res) {
+    if (!tlm || !stage0Res || !stage0Res.ready) return false;
+    return (
+      !tlm.is_armed
+      && !tlm.is_hw_enabled
+      && !tlm.is_ds5_deadman
+      && Number(tlm.rl_mode || 0) === 0
+      && Number(tlm.rl_fault || 0) === 5
+      && (Number(tlm.motor_online_mask || 0) & 0x3F) === 0x3F
+      && Boolean(tlm.are_hips_online)
+      && Boolean(tlm.are_wheels_online)
+      && Boolean(tlm.is_imu_online)
+    );
+  }
+
+  function applyFaultPolicyJs(result, tlm) {
+    result.historicalFault5Cleared = false;
+    result.faultBlocked = false;
+    result.faultNotice = "";
+    if (!tlm || (Number(tlm.rl_fault || 0) === 0 && Number(tlm.rl_mode || 0) !== 3)) {
+      return result;
+    }
+    if (isHistoricalFault5NonBlocking(tlm, result)) {
+      result.historicalFault5Cleared = true;
+      result.faultNotice = HISTORICAL_FAULT5_CLEARED_MSG;
+      return result;
+    }
+    const axes = Array.isArray(result.violatingAxes) ? result.violatingAxes.slice() : [];
+    const viols = Array.isArray(result.violations) ? result.violations.slice() : [];
+    let msg = "";
+    if (Number(tlm.rl_mode || 0) === 3) {
+      msg = `rl_mode=3 故障鎖態 (${tlm.rl_fault_name || `fault=${tlm.rl_fault}`})`;
+      if (!axes.includes("fault")) axes.push("fault");
+      viols.push(msg);
+    } else if (Number(tlm.rl_fault || 0) !== 5 && Number(tlm.rl_fault || 0) !== 0) {
+      msg = `鎖存故障 ${tlm.rl_fault_name || `fault=${tlm.rl_fault}`} 不可自動放行`;
+      if (!axes.includes("fault")) axes.push("fault");
+      viols.push(msg);
+    } else if ((Number(tlm.motor_online_mask || 0) & 0x3F) !== 0x3F
+      || !tlm.are_hips_online || !tlm.are_wheels_online || !tlm.is_imu_online) {
+      msg = `電機/IMU 未全部在線 (mask=0x${(Number(tlm.motor_online_mask || 0) & 0x3F).toString(16).toUpperCase().padStart(2, "0")})`;
+      if (!axes.includes("nodes")) axes.push("nodes");
+      viols.push(msg);
+    } else {
+      msg = "上次鎖存故障: 超限 (當前姿態尚未恢復綠燈)";
+    }
+    result.state = "blocked";
+    result.stateNum = 3;
+    result.ready = false;
+    result.badgeCls = "fail";
+    result.label = "超限拦截";
+    result.faultBlocked = true;
+    result.faultNotice = msg;
+    result.violatingAxes = axes;
+    result.violations = viols;
+    return result;
+  }
 
   function resolveActiveProfileIdx(st) {
     if (st && st.lastSafeProfile && Number.isInteger(Number(st.lastSafeProfile.profile_idx))) {
@@ -1557,6 +1831,9 @@
         metrics: null,
         violatingAxes: [],
         violations: [],
+        historicalFault5Cleared: false,
+        faultBlocked: false,
+        faultNotice: "",
       };
     }
     const [q0, q1, q2, q3] = qs;
@@ -1595,7 +1872,7 @@
       && upZ >= 0.966
     );
     if (crouchOk) {
-      return {
+      return applyFaultPolicyJs({
         state: "crouch_direct",
         stateNum: 1,
         ready: true,
@@ -1607,7 +1884,7 @@
         metrics,
         violatingAxes: [],
         violations: [],
-      };
+      }, tlm);
     }
     if (
       active
@@ -1616,7 +1893,7 @@
       && diffR > -1.28 && diffR < 1.06
       && upZ >= limits.min_up_z
     ) {
-      return {
+      return applyFaultPolicyJs({
         state: "stage0_ready",
         stateNum: 2,
         ready: true,
@@ -1628,7 +1905,7 @@
         metrics,
         violatingAxes: [],
         violations: [],
-      };
+      }, tlm);
     }
 
     const violatingAxes = [];
@@ -1653,7 +1930,7 @@
       violatingAxes.push("crouch");
       violations.push(`Stage-0 關閉，未滿足蹲姿窗口 (fold=${foldL.toFixed(2)}/${foldR.toFixed(2)}, swing=${swingL.toFixed(2)}/${swingR.toFixed(2)}, asym=${asym.toFixed(3)})`);
     }
-    return {
+    return applyFaultPolicyJs({
       state: "blocked",
       stateNum: 3,
       ready: false,
@@ -1665,7 +1942,7 @@
       metrics,
       violatingAxes,
       violations,
-    };
+    }, tlm);
   }
 
   global.MC02Ui = {
@@ -1682,6 +1959,15 @@
     formatTimedLaunchLabel,
     resolveStage0Active,
     classifyStage0Readiness,
+    ONE_ROTOR_TURN_RAD,
+    ONE_ROTOR_TURN_MRAD,
+    HIP_SIGNS,
+    HIP_CODES,
+    HIP_WRAP_SAFETY_CONFIRM_MSG,
+    HISTORICAL_FAULT5_CLEARED_MSG,
+    hipWrapDeltaOffsetMrad,
+    detectHipWrap,
+    isHistoricalFault5NonBlocking,
     renderLinkTab,
     renderInputTab,
     renderPoseTab,

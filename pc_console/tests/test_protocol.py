@@ -302,7 +302,7 @@ class ProtocolAndKeymapTest(unittest.TestCase):
         self.assertEqual(proto.ZERO_FLOOR_OP_CHECK, 0)
         self.assertEqual(proto.ZERO_FLOOR_OP_COMMIT, 1)
         self.assertEqual(proto.ZERO_FLOOR_OP_SHOW, 2)
-        self.assertEqual(proto.FIRMWARE_SYNC_TAG, "v6.3 Wave 2 · Run 18+ · 自适应")
+        self.assertEqual(proto.FIRMWARE_SYNC_TAG, "v6.3 Wave 2 · BOOT-3 P4 · 自适应")
         self.assertEqual(proto.ACK_DETAIL_HIP_ONLINE_HEALTHY, 0x1501)
         ack_1501 = proto.AckFrame(
             seq=80,
@@ -599,7 +599,7 @@ class ProtocolAndKeymapTest(unittest.TestCase):
     def test_v401_0x1a_precrouch_cfg_and_stage0_3state_gates(self):
         from mc02_console import VERSION
 
-        self.assertEqual(VERSION, "4.1.0")
+        self.assertEqual(VERSION, "4.2.0")
         self.assertEqual(proto.ACT_SET_PRECROUCH_CFG, 0x1A)
         self.assertEqual(proto.LAUNCH_DURATION_PRESETS_S, (6, 8, 10))
         self.assertEqual(proto.BATTERY_RECOMMENDED_MIN_V, 23.0)
@@ -926,6 +926,191 @@ class ProtocolAndKeymapTest(unittest.TestCase):
         self.assertFalse(wt_u["supported"])
         self.assertEqual(wt_u["message"], "固件使用内置轮控参数（暂未启用 0x1B 在线调参）")
         self.assertEqual(ack_1b_unsup.to_dict()["detail_message"], "固件使用内置轮控参数（暂未启用 0x1B 在线调参）")
+
+    def test_v420_0x02_0x07_wrap_detector_fault5_and_boot3(self):
+        import math
+
+        # 1. Re-enabled 0x02 & 0x07; 0x03..0x06, 0x08 remain deprecated; 0x12 remains retired
+        self.assertNotIn(proto.ACT_PING_SENSORS, proto.DEPRECATED_ACT_IDS)
+        self.assertNotIn(proto.ACT_SET_HIP_ZERO_CUSTOM, proto.DEPRECATED_ACT_IDS)
+        for dep_id in (0x03, 0x04, 0x05, 0x06, 0x08):
+            self.assertIn(dep_id, proto.DEPRECATED_ACT_IDS)
+        self.assertIn(proto.ACT_ZERO_HIPS_FLOOR, proto.RETIRED_ACT_IDS)
+
+        # BOOT-3 frozen 0x1B defaults
+        self.assertEqual(
+            (
+                proto.WHEEL_TUNE_GAIN_DEFAULT,
+                proto.WHEEL_TUNE_DQW_DEFAULT,
+                proto.WHEEL_TUNE_FIR_DEFAULT,
+                proto.WHEEL_TUNE_PITCH_BIAS_DEFAULT,
+            ),
+            (35, 90, 50, 70),
+        )
+        self.assertEqual(proto.FIRMWARE_SYNC_TAG, "v6.3 Wave 2 · BOOT-3 P4 · 自适应")
+
+        # 2. 0x02 & 0x07 encoding / validation / ACK parsing (incl. Sector 7 Flash status)
+        raw02 = proto.encode_ping_sensors(seq=5)
+        self.assertEqual(len(raw02), 28)
+        self.assertEqual(raw02[4], 0x02)
+        self.assertEqual(raw02[5:26], b"\x00" * 21)
+        ack02 = proto.AckFrame(
+            seq=5,
+            cmd_id=proto.ACT_PING_SENSORS,
+            status=proto.ACK_OK,
+            result_i16=(168, -1987, -168, -104),
+            detail_u32=0x3F,
+        )
+        p02 = proto.parse_ping_sensors_ack(ack02)
+        self.assertTrue(p02["ok"])
+        self.assertEqual(p02["offsets_mrad"], [168, -1987, -168, -104])
+        self.assertEqual(p02["motor_online_mask"], 0x3F)
+        self.assertIn("168/-1987/-168/-104 mrad", ack02.to_dict()["detail_message"])
+
+        raw07 = proto.encode_hip_zero_custom(seq=6, offsets_mrad=[168, -1987, -168, 594])
+        self.assertEqual(len(raw07), 28)
+        self.assertEqual(raw07[4], 0x07)
+        self.assertEqual(raw07[5], 0)
+        self.assertEqual(struct.unpack_from("<4h", raw07, 6), (168, -1987, -168, 594))
+        self.assertEqual(raw07[14:26], b"\x00" * 12)
+        for bad_offsets in (
+            [0, 0, 0],
+            [12501, 0, 0, 0],
+            [0, -12501, 0, 0],
+            [True, 0, 0, 0],
+            [1.5, 0, 0, 0],
+        ):
+            with self.assertRaises(ValueError):
+                proto.encode_hip_zero_custom(seq=6, offsets_mrad=bad_offsets)
+
+        for rsv, exp_status, exp_text in (
+            (1, "persisted", "Sector 7 Flash persisted OK"),
+            (2, "flash_error", "Sector 7 Flash write error (RAM updated)"),
+            (0, "ram_only", "legacy RAM-only"),
+        ):
+            ack07 = proto.AckFrame(
+                seq=6,
+                cmd_id=proto.ACT_SET_HIP_ZERO_CUSTOM,
+                status=proto.ACK_OK,
+                result_i16=(168, -1987, -168, 594),
+                detail_u32=0x20261231,
+                reserved_u32=rsv,
+            )
+            p07 = proto.parse_hip_zero_custom_ack(ack07)
+            self.assertTrue(p07["ok"])
+            self.assertEqual(p07["flash_status"], exp_status)
+            self.assertIn(exp_text, ack07.to_dict()["detail_message"])
+
+        # 3. Exact 9:1 wrap delta math for all 4 hip signs & +/-1, +/-2 turns
+        self.assertAlmostEqual(proto.ONE_ROTOR_TURN_RAD, 2.0 * math.pi / 9.0, places=9)
+        self.assertEqual(proto.hip_wrap_delta_offset_mrad(0, 1), -698)   # LF m=+1 (-1 turn) -> -698
+        self.assertEqual(proto.hip_wrap_delta_offset_mrad(0, -1), 698)   # LF m=-1 (+1 turn) -> +698
+        self.assertEqual(proto.hip_wrap_delta_offset_mrad(1, 2), -1396)  # LR m=+2 (-2 turns) -> -1396
+        self.assertEqual(proto.hip_wrap_delta_offset_mrad(2, -2), -1396) # RF m=-2 (+2 turns) -> -1396
+        self.assertEqual(proto.hip_wrap_delta_offset_mrad(3, 1), 698)    # RR m=+1 (-1 turn) -> +698
+        self.assertEqual(proto.hip_wrap_delta_offset_mrad(3, -1), -698)  # RR m=-1 (+1 turn) -> -698
+
+        base_flags = (
+            proto.TLM_STATUS_IMU_ONLINE
+            | proto.TLM_STATUS_HIPS_ONLINE
+            | proto.TLM_STATUS_WHEELS_ONLINE
+        )
+        turn = proto.ONE_ROTOR_TURN_RAD
+
+        # Live RR wrap case: RR +1.854 vs LR +1.156 (offset -104 -> +594 mrad)
+        def _mk_tlm(q_hip, *, known_off=None, gyro=(0.01, 0.0, 0.0), flags=base_flags, mask=0x3F, rl_mode=0, rl_fault=0, up_z=0.98):
+            offs = known_off or [168, -1987, -168, -104]
+            p_raw = tuple(offs[i] / 1000.0 + proto.HIP_SIGNS[i] * q_hip[i] for i in range(4))
+            return proto.TelemetryFrame(
+                status_flags=flags,
+                motor_online_mask=mask,
+                rl_mode=rl_mode,
+                rl_fault=rl_fault,
+                q_hip_rad=tuple(q_hip),
+                p_hip_raw_rad=p_raw,
+                gyro_rad_s=gyro,
+                up_in_body=(0.0, 0.0, up_z),
+            )
+
+        res_rr = proto.detect_hip_wrap(
+            _mk_tlm((0.724, 1.156, 0.724, 1.854), known_off=[168, -1987, -168, -104]),
+            connected=True,
+            fresh=True,
+            known_offsets_mrad=[168, -1987, -168, -104],
+        )
+        self.assertTrue(res_rr["detected"])
+        self.assertEqual(res_rr["pass_num"], 1)
+        a_rr = res_rr["adjustments"][0]
+        self.assertEqual(a_rr["hip_idx"], 3)
+        self.assertEqual(a_rr["remove_turns_m"], 1)
+        self.assertEqual(a_rr["delta_q_turns"], -1)
+        self.assertEqual(a_rr["delta_offset_mrad"], 698)
+        self.assertEqual(a_rr["estimated_offset_mrad"], 594)
+        self.assertIn("RR +1.854 -> +1.156 rad (-1 圈)", res_rr["summary"])
+        self.assertEqual(res_rr["confirm_prompt"], "仅在未动车/物理姿态与对侧对称时使用")
+
+        # Single-hip wrap on LF (+1 turn needed), LR (-2 turns needed), RF (+2 turns needed)
+        res_lf = proto.detect_hip_wrap(_mk_tlm((0.724 - turn, 0.40, 0.724, 0.40)))
+        self.assertTrue(res_lf["detected"])
+        self.assertEqual((res_lf["adjustments"][0]["hip_idx"], res_lf["adjustments"][0]["remove_turns_m"]), (0, -1))
+        self.assertEqual(res_lf["adjustments"][0]["delta_offset_mrad"], 698)
+
+        res_lr2 = proto.detect_hip_wrap(_mk_tlm((0.40, 0.20 + 2 * turn, 0.40, 0.20)))
+        self.assertTrue(res_lr2["detected"])
+        self.assertEqual((res_lr2["adjustments"][0]["hip_idx"], res_lr2["adjustments"][0]["remove_turns_m"]), (1, 2))
+        self.assertEqual(res_lr2["adjustments"][0]["delta_offset_mrad"], -1396)
+
+        res_rf2 = proto.detect_hip_wrap(_mk_tlm((0.724, 1.156, 0.724 - 2 * turn, 1.156)))
+        self.assertTrue(res_rf2["detected"])
+        self.assertEqual((res_rf2["adjustments"][0]["hip_idx"], res_rf2["adjustments"][0]["remove_turns_m"]), (2, -2))
+        self.assertEqual(res_rf2["adjustments"][0]["delta_offset_mrad"], -1396)
+
+        # Pass 2 dual-hip wrap on distinct mirror pairs (LF + RR both >= 1.30 rad)
+        res_dual = proto.detect_hip_wrap(_mk_tlm((0.724 + turn, 1.156, 0.724, 1.156 + turn)))
+        self.assertTrue(res_dual["detected"])
+        self.assertEqual(res_dual["pass_num"], 2)
+        self.assertEqual([(a["hip_idx"], a["remove_turns_m"]) for a in res_dual["adjustments"]], [(0, 1), (3, 1)])
+
+        # False-positive rejections
+        self.assertFalse(proto.detect_hip_wrap(_mk_tlm((0.40, 0.20, 0.75, 0.20)))["detected"])  # real 0.35 rad asym
+        self.assertFalse(proto.detect_hip_wrap(_mk_tlm((0.40, 0.20, 1.38, 0.20)))["detected"])  # 0.98 rad non-wrap
+        self.assertFalse(proto.detect_hip_wrap(_mk_tlm((0.724, 1.156, 0.724, 1.854), gyro=(0.20, 0.0, 0.0)))["detected"])
+        self.assertFalse(proto.detect_hip_wrap(_mk_tlm((0.724, 1.156, 0.724, 1.854), flags=base_flags | proto.TLM_STATUS_ARMED))["detected"])
+        self.assertFalse(proto.detect_hip_wrap(_mk_tlm((0.724, 1.156, 0.724, 1.854), rl_mode=2))["detected"])
+        self.assertFalse(proto.detect_hip_wrap(_mk_tlm((0.724, 1.156, 0.724, 1.854), mask=0x3E))["detected"])
+        self.assertFalse(proto.detect_hip_wrap(_mk_tlm((0.724, 1.156, 0.724, 1.854)), fresh=False)["detected"])
+        self.assertFalse(proto.detect_hip_wrap(_mk_tlm((0.724, 1.156, 0.724, 1.854)), connected=False)["detected"])
+        self.assertFalse(
+            proto.detect_hip_wrap(
+                _mk_tlm((0.724, 1.156, 0.724, 1.854), known_off=[0, 0, 0, 12200]),
+                known_offsets_mrad=[0, 0, 0, 12200],
+            )["detected"]
+        )
+
+        # 4. Historical latched rl_fault==5 non-blocking readiness rule
+        tlm_f5_ok = _mk_tlm((0.40, 0.20, 0.40, 0.20), rl_mode=0, rl_fault=5, up_z=0.98)
+        r_f5_ok = proto.classify_stage0_readiness(tlm_f5_ok, stage0_active=True, profile_idx=4)
+        self.assertTrue(r_f5_ok["ready"])
+        self.assertTrue(r_f5_ok["historical_fault5_cleared"])
+        self.assertFalse(r_f5_ok["fault_blocked"])
+        self.assertEqual(r_f5_ok["fault_notice"], "上次锁存故障: 超限 (已修正，可直接起立)")
+
+        # Still blocks rl_mode==3, non-5 fault, offline motor, or out-of-range live pose
+        r_m3 = proto.classify_stage0_readiness(_mk_tlm((0.40, 0.20, 0.40, 0.20), rl_mode=3, rl_fault=5), stage0_active=True, profile_idx=4)
+        self.assertFalse(r_m3["ready"])
+        self.assertTrue(r_m3["fault_blocked"])
+
+        r_f4 = proto.classify_stage0_readiness(_mk_tlm((0.40, 0.20, 0.40, 0.20), rl_mode=0, rl_fault=4), stage0_active=True, profile_idx=4)
+        self.assertFalse(r_f4["ready"])
+        self.assertTrue(r_f4["fault_blocked"])
+
+        r_off = proto.classify_stage0_readiness(_mk_tlm((0.40, 0.20, 0.40, 0.20), rl_mode=0, rl_fault=5, mask=0x3E), stage0_active=True, profile_idx=4)
+        self.assertFalse(r_off["ready"])
+        self.assertIn("nodes", r_off["violating_axes"])
+
+        r_bad_pose = proto.classify_stage0_readiness(_mk_tlm((0.724, 1.156, 0.724, 1.854), rl_mode=0, rl_fault=5), stage0_active=True, profile_idx=4)
+        self.assertFalse(r_bad_pose["ready"])
+        self.assertTrue(r_bad_pose["fault_blocked"])
 
 
 if __name__ == "__main__":

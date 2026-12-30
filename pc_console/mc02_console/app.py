@@ -8,7 +8,7 @@ import secrets
 import time
 from datetime import datetime
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Sequence, Tuple
 from urllib.parse import parse_qs
 
 from . import PROTOCOL_TAG, VERSION
@@ -130,6 +130,7 @@ class Mc02ConsoleApp:
         self._cmd_seq: int = 1
         self._cli_tx_seq: int = 1
         self._pending_requests: Dict[Tuple[int, int], int] = {}
+        self._ack_waiters: Dict[Tuple[int, int], asyncio.Future] = {}
         self._probe_requests: set[Tuple[int, int]] = set()
         self._pending_profile_queries: set[int] = set()
         self._pending_preflight: Optional[Dict[str, Any]] = None
@@ -142,6 +143,9 @@ class Mc02ConsoleApp:
         self.last_hip_comp: Dict[int, Dict[str, object]] = {}
         self.last_wheel_tune: Optional[Dict[str, object]] = None
         self.last_pico_version: Optional[Dict[str, object]] = None
+        self.last_hip_offsets_mrad: Optional[List[int]] = None
+        self.last_hip_zero_ack: Optional[Dict[str, object]] = None
+        self._hip_wrap_busy: bool = False
         self._sync_task: Optional[asyncio.Task] = None
         self._sync_triggered_for_conn: bool = False
 
@@ -247,6 +251,9 @@ class Mc02ConsoleApp:
         self.last_hip_comp = {}
         self.last_wheel_tune = None
         self.last_pico_version = None
+        self.last_hip_offsets_mrad = None
+        self.last_hip_zero_ack = None
+        self._clear_ack_waiters()
         self._probe_requests.clear()
         self._pending_profile_queries.clear()
         self._sync_triggered_for_conn = False
@@ -310,6 +317,9 @@ class Mc02ConsoleApp:
         self.last_hip_comp = {}
         self.last_wheel_tune = None
         self.last_pico_version = None
+        self.last_hip_offsets_mrad = None
+        self.last_hip_zero_ack = None
+        self._clear_ack_waiters()
         self._probe_requests.clear()
         self._pending_profile_queries.clear()
         self._sync_triggered_for_conn = False
@@ -486,6 +496,22 @@ class Mc02ConsoleApp:
                     parsed_ver = proto.parse_pico_version_ack(frame)
                     ack_dict["pico_version"] = parsed_ver
                     self.last_pico_version = parsed_ver
+                elif frame.is_ok and frame.cmd_id == proto.ACT_PING_SENSORS:
+                    parsed_ps = proto.parse_ping_sensors_ack(frame)
+                    ack_dict["ping_sensors"] = parsed_ps
+                    if parsed_ps["ok"]:
+                        self.last_hip_offsets_mrad = list(parsed_ps["offsets_mrad"])  # type: ignore[arg-type]
+                elif frame.is_ok and frame.cmd_id == proto.ACT_SET_HIP_ZERO_CUSTOM:
+                    parsed_hz = proto.parse_hip_zero_custom_ack(frame)
+                    ack_dict["hip_zero_custom"] = parsed_hz
+                    if parsed_hz["ok"]:
+                        self.last_hip_offsets_mrad = list(parsed_hz["offsets_mrad"])  # type: ignore[arg-type]
+                        self.last_hip_zero_ack = parsed_hz
+                elif frame.is_ok and frame.cmd_id == proto.ACT_ZERO_HIPS_MEASURED and len(frame.result_i16) >= 4:
+                    self.last_hip_offsets_mrad = [int(frame.result_i16[i]) for i in range(4)]
+                waiter = self._ack_waiters.pop(req_key, None)
+                if waiter is not None and not waiter.done():
+                    waiter.set_result(ack_dict)
                 rtt_txt = f" ({rtt_ms} ms)" if rtt_ms is not None else ""
                 detail_txt = str(ack_dict.get("detail_message") or "")
                 detail_suffix = f" [{detail_txt}]" if detail_txt else ""
@@ -776,6 +802,220 @@ class Mc02ConsoleApp:
             )
         return self._dispatch_raw(raw, seq, proto.ACT_SET_WHEEL_TUNE_CFG, label, silent=silent)
 
+    def _clear_ack_waiters(self) -> None:
+        waiters = list(self._ack_waiters.values())
+        self._ack_waiters.clear()
+        for fut in waiters:
+            if not fut.done():
+                fut.cancel()
+
+    async def _send_and_wait_ack(
+        self,
+        raw: bytes,
+        seq: int,
+        cmd_id: int,
+        label: str,
+        timeout_s: float = 2.0,
+    ) -> Optional[Dict[str, Any]]:
+        if self.transport is None:
+            return None
+        loop = asyncio.get_running_loop()
+        req_key = (seq & 0xFF, cmd_id & 0xFF)
+        fut: asyncio.Future = loop.create_future()
+        self._ack_waiters[req_key] = fut
+        if not self._dispatch_raw(raw, seq, cmd_id, label):
+            self._ack_waiters.pop(req_key, None)
+            if not fut.done():
+                fut.cancel()
+            return None
+        try:
+            return await asyncio.wait_for(fut, timeout=timeout_s)
+        except asyncio.TimeoutError:
+            self._ack_waiters.pop(req_key, None)
+            return None
+        except asyncio.CancelledError:
+            self._ack_waiters.pop(req_key, None)
+            raise
+
+    def send_ping_sensors(self, *, silent: bool = False) -> bool:
+        label = proto.cmd_name(proto.ACT_PING_SENSORS)
+        seq = self._next_seq()
+        raw = proto.encode_ping_sensors(seq)
+        return self._dispatch_raw(raw, seq, proto.ACT_PING_SENSORS, label, silent=silent)
+
+    def send_hip_zero_custom(self, offsets_mrad: Sequence[int], *, silent: bool = False) -> bool:
+        label = proto.cmd_name(proto.ACT_SET_HIP_ZERO_CUSTOM)
+        if not self._require_disarmed(proto.ACT_SET_HIP_ZERO_CUSTOM, label):
+            return False
+        try:
+            seq = self._next_seq()
+            raw = proto.encode_hip_zero_custom(seq, offsets_mrad)
+        except (TypeError, ValueError) as exc:
+            return self._reject_local_ack(
+                proto.ACT_SET_HIP_ZERO_CUSTOM, label, str(exc), status=proto.ACK_ERR_INVALID_ARG
+            )
+        return self._dispatch_raw(raw, seq, proto.ACT_SET_HIP_ZERO_CUSTOM, label, silent=silent)
+
+    async def recover_hip_wrap(
+        self,
+        turns_by_hip: Dict[int, int],
+        *,
+        timeout_s: float = 2.0,
+    ) -> Dict[str, Any]:
+        """Execute safe disarmed 0x02 (read live offsets) -> 0x07 (shift target hip(s))."""
+        def _finish(result: Dict[str, Any]) -> Dict[str, Any]:
+            ev = self.cli.add_event(
+                "SYS",
+                f"0x02->0x07 髖零點跳圈修正: {result['message']}",
+                level="INFO" if result.get("ok") else "WARN",
+            )
+            self._cli_batch.append(ev.to_dict())
+            self.server.broadcast_json({"type": "hip_wrap_result", "data": result}, droppable=False)
+            self._broadcast_status()
+            return result
+
+        if self._hip_wrap_busy:
+            return _finish({"ok": False, "stage": "busy", "message": "已有進行中的 0x02→0x07 修正任務，請稍候"})
+        if self.transport is None:
+            return _finish({"ok": False, "stage": "offline", "message": "尚未連線目標設備，無法執行 0x02→0x07"})
+        if self._is_live_armed_or_enabled() or (self.last_tlm is not None and self.last_tlm.rl_mode != 0):
+            return _finish(
+                {
+                    "ok": False,
+                    "stage": "armed",
+                    "message": "僅允許在失能且 rl_mode=0 狀態執行 0x02→0x07 修正，請先急停鎖定",
+                }
+            )
+        if not isinstance(turns_by_hip, dict) or not turns_by_hip:
+            return _finish({"ok": False, "stage": "invalid_arg", "message": "未指定需要修正的髖關節與圈數"})
+        clean_turns: Dict[int, int] = {}
+        for k_raw, m_raw in turns_by_hip.items():
+            if isinstance(k_raw, bool) or not isinstance(k_raw, int) or not (0 <= k_raw <= 3):
+                return _finish({"ok": False, "stage": "invalid_arg", "message": f"無效的髖關節索引: {k_raw!r}"})
+            if isinstance(m_raw, bool) or not isinstance(m_raw, int) or m_raw == 0 or abs(m_raw) > 4:
+                return _finish({"ok": False, "stage": "invalid_arg", "message": f"無效的圈數修正值: {m_raw!r}"})
+            clean_turns[k_raw] = m_raw
+
+        self._hip_wrap_busy = True
+        try:
+            seq02 = self._next_seq()
+            raw02 = proto.encode_ping_sensors(seq02)
+            ack02 = await self._send_and_wait_ack(
+                raw02, seq02, proto.ACT_PING_SENSORS, proto.cmd_name(proto.ACT_PING_SENSORS), timeout_s=timeout_s
+            )
+            if ack02 is None:
+                return _finish({"ok": False, "stage": "0x02_timeout", "message": "等待 0x02 讀取四髖零點 ACK 逾時（未發送 0x07）"})
+            if not ack02.get("ok"):
+                return _finish(
+                    {
+                        "ok": False,
+                        "stage": "0x02_rejected",
+                        "message": f"0x02 讀取失敗: {ack02.get('status_message', '')}（未發送 0x07）",
+                        "ack_02": ack02,
+                    }
+                )
+            base_offsets = [int(v) for v in list(ack02.get("result_i16") or [])[:4]]
+            if len(base_offsets) != 4:
+                return _finish({"ok": False, "stage": "0x02_bad_payload", "message": "0x02 ACK 缺少四髖零點資料"})
+
+            target_offsets = list(base_offsets)
+            delta_offsets = [0, 0, 0, 0]
+            for h_idx, remove_m in clean_turns.items():
+                delta = proto.hip_wrap_delta_offset_mrad(h_idx, remove_m)
+                delta_offsets[h_idx] = delta
+                target_offsets[h_idx] = base_offsets[h_idx] + delta
+                if not (-proto.HIP_ZERO_CUSTOM_LIMIT_MRAD <= target_offsets[h_idx] <= proto.HIP_ZERO_CUSTOM_LIMIT_MRAD):
+                    self._reject_local_ack(
+                        proto.ACT_SET_HIP_ZERO_CUSTOM,
+                        proto.cmd_name(proto.ACT_SET_HIP_ZERO_CUSTOM),
+                        f"{proto.HIP_COMP_CODES[h_idx]} 修正後零點 {target_offsets[h_idx]} mrad 超出 ±12500",
+                        status=proto.ACK_ERR_INVALID_ARG,
+                    )
+                    return _finish(
+                        {
+                            "ok": False,
+                            "stage": "out_of_range",
+                            "message": f"{proto.HIP_COMP_CODES[h_idx]} 修正後零點 {target_offsets[h_idx]} mrad 超出 ±12500（未發送 0x07）",
+                            "base_offsets_mrad": base_offsets,
+                            "target_offsets_mrad": target_offsets,
+                            "delta_offsets_mrad": delta_offsets,
+                            "ack_02": ack02,
+                        }
+                    )
+
+            if self._is_live_armed_or_enabled() or (self.last_tlm is not None and self.last_tlm.rl_mode != 0):
+                return _finish(
+                    {
+                        "ok": False,
+                        "stage": "armed",
+                        "message": "寫入 0x07 前偵測到設備已解鎖或進入運行態，已中止",
+                        "base_offsets_mrad": base_offsets,
+                        "ack_02": ack02,
+                    }
+                )
+
+            seq07 = self._next_seq()
+            raw07 = proto.encode_hip_zero_custom(seq07, target_offsets)
+            ack07 = await self._send_and_wait_ack(
+                raw07,
+                seq07,
+                proto.ACT_SET_HIP_ZERO_CUSTOM,
+                proto.cmd_name(proto.ACT_SET_HIP_ZERO_CUSTOM),
+                timeout_s=timeout_s,
+            )
+            if ack07 is None:
+                return _finish(
+                    {
+                        "ok": False,
+                        "stage": "0x07_timeout",
+                        "message": "等待 0x07 寫入四髖零點 ACK 逾時",
+                        "base_offsets_mrad": base_offsets,
+                        "target_offsets_mrad": target_offsets,
+                        "delta_offsets_mrad": delta_offsets,
+                        "ack_02": ack02,
+                    }
+                )
+            parsed07 = ack07.get("hip_zero_custom") or {}
+            if not ack07.get("ok"):
+                return _finish(
+                    {
+                        "ok": False,
+                        "stage": "0x07_rejected",
+                        "message": f"0x07 寫入失敗: {ack07.get('status_message', '')} {ack07.get('detail_message', '')}".strip(),
+                        "base_offsets_mrad": base_offsets,
+                        "target_offsets_mrad": target_offsets,
+                        "delta_offsets_mrad": delta_offsets,
+                        "ack_02": ack02,
+                        "ack_07": ack07,
+                    }
+                )
+            applied = list(parsed07.get("offsets_mrad") or target_offsets)
+            flash_label = str(parsed07.get("flash_label") or "legacy RAM-only")
+            changes = ", ".join(
+                f"{proto.HIP_COMP_CODES[h]} {base_offsets[h]:+d}→{applied[h]:+d} ({delta_offsets[h]:+d} mrad)"
+                for h in sorted(clean_turns)
+            )
+            return _finish(
+                {
+                    "ok": True,
+                    "stage": "done",
+                    "message": f"{changes} | {flash_label}",
+                    "base_offsets_mrad": base_offsets,
+                    "target_offsets_mrad": target_offsets,
+                    "applied_offsets_mrad": applied,
+                    "delta_offsets_mrad": delta_offsets,
+                    "flash_persisted": bool(parsed07.get("flash_persisted")),
+                    "flash_error": bool(parsed07.get("flash_error")),
+                    "flash_status": str(parsed07.get("flash_status") or "ram_only"),
+                    "flash_label": flash_label,
+                    "config_version": int(parsed07.get("config_version") or 0),
+                    "ack_02": ack02,
+                    "ack_07": ack07,
+                }
+            )
+        finally:
+            self._hip_wrap_busy = False
+
     def send_pico_get_version(self, *, silent: bool = False) -> bool:
         label = proto.cmd_name(proto.ACT_PICO_GET_VERSION)
         seq = self._next_seq()
@@ -931,6 +1171,24 @@ class Mc02ConsoleApp:
                 "0x12 已退役：STM32H723xG_flash.ld 無 HZC1 Flash 分區，請改用 0x14 實測/垂直歸零",
                 status=proto.ACK_ERR_UNSUPPORTED,
             )
+        if cmd_id == proto.ACT_PING_SENSORS:
+            if arg_u8 != 0 or tuple(arg_i16) != (0, 0, 0, 0) or tuple(float(v) for v in arg_f32) != (0.0, 0.0, 0.0):
+                return self._reject_local_ack(
+                    cmd_id,
+                    proto.cmd_name(cmd_id),
+                    "0x02 所有參數欄位 [5..25] 必須全部為 0x00",
+                    status=proto.ACK_ERR_INVALID_ARG,
+                )
+            return self.send_ping_sensors()
+        if cmd_id == proto.ACT_SET_HIP_ZERO_CUSTOM:
+            if arg_u8 != 0 or tuple(float(v) for v in arg_f32) != (0.0, 0.0, 0.0):
+                return self._reject_local_ack(
+                    cmd_id,
+                    proto.cmd_name(cmd_id),
+                    "0x07 arg_u8 與 arg_f32[0..2] 必須全部為 0x00",
+                    status=proto.ACK_ERR_INVALID_ARG,
+                )
+            return self.send_hip_zero_custom(arg_i16)
         if cmd_id == proto.ACT_SET_SAFE_PROFILE:
             if tuple(arg_i16) != (0, 0, 0, 0) or tuple(float(v) for v in arg_f32) != (0.0, 0.0, 0.0):
                 return self._reject_local_ack(
@@ -1066,6 +1324,8 @@ class Mc02ConsoleApp:
             "last_precrouch": self.last_precrouch,
             "last_hip_comp": {str(k): v for k, v in sorted(self.last_hip_comp.items())},
             "last_wheel_tune": self.last_wheel_tune,
+            "last_hip_offsets_mrad": list(self.last_hip_offsets_mrad) if self.last_hip_offsets_mrad is not None else None,
+            "last_hip_zero_ack": self.last_hip_zero_ack,
             "primary_default_profile_idx": proto.PRIMARY_DEFAULT_PROFILE_IDX,
             "pico_version": self.last_pico_version,
             "tx_cmd_count": self.tx_cmd_count,
@@ -1196,6 +1456,8 @@ class Mc02ConsoleApp:
             "last_precrouch": self.last_precrouch,
             "last_hip_comp": {str(k): v for k, v in sorted(self.last_hip_comp.items())},
             "last_wheel_tune": self.last_wheel_tune,
+            "last_hip_offsets_mrad": list(self.last_hip_offsets_mrad) if self.last_hip_offsets_mrad is not None else None,
+            "last_hip_zero_ack": self.last_hip_zero_ack,
             "primary_default_profile_idx": proto.PRIMARY_DEFAULT_PROFILE_IDX,
             "stage0_specs": {
                 "default_enabled_profiles": sorted(proto.STAGE0_DEFAULT_ENABLED_PROFILES),
@@ -1422,6 +1684,70 @@ class Mc02ConsoleApp:
             return
         if mtype == "sync_all_params":
             self._schedule_auto_sync(silent=False)
+            return
+        if mtype == "ping_sensors":
+            self.send_ping_sensors()
+            return
+        if mtype == "hip_zero_custom":
+            raw_offsets = msg.get("offsets_mrad")
+            if not isinstance(raw_offsets, list):
+                self._reject_local_ack(
+                    proto.ACT_SET_HIP_ZERO_CUSTOM,
+                    proto.cmd_name(proto.ACT_SET_HIP_ZERO_CUSTOM),
+                    "offsets_mrad 必須為長度 4 的整數陣列",
+                    status=proto.ACK_ERR_INVALID_ARG,
+                )
+                return
+            self.send_hip_zero_custom(raw_offsets)
+            return
+        if mtype == "recover_hip_wrap":
+            turns_map: Dict[int, int] = {}
+            raw_adjs = msg.get("adjustments")
+            raw_map = msg.get("turns_by_hip")
+            try:
+                if isinstance(raw_adjs, list) and raw_adjs:
+                    for item in raw_adjs:
+                        if not isinstance(item, dict):
+                            raise ValueError("adjustments 項目格式錯誤")
+                        h_idx = int(item["hip_idx"])
+                        if "remove_turns_m" in item:
+                            rm = int(item["remove_turns_m"])
+                        elif "delta_q_turns" in item:
+                            rm = -int(item["delta_q_turns"])
+                        else:
+                            raise ValueError("缺少 remove_turns_m / delta_q_turns")
+                        turns_map[h_idx] = rm
+                elif isinstance(raw_map, dict) and raw_map:
+                    for k_str, val in raw_map.items():
+                        turns_map[int(k_str)] = int(val)
+            except (TypeError, ValueError, KeyError) as exc:
+                self._reject_local_ack(
+                    proto.ACT_SET_HIP_ZERO_CUSTOM,
+                    proto.cmd_name(proto.ACT_SET_HIP_ZERO_CUSTOM),
+                    f"recover_hip_wrap 參數錯誤: {exc}",
+                    status=proto.ACK_ERR_INVALID_ARG,
+                )
+                return
+            asyncio.create_task(self.recover_hip_wrap(turns_map))
+            return
+        if mtype == "adjust_hip_turns":
+            try:
+                h_idx = int(msg.get("hip_idx"))  # type: ignore[arg-type]
+                if "remove_turns_m" in msg:
+                    rm = int(msg["remove_turns_m"])
+                elif "delta_q_turns" in msg:
+                    rm = -int(msg["delta_q_turns"])
+                else:
+                    raise ValueError("缺少 remove_turns_m / delta_q_turns")
+            except (TypeError, ValueError) as exc:
+                self._reject_local_ack(
+                    proto.ACT_SET_HIP_ZERO_CUSTOM,
+                    proto.cmd_name(proto.ACT_SET_HIP_ZERO_CUSTOM),
+                    f"adjust_hip_turns 參數錯誤: {exc}",
+                    status=proto.ACK_ERR_INVALID_ARG,
+                )
+                return
+            asyncio.create_task(self.recover_hip_wrap({h_idx: rm}))
             return
         if mtype == "pico_get_version":
             self.send_pico_get_version()

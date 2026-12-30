@@ -1676,6 +1676,45 @@ canvas {
   border-left: 3px solid var(--spot);
 }
 
+.wrap-card {
+  border: 1px solid var(--caution);
+  border-left: 3px solid var(--caution);
+  background: var(--cautionSurface);
+}
+
+.wrap-preview {
+  border: 1px dashed var(--spot);
+  background: var(--surfaceRaised);
+}
+
+.wrap-turn-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 6px;
+}
+
+.wrap-turn-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  padding: 5px 7px;
+  border: 1px solid var(--hairline);
+  background: var(--bg);
+}
+
+.wrap-turn-row button {
+  min-height: 28px;
+  padding: 2px 8px;
+  font-size: 11px;
+}
+
+.fault5-cleared-note {
+  border: 1px solid var(--caution);
+  background: var(--cautionSurface);
+  padding: 4px 8px;
+}
+
 [hidden] {
   display: none !important;
 }

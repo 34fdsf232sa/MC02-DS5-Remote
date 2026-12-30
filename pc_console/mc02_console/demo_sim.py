@@ -66,6 +66,7 @@ class DemoSimulator:
         self.fir_alpha_pct: int = proto.WHEEL_TUNE_FIR_DEFAULT
         self.pitch_bias_cdeg: int = proto.WHEEL_TUNE_PITCH_BIAS_DEFAULT
         self.wheel_tune_modified: bool = False
+        self.hip_offsets_mrad: List[int] = [round(v * 1000.0) for v in proto.PRESET_HIP_OFFSETS_RAD]
         self._cli_tx_buf: str = ""
         self._t0 = time.monotonic()
         self._seq = 0
@@ -229,8 +230,9 @@ class DemoSimulator:
             0.29 * math.cos(t_sec * 2.1) * dq_scale,
             -0.25 * math.cos(t_sec * 2.1) * dq_scale,
         )
-        hip_signs = (-1.0, -1.0, 1.0, 1.0)
-        p_raw = tuple(proto.PRESET_HIP_OFFSETS_RAD[i] + hip_signs[i] * q_hip[i] for i in range(4))
+        p_raw = tuple(
+            self.hip_offsets_mrad[i] / 1000.0 + proto.HIP_SIGNS[i] * q_hip[i] for i in range(4)
+        )
         if active:
             tau_hip = (
                 (5.2 + 1.8 * math.sin(t_sec * 2.1)) * self.torque_scale,
@@ -554,6 +556,46 @@ class DemoSimulator:
             self.emit_cli_line("[MC02] E-STOP triggered -> outputs disarmed\r\n")
         elif cmd_id in proto.DEPRECATED_ACT_IDS or cmd_id in proto.RETIRED_ACT_IDS:
             self._on_wire(proto.encode_ack(proto.AckFrame(seq, cmd_id, proto.ACK_ERR_UNSUPPORTED)))
+        elif cmd_id == proto.ACT_PING_SENSORS:
+            if raw[5:26] != b"\x00" * 21:
+                self._on_wire(proto.encode_ack(proto.AckFrame(seq, cmd_id, proto.ACK_ERR_INVALID_ARG)))
+                return
+            self._on_wire(
+                proto.encode_ack(
+                    proto.AckFrame(
+                        seq,
+                        cmd_id,
+                        proto.ACK_OK,
+                        tuple(self.hip_offsets_mrad),
+                        detail_u32=0x3F,
+                        reserved_u32=0,
+                    )
+                )
+            )
+        elif cmd_id == proto.ACT_SET_HIP_ZERO_CUSTOM:
+            if arg_u8 != 0 or raw[14:26] != b"\x00" * 12:
+                self._on_wire(proto.encode_ack(proto.AckFrame(seq, cmd_id, proto.ACK_ERR_INVALID_ARG)))
+                return
+            if any(not (-proto.HIP_ZERO_CUSTOM_LIMIT_MRAD <= int(v) <= proto.HIP_ZERO_CUSTOM_LIMIT_MRAD) for v in arg_i16):
+                self._on_wire(proto.encode_ack(proto.AckFrame(seq, cmd_id, proto.ACK_ERR_INVALID_ARG)))
+                return
+            if self.armed:
+                self._on_wire(proto.encode_ack(proto.AckFrame(seq, cmd_id, proto.ACK_ERR_ARMED)))
+                return
+            self.hip_offsets_mrad = [int(arg_i16[i]) for i in range(4)]
+            self.config_version += 1
+            self._on_wire(
+                proto.encode_ack(
+                    proto.AckFrame(
+                        seq,
+                        cmd_id,
+                        proto.ACK_OK,
+                        tuple(self.hip_offsets_mrad),
+                        detail_u32=self.config_version,
+                        reserved_u32=proto.HIP_ZERO_CUSTOM_RSV_FLASH_OK,
+                    )
+                )
+            )
         elif cmd_id == proto.ACT_SET_MODEL_AND_MIT:
             if self.armed:
                 self._on_wire(proto.encode_ack(proto.AckFrame(seq, cmd_id, proto.ACK_ERR_ARMED)))
