@@ -435,7 +435,7 @@ class BalanceViewModel(application: Application) : AndroidViewModel(application)
             delay(180L)
             if (connectionGeneration != expectedGen || !_uiState.value.linkConnected) return@launch
 
-            fun sendSilentProbe(buildFrame: (Int) -> ByteArray, trackHipIdx: Int? = null) {
+            fun sendSilentProbe(trackHipIdx: Int? = null, buildFrame: (Int) -> ByteArray) {
                 val seq = cmdSeq.getAndIncrement() and 0xFF
                 synchronized(this@BalanceViewModel) {
                     silentProbeSeqs.add(seq)
@@ -458,7 +458,7 @@ class BalanceViewModel(application: Application) : AndroidViewModel(application)
 
             for (hipIdx in 0..3) {
                 if (connectionGeneration != expectedGen || !_uiState.value.linkConnected) return@launch
-                sendSilentProbe({ BridgeProtocol.encodeQueryHipComp(it, hipIdx) }, trackHipIdx = hipIdx)
+                sendSilentProbe(trackHipIdx = hipIdx) { BridgeProtocol.encodeQueryHipComp(it, hipIdx) }
                 delay(45L)
             }
             if (connectionGeneration != expectedGen || !_uiState.value.linkConnected) return@launch
