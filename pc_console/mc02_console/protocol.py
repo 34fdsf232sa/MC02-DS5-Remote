@@ -99,9 +99,14 @@ ACT_STAND_PREFLIGHT = 0x17
 ACT_SET_SAFE_PROFILE = 0x18
 ACT_SET_BUZZER_CFG = 0x19
 ACT_SET_PRECROUCH_CFG = 0x1A
+ACT_SET_WHEEL_TUNE_CFG = 0x1B
+ACT_SET_HIP_COMP = 0x1F
 
-# 0x18 safe profile bounds (p0..p5)
+# 0x18 safe profile bounds (p0..p5, 0xFF read-only query)
 SAFE_PROFILE_MAX = 5
+SAFE_PROFILE_QUERY = 0xFF
+PRIMARY_DEFAULT_PROFILE_IDX = 4
+DEFAULT_LAUNCH_DURATION_MS = 8000
 
 # 0x19 buzzer control ops & tiers (Tier 1 TIM12_CH2 NPWM / Tier 2 ADPCM)
 BUZZER_OP_QUERY = 0
@@ -112,23 +117,61 @@ BUZZER_TONE_MAX = 15
 BUZZER_TIER_NPWM = 1
 BUZZER_TIER_ADPCM = 2
 
-# 0x1A Stage-0 Auto-PreCrouch control ops, bounds & defaults
+# 0x1A Stage-0 Auto-PreCrouch control ops, bounds & defaults (Run 18+ v4.1.0)
 PRECROUCH_OP_QUERY = 0
 PRECROUCH_OP_DISABLE = 1
 PRECROUCH_OP_ENABLE = 2
 PRECROUCH_RAMP_MS_MIN = 500
 PRECROUCH_RAMP_MS_MAX = 2500
-PRECROUCH_RAMP_MS_DEFAULT = 1000
+PRECROUCH_RAMP_MS_DEFAULT = 1200
 PRECROUCH_MAX_TAU_CNM_MIN = 600
 PRECROUCH_MAX_TAU_CNM_MAX = 1800
-PRECROUCH_MAX_TAU_CNM_DEFAULT = 1200
+PRECROUCH_MAX_TAU_CNM_DEFAULT = 1400
 PRECROUCH_FF_SCALE_PCT_MIN = 0
 PRECROUCH_FF_SCALE_PCT_MAX = 100
-PRECROUCH_FF_SCALE_PCT_DEFAULT = 35
+PRECROUCH_FF_SCALE_PCT_DEFAULT = 45
 PRECROUCH_TIMEOUT_MS_MIN = 1500
 PRECROUCH_TIMEOUT_MS_MAX = 4000
-PRECROUCH_TIMEOUT_MS_DEFAULT = 2500
+PRECROUCH_TIMEOUT_MS_DEFAULT = 3000
 PRECROUCH_UNSUPPORTED_FALLBACK_MSG = "固件默认随档位自动启用（P0/P2–P5 开启，P1 关闭）"
+
+# 0x1B wheel/rock-damping online tuning ops, bounds & defaults
+WHEEL_TUNE_OP_QUERY = 0
+WHEEL_TUNE_OP_RESET = 1
+WHEEL_TUNE_OP_APPLY = 2
+WHEEL_TUNE_GAIN_MIN = 0
+WHEEL_TUNE_GAIN_MAX = 50
+WHEEL_TUNE_GAIN_DEFAULT = 15
+WHEEL_TUNE_UNCHANGED_I16 = -1
+WHEEL_TUNE_DQW_MIN = 50
+WHEEL_TUNE_DQW_MAX = 100
+WHEEL_TUNE_DQW_DEFAULT = 100
+WHEEL_TUNE_FIR_MIN = 50
+WHEEL_TUNE_FIR_MAX = 100
+WHEEL_TUNE_FIR_DEFAULT = 65
+WHEEL_TUNE_PITCH_BIAS_MIN = -300
+WHEEL_TUNE_PITCH_BIAS_MAX = 300
+WHEEL_TUNE_PITCH_BIAS_DEFAULT = 50
+WHEEL_TUNE_PITCH_UNCHANGED = -32768
+WHEEL_TUNE_FLAG_MODIFIED = 1 << 0
+WHEEL_TUNE_UNSUPPORTED_FALLBACK_MSG = "固件使用内置轮控参数（暂未启用 0x1B 在线调参）"
+
+# 0x1F hip decoupling compensation bounds & defaults
+HIP_COMP_KP_MIN = 50
+HIP_COMP_KP_MAX = 300
+HIP_COMP_FF_MIN = 50
+HIP_COMP_FF_MAX = 300
+HIP_COMP_COULOMB_MIN = 0
+HIP_COMP_COULOMB_MAX = 600
+HIP_COMP_MAX_TAU_MIN = 0
+HIP_COMP_MAX_TAU_MAX = 3000
+HIP_COMP_CODES: Tuple[str, ...] = ("LF", "LR", "RF", "RR")
+HIP_COMP_DEFAULTS: Dict[int, Tuple[int, int, int, int]] = {
+    0: (100, 100, 0, 1800),
+    1: (100, 100, 0, 1800),
+    2: (180, 130, 240, 3000),
+    3: (100, 100, 0, 1800),
+}
 
 # 0x17 read-only P2 preflight schema tag
 STAND_PREFLIGHT_V1_P2 = 0x5102
@@ -139,7 +182,7 @@ ZERO_FLOOR_OP_COMMIT = 1
 ZERO_FLOOR_OP_SHOW = 2
 
 # Firmware sync & bus isolation metadata
-FIRMWARE_SYNC_TAG = "v6.3 vNext · 289eb3a · v3b best"
+FIRMWARE_SYNC_TAG = "v6.3 Wave 2 · Run 18+ · 自适应"
 BUS_FDCAN1_SUMMARY = "FDCAN1: 四髖 CyberGear (LF=5, LR=3, RF=4, RR=2) · 獨立匯流排"
 BUS_FDCAN2_SUMMARY = "FDCAN2: 雙輪電調 / 雲台 (與四髖 FDCAN1 硬隔離)"
 
@@ -568,13 +611,14 @@ def ack_detail_message(
         return f"min/avg/max={result_i16[0]}/{result_i16[1]}/{result_i16[2]} us"
     if status == ACK_OK and cmd_id == ACT_SET_SAFE_PROFILE and len(result_i16) >= 4:
         pidx = int(result_i16[0])
+        p_lbl = "custom" if pidx < 0 else f"p{pidx}"
         sm = int(result_i16[1])
         hip_nm = int(result_i16[2]) / 100.0
         whl_nm = int(result_i16[3]) / 100.0
         start_deg = (reserved_u32 & 0xFFFF) / 100.0
         run_deg = ((reserved_u32 >> 16) & 0xFFFF) / 100.0
         return (
-            f"profile=p{pidx} ({standup_mode_code(sm)}), raw_lim={hip_nm:.2f}/{whl_nm:.4f} Nm, "
+            f"profile={p_lbl} ({standup_mode_code(sm)}), raw_lim={hip_nm:.2f}/{whl_nm:.4f} Nm, "
             f"cfg=0x{detail_u32:08X}, tilt={start_deg:.2f}/{run_deg:.2f}°"
         )
     if status == ACK_OK and cmd_id == ACT_SET_BUZZER_CFG and len(result_i16) >= 4:
@@ -598,6 +642,24 @@ def ack_detail_message(
                 f"Stage-0={en_lbl}, ramp={ramp_ms}ms, tau={tau_nm:.2f}Nm, "
                 f"ff={ff_pct}%, timeout={timeout_ms}ms, cfg=0x{detail_u32:08X}"
             )
+    if cmd_id == ACT_SET_WHEEL_TUNE_CFG:
+        if status == ACK_ERR_UNSUPPORTED:
+            return WHEEL_TUNE_UNSUPPORTED_FALLBACK_MSG
+        if status == ACK_OK and len(result_i16) >= 4:
+            mod_lbl = "MOD" if (reserved_u32 & WHEEL_TUNE_FLAG_MODIFIED) != 0 else "DEF"
+            return (
+                f"gain={int(result_i16[0])}%, dqw={int(result_i16[1])}%, "
+                f"fir={int(result_i16[2])}%, pitch_bias={int(result_i16[3])/100.0:+.2f}°, "
+                f"{mod_lbl}, cfg=0x{detail_u32:08X}"
+            )
+    if status == ACK_OK and cmd_id == ACT_SET_HIP_COMP and len(result_i16) >= 4:
+        hidx = reserved_u32 & 0xFF
+        hcode = HIP_COMP_CODES[hidx] if 0 <= hidx < 4 else f"H{hidx}"
+        return (
+            f"{hcode}({hidx}): kp={int(result_i16[0])}%, ff={int(result_i16[1])}%, "
+            f"coulomb={int(result_i16[2])}cNm, max_tau={int(result_i16[3])}cNm, "
+            f"cfg=0x{detail_u32:08X}"
+        )
     if status == ACK_OK and cmd_id == ACT_PICO_GET_VERSION and len(result_i16) >= 4:
         return (
             f"v{int(result_i16[0])}.{int(result_i16[1])}.{int(result_i16[2])} "
@@ -622,7 +684,7 @@ def cmd_name(cmd_id: int) -> str:
         ACT_SET_TORQUE_SCALE: "更新力矩安全總增益",
         ACT_SET_TELEOP_LIMITS: "更新遙控速度/高度限幅",
         ACT_ARM_TELEOP: "切換遙控解鎖狀態",
-        ACT_TIMED_RUN: "吊架定時平衡試運行",
+        ACT_TIMED_RUN: "平地/吊架定時起身運行 [0x0D]",
         ACT_RUN_BENCHMARK: "Cortex-M7 推論基準測試",
         ACT_SET_STANDUP_MODE: "切換起身模式 / 雲台保持",
         ACT_TRIGGER_RECOVERY: "觸發 360° 倒地自扶正 [v6.3 保留]",
@@ -633,9 +695,11 @@ def cmd_name(cmd_id: int) -> str:
         ACT_CLEAR_HIP_ERROR: "清除髖關節電機故障 [0x15]",
         ACT_SET_IDLE_HIP_POLL: "設定失能髖關節限時輪詢 [0x16]",
         ACT_STAND_PREFLIGHT: "P2 只讀起身預檢 V1 [0x17]",
-        ACT_SET_SAFE_PROFILE: "切換安全配置檔 p0..p5 [0x18]",
+        ACT_SET_SAFE_PROFILE: "查詢/切換安全檔位 p0..p5 [0x18]",
         ACT_SET_BUZZER_CFG: "蜂鳴器靜音 / 測試控制 [0x19]",
         ACT_SET_PRECROUCH_CFG: "Stage-0 自動預蹲配置 [0x1A]",
+        ACT_SET_WHEEL_TUNE_CFG: "輪控與防搖阻尼調參 [0x1B]",
+        ACT_SET_HIP_COMP: "四髖解耦補償讀寫 [0x1F]",
         ACT_PICO_RUMBLE_LED_TEST: "手柄燈條與震動測試",
         ACT_PICO_LOCK_DS5_MAC: "手柄藍牙 MAC 白名單綁定",
         ACT_PICO_FORGET_BT_KEYS: "清除 Pico 藍牙配對金鑰",
@@ -653,87 +717,118 @@ STANDUP_MODES: Tuple[Tuple[int, str, str, str], ...] = (
     (4, "legacy_direct", "Legacy Direct", "直入 RL 舊版路徑（跳過站起階段機）"),
 )
 
-# Round 1 6s/8s ground self-standup safe profiles (MC02-Infantry p0..p5)
+# Run 18+ flat-floor self-standup safe profiles (MC02-Infantry p0..p5; P4 is primary default)
 GROUND_PROFILES: Tuple[Dict[str, object], ...] = (
     {
         "id": "p0",
         "name": "dry6",
+        "label": "P0 零力干跑自检 (6s)",
         "standup_mode": STANDUP_MODE_RL_UNIFIED_HEADLESS,
         "standup_label": "rl_headless",
         "torque_scale": 0.0,
         "hip_limit_nm": 0.0,
         "wheel_limit_nm": 0.0,
-        "start_up_z": None,
-        "run_up_z": None,
+        "start_tilt_deg": 15.0,
+        "start_up_z": 0.966,
+        "run_tilt_deg": 30.0,
+        "run_up_z": 0.866,
+        "timeout_s": 2.5,
         "duration_s": 6,
         "stage0_default": True,
+        "primary": False,
     },
     {
         "id": "p1",
         "name": "probe6",
+        "label": "P1 弱力通信探测 (6s/无Stage-0)",
         "standup_mode": STANDUP_MODE_RL_UNIFIED_HEADLESS,
         "standup_label": "rl_headless",
         "torque_scale": 0.35,
         "hip_limit_nm": 10.0,
         "wheel_limit_nm": 1.5,
-        "start_up_z": None,
-        "run_up_z": None,
+        "start_tilt_deg": 15.0,
+        "start_up_z": 0.966,
+        "run_tilt_deg": 30.0,
+        "run_up_z": 0.866,
+        "timeout_s": 2.5,
         "duration_s": 6,
         "stage0_default": False,
+        "primary": False,
     },
     {
         "id": "p2",
         "name": "stand6_safe",
+        "label": "P2 保守低矩试站 (6s)",
         "standup_mode": STANDUP_MODE_RL_UNIFIED_HEADLESS,
         "standup_label": "rl_headless",
         "torque_scale": 1.0,
         "hip_limit_nm": 12.5,
         "wheel_limit_nm": 3.0,
+        "start_tilt_deg": 20.0,
         "start_up_z": 0.940,
+        "run_tilt_deg": 36.9,
         "run_up_z": 0.800,
+        "timeout_s": 3.0,
         "duration_s": 6,
         "stage0_default": True,
+        "primary": False,
     },
     {
         "id": "p3",
         "name": "stand8_std",
+        "label": "P3 标准平地起身 (8s)",
         "standup_mode": STANDUP_MODE_RL_UNIFIED_HEADLESS,
         "standup_label": "rl_headless",
         "torque_scale": 1.0,
         "hip_limit_nm": 15.5,
         "wheel_limit_nm": 3.8,
+        "start_tilt_deg": 25.0,
         "start_up_z": 0.906,
+        "run_tilt_deg": 40.0,
         "run_up_z": 0.766,
+        "timeout_s": 3.5,
         "duration_s": 8,
         "stage0_default": True,
+        "primary": False,
     },
     {
         "id": "p4",
         "name": "stand8_full",
+        "label": "P4 全力平地自主起身 (8s·主力)",
         "standup_mode": STANDUP_MODE_RL_UNIFIED_HEADLESS,
         "standup_label": "rl_headless",
         "torque_scale": 1.0,
         "hip_limit_nm": 18.0,
         "wheel_limit_nm": 4.1633,
-        "start_up_z": 0.866,
-        "run_up_z": 0.707,
+        "start_tilt_deg": 40.0,
+        "start_up_z": 0.766,
+        "run_tilt_deg": 50.0,
+        "run_up_z": 0.643,
+        "timeout_s": 4.0,
         "duration_s": 8,
         "stage0_default": True,
+        "primary": True,
     },
     {
         "id": "p5",
         "name": "lqr8_safe",
+        "label": "P5 LQR->RL 备用起身 (8s)",
         "standup_mode": STANDUP_MODE_LQR_HEADLESS,
         "standup_label": "lqr_headless",
         "torque_scale": 1.0,
         "hip_limit_nm": 15.0,
         "wheel_limit_nm": 3.5,
-        "start_up_z": 0.940,
-        "run_up_z": 0.766,
+        "start_tilt_deg": 40.0,
+        "start_up_z": 0.766,
+        "run_tilt_deg": 50.0,
+        "run_up_z": 0.643,
+        "timeout_s": 4.0,
         "duration_s": 8,
         "stage0_default": True,
+        "primary": False,
     },
 )
+GROUND_SAFE_PROFILES = GROUND_PROFILES
 
 SCREENING_THRESHOLDS: Dict[str, float] = {
     "loop_hz_min": 490.0,
@@ -900,20 +995,45 @@ def evaluate_screening(
 def classify_stage0_readiness(
     tlm: Optional["TelemetryFrame"],
     stage0_active: bool = True,
-    profile_idx: int = 2,
+    profile_idx: int = PRIMARY_DEFAULT_PROFILE_IDX,
+    live_profile: Optional[Dict[str, object]] = None,
 ) -> Dict[str, object]:
     """Classify live pose into 3 Stage-0 readiness states for flat-floor launch."""
     lim_q = STAGE0_HIP_Q_LIMIT_RAD if stage0_active else HIP_Q_LIMIT_RAD
     lim_dmin = STAGE0_PAIR_DIFF_MIN_RAD if stage0_active else HIP_PAIR_DIFF_MIN_RAD
     lim_dmax = STAGE0_PAIR_DIFF_MAX_RAD if stage0_active else HIP_PAIR_DIFF_MAX_RAD
-    lim_upz = STAGE0_MIN_UP_Z if stage0_active else STRICT_RL_MIN_UP_Z
-    lim_tilt = STAGE0_MAX_TILT_DEG if stage0_active else STRICT_RL_MAX_TILT_DEG
+    source = "fallback"
+    live_start_tilt = None
+    live_hip_nm = None
+    live_wheel_nm = None
+    if isinstance(live_profile, dict):
+        raw_tilt = live_profile.get("start_tilt_deg")
+        if isinstance(raw_tilt, (int, float)) and float(raw_tilt) > 0.0:
+            live_start_tilt = float(raw_tilt)
+            source = "live_0x18"
+        raw_hip = live_profile.get("hw_hip_limit_nm")
+        raw_whl = live_profile.get("hw_wheel_limit_nm")
+        if isinstance(raw_hip, (int, float)):
+            live_hip_nm = float(raw_hip)
+        if isinstance(raw_whl, (int, float)):
+            live_wheel_nm = float(raw_whl)
+
+    if stage0_active:
+        lim_tilt = max(STAGE0_MAX_TILT_DEG, live_start_tilt) if live_start_tilt is not None else STAGE0_MAX_TILT_DEG
+        lim_upz = min(STAGE0_MIN_UP_Z, round(math.cos(math.radians(lim_tilt)), 4))
+    else:
+        lim_tilt = live_start_tilt if live_start_tilt is not None else STRICT_RL_MAX_TILT_DEG
+        lim_upz = round(math.cos(math.radians(lim_tilt)), 4) if live_start_tilt is not None else STRICT_RL_MIN_UP_Z
+
     limits = {
         "q_limit_rad": lim_q,
         "pair_diff_min_rad": lim_dmin,
         "pair_diff_max_rad": lim_dmax,
         "min_up_z": lim_upz,
         "max_tilt_deg": lim_tilt,
+        "source": source,
+        "hw_hip_limit_nm": live_hip_nm,
+        "hw_wheel_limit_nm": live_wheel_nm,
     }
     if (
         tlm is None
@@ -989,7 +1109,7 @@ def classify_stage0_readiness(
         and max_q < STAGE0_HIP_Q_LIMIT_RAD
         and STAGE0_PAIR_DIFF_MIN_RAD < diff_l < STAGE0_PAIR_DIFF_MAX_RAD
         and STAGE0_PAIR_DIFF_MIN_RAD < diff_r < STAGE0_PAIR_DIFF_MAX_RAD
-        and up_z >= STAGE0_MIN_UP_Z
+        and up_z >= lim_upz
     ):
         return {
             "state": "stage0_ready",
@@ -1477,11 +1597,13 @@ def encode_set_idle_hip_poll(seq: int, mask: int, duration_ms: int, interval_ms:
 
 
 def encode_set_safe_profile(seq: int, profile_idx: int) -> bytes:
-    """Encode 0x18 safe profile switch (p0..p5); bytes [6..25] are strictly zero."""
+    """Encode 0x18 safe profile switch (p0..p5) or read-only query (0xFF); bytes [6..25] zero."""
     if isinstance(profile_idx, bool) or not isinstance(profile_idx, int) or not (
-        0 <= profile_idx <= SAFE_PROFILE_MAX
+        0 <= profile_idx <= SAFE_PROFILE_MAX or profile_idx == SAFE_PROFILE_QUERY
     ):
-        raise ValueError(f"safe profile_idx must be int in 0..{SAFE_PROFILE_MAX}, got {profile_idx!r}")
+        raise ValueError(
+            f"safe profile_idx must be int in 0..{SAFE_PROFILE_MAX} or 0xFF, got {profile_idx!r}"
+        )
     return encode_app_command(
         seq=seq,
         cmd_id=ACT_SET_SAFE_PROFILE,
@@ -1491,18 +1613,29 @@ def encode_set_safe_profile(seq: int, profile_idx: int) -> bytes:
     )
 
 
+def encode_query_safe_profile(seq: int) -> bytes:
+    """Encode 0x18 arg_u8=0xFF non-mutating active-profile read-only query."""
+    return encode_set_safe_profile(seq, SAFE_PROFILE_QUERY)
+
+
 def parse_safe_profile_ack(ack: AckFrame) -> Dict[str, object]:
-    """Decode 0x18 ACK: result_i16=[profile_idx, standup, raw_hip*100, raw_wheel*100]."""
+    """Decode 0x18 ACK: result_i16=[profile_idx (-1 custom), standup, raw_hip*100, raw_wheel*100]."""
     pidx = int(ack.result_i16[0]) if len(ack.result_i16) >= 1 else -1
     sm = int(ack.result_i16[1]) if len(ack.result_i16) >= 2 else 0
     hip_lim_nm = (int(ack.result_i16[2]) / 100.0) if len(ack.result_i16) >= 3 else 0.0
     wheel_lim_nm = (int(ack.result_i16[3]) / 100.0) if len(ack.result_i16) >= 4 else 0.0
     start_tilt_cdeg = ack.reserved_u32 & 0xFFFF
     run_tilt_cdeg = (ack.reserved_u32 >> 16) & 0xFFFF
+    start_tilt_deg = start_tilt_cdeg / 100.0
+    run_tilt_deg = run_tilt_cdeg / 100.0
+    start_up_z = round(math.cos(math.radians(start_tilt_deg)), 4) if start_tilt_deg > 0.0 else None
+    run_up_z = round(math.cos(math.radians(run_tilt_deg)), 4) if run_tilt_deg > 0.0 else None
+    is_custom = pidx < 0 or pidx > SAFE_PROFILE_MAX
     return {
         "ok": ack.cmd_id == ACT_SET_SAFE_PROFILE and ack.is_ok and len(ack.result_i16) == 4,
         "profile_idx": pidx,
-        "profile_id": f"p{pidx}" if 0 <= pidx <= SAFE_PROFILE_MAX else f"p?({pidx})",
+        "profile_id": "custom" if pidx == -1 else (f"p{pidx}" if 0 <= pidx <= SAFE_PROFILE_MAX else f"p?({pidx})"),
+        "is_custom": is_custom,
         "standup_mode": sm,
         "standup_code": standup_mode_code(sm),
         "hw_hip_limit_nm": hip_lim_nm,
@@ -1510,8 +1643,201 @@ def parse_safe_profile_ack(ack: AckFrame) -> Dict[str, object]:
         "config_version": ack.detail_u32 & 0xFFFFFFFF,
         "start_tilt_cdeg": start_tilt_cdeg,
         "run_tilt_cdeg": run_tilt_cdeg,
-        "start_tilt_deg": start_tilt_cdeg / 100.0,
-        "run_tilt_deg": run_tilt_cdeg / 100.0,
+        "start_tilt_deg": start_tilt_deg,
+        "run_tilt_deg": run_tilt_deg,
+        "start_up_z": start_up_z,
+        "run_up_z": run_up_z,
+    }
+
+
+def encode_hip_comp(
+    seq: int,
+    hip_idx: int,
+    kp_scale_pct: int = 0,
+    ff_scale_pct: int = 0,
+    coulomb_cnm: int = 0,
+    max_tau_cnm: int = 0,
+) -> bytes:
+    """Encode 0x1F hip compensation query (all 0) or write (kp/ff 50..300, coulomb 0..600, tau 0..3000)."""
+    if isinstance(hip_idx, bool) or not isinstance(hip_idx, int) or not (0 <= hip_idx <= 3):
+        raise ValueError(f"hip_idx must be int in 0..3, got {hip_idx!r}")
+    for name, val in (
+        ("kp_scale_pct", kp_scale_pct),
+        ("ff_scale_pct", ff_scale_pct),
+        ("coulomb_cnm", coulomb_cnm),
+        ("max_tau_cnm", max_tau_cnm),
+    ):
+        if isinstance(val, bool) or not isinstance(val, int):
+            raise ValueError(f"hip_comp {name} must be int, got {val!r}")
+    is_query = (kp_scale_pct, ff_scale_pct, coulomb_cnm, max_tau_cnm) == (0, 0, 0, 0)
+    if not is_query:
+        if not (HIP_COMP_KP_MIN <= kp_scale_pct <= HIP_COMP_KP_MAX):
+            raise ValueError(
+                f"kp_scale_pct must be {HIP_COMP_KP_MIN}..{HIP_COMP_KP_MAX}, got {kp_scale_pct}"
+            )
+        if not (HIP_COMP_FF_MIN <= ff_scale_pct <= HIP_COMP_FF_MAX):
+            raise ValueError(
+                f"ff_scale_pct must be {HIP_COMP_FF_MIN}..{HIP_COMP_FF_MAX}, got {ff_scale_pct}"
+            )
+        if not (HIP_COMP_COULOMB_MIN <= coulomb_cnm <= HIP_COMP_COULOMB_MAX):
+            raise ValueError(
+                f"coulomb_cnm must be {HIP_COMP_COULOMB_MIN}..{HIP_COMP_COULOMB_MAX}, got {coulomb_cnm}"
+            )
+        if not (HIP_COMP_MAX_TAU_MIN <= max_tau_cnm <= HIP_COMP_MAX_TAU_MAX):
+            raise ValueError(
+                f"max_tau_cnm must be {HIP_COMP_MAX_TAU_MIN}..{HIP_COMP_MAX_TAU_MAX}, got {max_tau_cnm}"
+            )
+    return encode_app_command(
+        seq=seq,
+        cmd_id=ACT_SET_HIP_COMP,
+        arg_u8=hip_idx,
+        arg_i16=(kp_scale_pct, ff_scale_pct, coulomb_cnm, max_tau_cnm),
+        arg_f32=(0.0, 0.0, 0.0),
+    )
+
+
+def encode_query_hip_comp(seq: int, hip_idx: int) -> bytes:
+    """Encode 0x1F read-only query for a single hip (0=LF, 1=LR, 2=RF, 3=RR)."""
+    return encode_hip_comp(seq, hip_idx, 0, 0, 0, 0)
+
+
+def parse_hip_comp_ack(ack: AckFrame) -> Dict[str, object]:
+    """Decode 0x1F ACK: result_i16=[kp, ff, coulomb_cNm, max_tau_cNm], detail=cfg, rsv=hip_idx."""
+    hidx = ack.reserved_u32 & 0xFF
+    hcode = HIP_COMP_CODES[hidx] if 0 <= hidx < 4 else f"H{hidx}"
+    if ack.cmd_id == ACT_SET_HIP_COMP and ack.status == ACK_ERR_UNSUPPORTED:
+        return {
+            "ok": False,
+            "supported": False,
+            "hip_idx": hidx,
+            "hip_code": hcode,
+            "message": ack_status_message(ack.status),
+        }
+    if ack.cmd_id == ACT_SET_HIP_COMP and ack.is_ok and len(ack.result_i16) == 4:
+        return {
+            "ok": True,
+            "supported": True,
+            "hip_idx": hidx,
+            "hip_code": hcode,
+            "kp_scale_pct": int(ack.result_i16[0]),
+            "ff_scale_pct": int(ack.result_i16[1]),
+            "coulomb_cnm": int(ack.result_i16[2]),
+            "coulomb_nm": int(ack.result_i16[2]) / 100.0,
+            "max_tau_cnm": int(ack.result_i16[3]),
+            "max_tau_nm": int(ack.result_i16[3]) / 100.0,
+            "config_version": ack.detail_u32 & 0xFFFFFFFF,
+            "message": "",
+        }
+    return {
+        "ok": False,
+        "supported": True,
+        "hip_idx": hidx,
+        "hip_code": hcode,
+        "message": ack_status_message(ack.status),
+    }
+
+
+def encode_set_wheel_tune_cfg(
+    seq: int,
+    op: int,
+    wheel_gain_pct: int = 0,
+    dqw_obs_scale_pct: int = 0,
+    fir_alpha_pct: int = 0,
+    pitch_bias_cdeg: int = 0,
+) -> bytes:
+    """Encode 0x1B wheel/rock-damping tune (op=0 query, 1 reset, 2 apply)."""
+    if isinstance(op, bool) or not isinstance(op, int) or not (0 <= op <= WHEEL_TUNE_OP_APPLY):
+        raise ValueError(f"wheel_tune op must be int in 0..{WHEEL_TUNE_OP_APPLY}, got {op!r}")
+    for name, val in (
+        ("wheel_gain_pct", wheel_gain_pct),
+        ("dqw_obs_scale_pct", dqw_obs_scale_pct),
+        ("fir_alpha_pct", fir_alpha_pct),
+        ("pitch_bias_cdeg", pitch_bias_cdeg),
+    ):
+        if isinstance(val, bool) or not isinstance(val, int):
+            raise ValueError(f"wheel_tune {name} must be int, got {val!r}")
+    if op in (WHEEL_TUNE_OP_QUERY, WHEEL_TUNE_OP_RESET):
+        if (wheel_gain_pct, dqw_obs_scale_pct, fir_alpha_pct, pitch_bias_cdeg) != (0, 0, 0, 0):
+            raise ValueError(f"wheel_tune i16 args must all be 0 for op={op}")
+        arg_i16 = (0, 0, 0, 0)
+    else:
+        if wheel_gain_pct != WHEEL_TUNE_UNCHANGED_I16 and not (
+            WHEEL_TUNE_GAIN_MIN <= wheel_gain_pct <= WHEEL_TUNE_GAIN_MAX
+        ):
+            raise ValueError(
+                f"wheel_gain_pct must be -1 or in {WHEEL_TUNE_GAIN_MIN}..{WHEEL_TUNE_GAIN_MAX}, got {wheel_gain_pct}"
+            )
+        if dqw_obs_scale_pct not in (WHEEL_TUNE_UNCHANGED_I16, 0) and not (
+            WHEEL_TUNE_DQW_MIN <= dqw_obs_scale_pct <= WHEEL_TUNE_DQW_MAX
+        ):
+            raise ValueError(
+                f"dqw_obs_scale_pct must be -1, 0, or in {WHEEL_TUNE_DQW_MIN}..{WHEEL_TUNE_DQW_MAX}, got {dqw_obs_scale_pct}"
+            )
+        if fir_alpha_pct != WHEEL_TUNE_UNCHANGED_I16 and not (
+            WHEEL_TUNE_FIR_MIN <= fir_alpha_pct <= WHEEL_TUNE_FIR_MAX
+        ):
+            raise ValueError(
+                f"fir_alpha_pct must be -1 or in {WHEEL_TUNE_FIR_MIN}..{WHEEL_TUNE_FIR_MAX} (0..49 rejected), got {fir_alpha_pct}"
+            )
+        if pitch_bias_cdeg != WHEEL_TUNE_PITCH_UNCHANGED and not (
+            WHEEL_TUNE_PITCH_BIAS_MIN <= pitch_bias_cdeg <= WHEEL_TUNE_PITCH_BIAS_MAX
+        ):
+            raise ValueError(
+                f"pitch_bias_cdeg must be -32768 or in {WHEEL_TUNE_PITCH_BIAS_MIN}..{WHEEL_TUNE_PITCH_BIAS_MAX}, got {pitch_bias_cdeg}"
+            )
+        arg_i16 = (wheel_gain_pct, dqw_obs_scale_pct, fir_alpha_pct, pitch_bias_cdeg)
+    return encode_app_command(
+        seq=seq,
+        cmd_id=ACT_SET_WHEEL_TUNE_CFG,
+        arg_u8=op,
+        arg_i16=arg_i16,
+        arg_f32=(0.0, 0.0, 0.0),
+    )
+
+
+def parse_wheel_tune_ack(ack: AckFrame) -> Dict[str, object]:
+    """Decode 0x1B ACK with graceful fallback on ACK_ERR_UNSUPPORTED (5)."""
+    if ack.cmd_id == ACT_SET_WHEEL_TUNE_CFG and ack.status == ACK_ERR_UNSUPPORTED:
+        return {
+            "ok": False,
+            "supported": False,
+            "wheel_gain_pct": WHEEL_TUNE_GAIN_DEFAULT,
+            "dqw_obs_scale_pct": WHEEL_TUNE_DQW_DEFAULT,
+            "fir_alpha_pct": WHEEL_TUNE_FIR_DEFAULT,
+            "pitch_bias_cdeg": WHEEL_TUNE_PITCH_BIAS_DEFAULT,
+            "pitch_bias_deg": WHEEL_TUNE_PITCH_BIAS_DEFAULT / 100.0,
+            "modified": False,
+            "flags": 0,
+            "config_version": 0,
+            "message": WHEEL_TUNE_UNSUPPORTED_FALLBACK_MSG,
+        }
+    if ack.cmd_id == ACT_SET_WHEEL_TUNE_CFG and ack.is_ok and len(ack.result_i16) == 4:
+        flags = ack.reserved_u32 & 0xFFFFFFFF
+        return {
+            "ok": True,
+            "supported": True,
+            "wheel_gain_pct": int(ack.result_i16[0]),
+            "dqw_obs_scale_pct": int(ack.result_i16[1]),
+            "fir_alpha_pct": int(ack.result_i16[2]),
+            "pitch_bias_cdeg": int(ack.result_i16[3]),
+            "pitch_bias_deg": int(ack.result_i16[3]) / 100.0,
+            "modified": (flags & WHEEL_TUNE_FLAG_MODIFIED) != 0,
+            "flags": flags,
+            "config_version": ack.detail_u32 & 0xFFFFFFFF,
+            "message": "",
+        }
+    return {
+        "ok": False,
+        "supported": True,
+        "wheel_gain_pct": WHEEL_TUNE_GAIN_DEFAULT,
+        "dqw_obs_scale_pct": WHEEL_TUNE_DQW_DEFAULT,
+        "fir_alpha_pct": WHEEL_TUNE_FIR_DEFAULT,
+        "pitch_bias_cdeg": WHEEL_TUNE_PITCH_BIAS_DEFAULT,
+        "pitch_bias_deg": WHEEL_TUNE_PITCH_BIAS_DEFAULT / 100.0,
+        "modified": False,
+        "flags": 0,
+        "config_version": 0,
+        "message": ack_status_message(ack.status),
     }
 
 

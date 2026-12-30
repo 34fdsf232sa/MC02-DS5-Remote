@@ -50,7 +50,7 @@ class DemoSimulator:
         self.recovery_start_s = 0.0
         self.active_start_s = 0.0
         self.active_keymap = km.MC02_DEFAULT
-        self.active_profile_idx: int = 2
+        self.active_profile_idx: int = proto.PRIMARY_DEFAULT_PROFILE_IDX
         self.config_version: int = 0x20261218
         self.buzzer_muted: bool = False
         self.buzzer_playing: bool = False
@@ -60,6 +60,12 @@ class DemoSimulator:
         self.precrouch_max_tau_cnm: int = proto.PRECROUCH_MAX_TAU_CNM_DEFAULT
         self.precrouch_ff_scale_pct: int = proto.PRECROUCH_FF_SCALE_PCT_DEFAULT
         self.precrouch_timeout_ms: int = proto.PRECROUCH_TIMEOUT_MS_DEFAULT
+        self.hip_comp: dict[int, list[int]] = {k: list(v) for k, v in proto.HIP_COMP_DEFAULTS.items()}
+        self.wheel_gain_pct: int = proto.WHEEL_TUNE_GAIN_DEFAULT
+        self.dqw_obs_scale_pct: int = proto.WHEEL_TUNE_DQW_DEFAULT
+        self.fir_alpha_pct: int = proto.WHEEL_TUNE_FIR_DEFAULT
+        self.pitch_bias_cdeg: int = proto.WHEEL_TUNE_PITCH_BIAS_DEFAULT
+        self.wheel_tune_modified: bool = False
         self._cli_tx_buf: str = ""
         self._t0 = time.monotonic()
         self._seq = 0
@@ -638,21 +644,29 @@ class DemoSimulator:
             self.chassis_mode = arg_u8
             self._on_wire(proto.encode_ack(proto.AckFrame(seq, cmd_id, proto.ACK_OK, (self.chassis_mode, 0, 0, 0))))
         elif cmd_id == proto.ACT_SET_SAFE_PROFILE:
-            if raw[6:26] != b"\x00" * 20 or not (0 <= arg_u8 <= proto.SAFE_PROFILE_MAX):
+            if raw[6:26] != b"\x00" * 20:
                 self._on_wire(proto.encode_ack(proto.AckFrame(seq, cmd_id, proto.ACK_ERR_INVALID_ARG)))
                 return
-            if self.armed:
-                self._on_wire(proto.encode_ack(proto.AckFrame(seq, cmd_id, proto.ACK_ERR_ARMED)))
+            if arg_u8 == proto.SAFE_PROFILE_QUERY:
+                pass
+            elif 0 <= arg_u8 <= proto.SAFE_PROFILE_MAX:
+                if self.armed:
+                    self._on_wire(proto.encode_ack(proto.AckFrame(seq, cmd_id, proto.ACK_ERR_ARMED)))
+                    return
+                prof_obj = proto.GROUND_PROFILES[arg_u8]
+                self.active_profile_idx = arg_u8
+                self.standup_mode = int(prof_obj["standup_mode"])
+                self.torque_scale = float(prof_obj["torque_scale"])
+                self.precrouch_enabled = (arg_u8 != 1)
+                self.config_version += 1
+            else:
+                self._on_wire(proto.encode_ack(proto.AckFrame(seq, cmd_id, proto.ACK_ERR_INVALID_ARG)))
                 return
-            prof_obj = proto.GROUND_PROFILES[arg_u8]
-            self.active_profile_idx = arg_u8
-            self.standup_mode = int(prof_obj["standup_mode"])
-            self.torque_scale = float(prof_obj["torque_scale"])
-            self.precrouch_enabled = (arg_u8 != 1)
+            prof_obj = proto.GROUND_PROFILES[self.active_profile_idx]
             hip_c = round(float(prof_obj["hip_limit_nm"]) * 100.0)
             whl_c = round(float(prof_obj["wheel_limit_nm"]) * 100.0)
-            start_tilt_cdeg = 1400
-            run_tilt_cdeg = 2000
+            start_tilt_cdeg = round(float(prof_obj["start_tilt_deg"]) * 100.0)
+            run_tilt_cdeg = round(float(prof_obj["run_tilt_deg"]) * 100.0)
             rsv = (start_tilt_cdeg & 0xFFFF) | ((run_tilt_cdeg & 0xFFFF) << 16)
             self._on_wire(
                 proto.encode_ack(
@@ -752,6 +766,114 @@ class DemoSimulator:
                         ),
                         detail_u32=self.config_version,
                         reserved_u32=1 if self.precrouch_enabled else 0,
+                    )
+                )
+            )
+        elif cmd_id == proto.ACT_SET_WHEEL_TUNE_CFG:
+            if raw[14:26] != b"\x00" * 12:
+                self._on_wire(proto.encode_ack(proto.AckFrame(seq, cmd_id, proto.ACK_ERR_INVALID_ARG)))
+                return
+            if arg_u8 == proto.WHEEL_TUNE_OP_QUERY:
+                if raw[6:26] != b"\x00" * 20:
+                    self._on_wire(proto.encode_ack(proto.AckFrame(seq, cmd_id, proto.ACK_ERR_INVALID_ARG)))
+                    return
+            elif arg_u8 == proto.WHEEL_TUNE_OP_RESET:
+                if raw[6:26] != b"\x00" * 20:
+                    self._on_wire(proto.encode_ack(proto.AckFrame(seq, cmd_id, proto.ACK_ERR_INVALID_ARG)))
+                    return
+                if self.armed:
+                    self._on_wire(proto.encode_ack(proto.AckFrame(seq, cmd_id, proto.ACK_ERR_ARMED)))
+                    return
+                self.wheel_gain_pct = proto.WHEEL_TUNE_GAIN_DEFAULT
+                self.dqw_obs_scale_pct = proto.WHEEL_TUNE_DQW_DEFAULT
+                self.fir_alpha_pct = proto.WHEEL_TUNE_FIR_DEFAULT
+                self.pitch_bias_cdeg = proto.WHEEL_TUNE_PITCH_BIAS_DEFAULT
+                self.wheel_tune_modified = False
+                self.config_version += 1
+            elif arg_u8 == proto.WHEEL_TUNE_OP_APPLY:
+                g_pct, dqw_pct, fir_pct, pb_cdeg = (int(arg_i16[k]) for k in range(4))
+                valid_g = g_pct == proto.WHEEL_TUNE_UNCHANGED_I16 or (
+                    proto.WHEEL_TUNE_GAIN_MIN <= g_pct <= proto.WHEEL_TUNE_GAIN_MAX
+                )
+                valid_dqw = dqw_pct in (proto.WHEEL_TUNE_UNCHANGED_I16, 0) or (
+                    proto.WHEEL_TUNE_DQW_MIN <= dqw_pct <= proto.WHEEL_TUNE_DQW_MAX
+                )
+                valid_fir = fir_pct == proto.WHEEL_TUNE_UNCHANGED_I16 or (
+                    proto.WHEEL_TUNE_FIR_MIN <= fir_pct <= proto.WHEEL_TUNE_FIR_MAX
+                )
+                valid_pb = pb_cdeg == proto.WHEEL_TUNE_PITCH_UNCHANGED or (
+                    proto.WHEEL_TUNE_PITCH_BIAS_MIN <= pb_cdeg <= proto.WHEEL_TUNE_PITCH_BIAS_MAX
+                )
+                if not (valid_g and valid_dqw and valid_fir and valid_pb):
+                    self._on_wire(proto.encode_ack(proto.AckFrame(seq, cmd_id, proto.ACK_ERR_INVALID_ARG)))
+                    return
+                if self.armed:
+                    self._on_wire(proto.encode_ack(proto.AckFrame(seq, cmd_id, proto.ACK_ERR_ARMED)))
+                    return
+                if g_pct != proto.WHEEL_TUNE_UNCHANGED_I16:
+                    self.wheel_gain_pct = g_pct
+                if dqw_pct not in (proto.WHEEL_TUNE_UNCHANGED_I16, 0):
+                    self.dqw_obs_scale_pct = dqw_pct
+                if fir_pct != proto.WHEEL_TUNE_UNCHANGED_I16:
+                    self.fir_alpha_pct = fir_pct
+                if pb_cdeg != proto.WHEEL_TUNE_PITCH_UNCHANGED:
+                    self.pitch_bias_cdeg = pb_cdeg
+                self.wheel_tune_modified = (
+                    self.wheel_gain_pct != proto.WHEEL_TUNE_GAIN_DEFAULT
+                    or self.dqw_obs_scale_pct != proto.WHEEL_TUNE_DQW_DEFAULT
+                    or self.fir_alpha_pct != proto.WHEEL_TUNE_FIR_DEFAULT
+                    or self.pitch_bias_cdeg != proto.WHEEL_TUNE_PITCH_BIAS_DEFAULT
+                )
+                self.config_version += 1
+            else:
+                self._on_wire(proto.encode_ack(proto.AckFrame(seq, cmd_id, proto.ACK_ERR_INVALID_ARG)))
+                return
+            self._on_wire(
+                proto.encode_ack(
+                    proto.AckFrame(
+                        seq,
+                        cmd_id,
+                        proto.ACK_OK,
+                        (
+                            self.wheel_gain_pct,
+                            self.dqw_obs_scale_pct,
+                            self.fir_alpha_pct,
+                            self.pitch_bias_cdeg,
+                        ),
+                        detail_u32=self.config_version,
+                        reserved_u32=proto.WHEEL_TUNE_FLAG_MODIFIED if self.wheel_tune_modified else 0,
+                    )
+                )
+            )
+        elif cmd_id == proto.ACT_SET_HIP_COMP:
+            if raw[14:26] != b"\x00" * 12 or not (0 <= arg_u8 <= 3):
+                self._on_wire(proto.encode_ack(proto.AckFrame(seq, cmd_id, proto.ACK_ERR_INVALID_ARG)))
+                return
+            if raw[6:14] != b"\x00" * 8:
+                kp, ff, coul, max_t = (int(arg_i16[k]) for k in range(4))
+                if not (
+                    proto.HIP_COMP_KP_MIN <= kp <= proto.HIP_COMP_KP_MAX
+                    and proto.HIP_COMP_FF_MIN <= ff <= proto.HIP_COMP_FF_MAX
+                    and proto.HIP_COMP_COULOMB_MIN <= coul <= proto.HIP_COMP_COULOMB_MAX
+                    and proto.HIP_COMP_MAX_TAU_MIN <= max_t <= proto.HIP_COMP_MAX_TAU_MAX
+                ):
+                    self._on_wire(proto.encode_ack(proto.AckFrame(seq, cmd_id, proto.ACK_ERR_INVALID_ARG)))
+                    return
+                if self.armed:
+                    self._on_wire(proto.encode_ack(proto.AckFrame(seq, cmd_id, proto.ACK_ERR_ARMED)))
+                    return
+                self.hip_comp[arg_u8] = [kp, ff, coul, max_t]
+                self.config_version += 1
+            vals = self.hip_comp[arg_u8]
+            self._on_wire(
+                proto.encode_ack(
+                    proto.AckFrame(
+                        seq,
+                        cmd_id,
+                        proto.ACK_OK,
+                        (vals[0], vals[1], vals[2], vals[3]),
+                        detail_u32=self.config_version,
+                        reserved_u32=arg_u8,
                     )
                 )
             )

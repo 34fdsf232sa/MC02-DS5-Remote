@@ -43,11 +43,16 @@
     lastSafeProfile: null,
     lastBuzzer: null,
     lastPrecrouch: null,
+    hipComp: {},
+    hipCompEditIdx: 2,
+    hipCompDraft: { kp_scale_pct: 180, ff_scale_pct: 130, coulomb_cnm: 240, max_tau_cnm: 3000 },
+    lastWheelTune: null,
+    wheelTuneDraft: { wheel_gain_pct: 15, dqw_obs_scale_pct: 100, fir_alpha_pct: 65, pitch_bias_cdeg: 50 },
     picoVersion: null,
     buzzerToneId: 0,
-    uiProfileIdx: 2,
-    uiLaunchDurMs: 6000,
-    precrouchDraft: { ramp_ms: 1000, max_tau_cnm: 1200, ff_scale_pct: 35, timeout_ms: 2500 },
+    uiProfileIdx: 4,
+    uiLaunchDurMs: 8000,
+    precrouchDraft: { ramp_ms: 1200, max_tau_cnm: 1400, ff_scale_pct: 45, timeout_ms: 3000 },
     cliTxDraft: "",
     lastZeroEcho: "",
     lastDiagEcho: "",
@@ -608,7 +613,7 @@
       }
     }
 
-    put("footer-left", `MC02 PC CONSOLE v${st.version || "4.0.1"} // ORBIT × DITHER // PROTOCOL 0xA55A`);
+    put("footer-left", `MC02 PC CONSOLE v${st.version || "4.1.0"} // ORBIT × DITHER // PROTOCOL 0xA55A`);
     put("footer-right", `WS: ${state.wsConnected ? "LIVE" : "RECONNECTING"} // SPACE = E-STOP`);
   }
 
@@ -966,7 +971,7 @@
       if (window.MC02Ui.classifyStage0Readiness) {
         const pIdx = window.MC02Ui.resolveActiveProfileIdx(state);
         const s0Active = window.MC02Ui.resolveStage0Active(state, pIdx);
-        const s0 = window.MC02Ui.classifyStage0Readiness(tlm && !st.is_stale ? tlm : null, s0Active, pIdx);
+        const s0 = window.MC02Ui.classifyStage0Readiness(tlm && !st.is_stale ? tlm : null, s0Active, pIdx, state.lastSafeProfile);
         const s0Card = $("s0-card");
         if (s0Card) {
           s0Card.className = s0.state === "crouch_direct"
@@ -978,7 +983,12 @@
           s0b.textContent = s0.label;
           s0b.className = `badge${s0.badgeCls ? ` ${s0.badgeCls}` : ""}`;
         }
-        put("s0-mode-chip", `P${pIdx} · Stage-0 ${s0Active ? "ON (|q|<1.30 / (-1.28,+1.06) / ≤35°)" : "OFF (|q|<0.80 / (-1.16,+1.06) / ≤15°)"}`);
+        const pLbl = pIdx < 0 ? "CUSTOM" : `P${pIdx}`;
+        const lp = state.lastSafeProfile;
+        const liveTxt = lp && lp.ok
+          ? ` · LIVE 0x18 ${Number(lp.hw_hip_limit_nm).toFixed(1)}/${Number(lp.hw_wheel_limit_nm).toFixed(2)}Nm · ${Number(lp.start_tilt_deg).toFixed(0)}°/${Number(lp.run_tilt_deg).toFixed(0)}°`
+          : "";
+        put("s0-mode-chip", `${pLbl} · Stage-0 ${s0Active ? `ON (|q|<1.30 / (-1.28,+1.06) / ≤${s0.limits.max_tilt_deg.toFixed(0)}°)` : `OFF (|q|<0.80 / (-1.16,+1.06) / ≤${s0.limits.max_tilt_deg.toFixed(0)}°)`}${liveTxt}`);
         const s0BatV = ext?.battery_v != null ? Number(ext.battery_v) : (state.wpm?.sample?.voltage_v != null ? Number(state.wpm.sample.voltage_v) : null);
         const s0Bat = $("s0-bat-chip");
         if (s0Bat) {
@@ -1108,10 +1118,33 @@
         state.lastPrecrouch = msg.last_precrouch;
         if (msg.last_precrouch.supported) {
           state.precrouchDraft = {
-            ramp_ms: Number(msg.last_precrouch.ramp_ms || 1000),
-            max_tau_cnm: Number(msg.last_precrouch.max_tau_cnm || 1200),
-            ff_scale_pct: Number(msg.last_precrouch.ff_scale_pct ?? 35),
-            timeout_ms: Number(msg.last_precrouch.timeout_ms || 2500),
+            ramp_ms: Number(msg.last_precrouch.ramp_ms || 1200),
+            max_tau_cnm: Number(msg.last_precrouch.max_tau_cnm || 1400),
+            ff_scale_pct: Number(msg.last_precrouch.ff_scale_pct ?? 45),
+            timeout_ms: Number(msg.last_precrouch.timeout_ms || 3000),
+          };
+        }
+      }
+      if (msg.last_hip_comp && typeof msg.last_hip_comp === "object") {
+        state.hipComp = { ...msg.last_hip_comp };
+        const edRec = state.hipComp[String(state.hipCompEditIdx)];
+        if (edRec && edRec.ok) {
+          state.hipCompDraft = {
+            kp_scale_pct: Number(edRec.kp_scale_pct),
+            ff_scale_pct: Number(edRec.ff_scale_pct),
+            coulomb_cnm: Number(edRec.coulomb_cnm),
+            max_tau_cnm: Number(edRec.max_tau_cnm),
+          };
+        }
+      }
+      if (msg.last_wheel_tune) {
+        state.lastWheelTune = msg.last_wheel_tune;
+        if (msg.last_wheel_tune.supported) {
+          state.wheelTuneDraft = {
+            wheel_gain_pct: Number(msg.last_wheel_tune.wheel_gain_pct ?? 15),
+            dqw_obs_scale_pct: Number(msg.last_wheel_tune.dqw_obs_scale_pct ?? 100),
+            fir_alpha_pct: Number(msg.last_wheel_tune.fir_alpha_pct ?? 65),
+            pitch_bias_cdeg: Number(msg.last_wheel_tune.pitch_bias_cdeg ?? 50),
           };
         }
       }
@@ -1190,7 +1223,9 @@
       const a = msg.data || {};
       const rtt = a.rtt_ms != null ? ` (${a.rtt_ms} ms)` : "";
       const detail = a.detail_message ? ` // ${a.detail_message}` : "";
-      showAckBanner(`[${a.cmd_name || "CMD"}] ${a.status_message || ""}${detail}${rtt}`, Boolean(a.ok || a.graceful_fallback));
+      if (!a.silent_sync) {
+        showAckBanner(`[${a.cmd_name || "CMD"}] ${a.status_message || ""}${detail}${rtt}`, Boolean(a.ok || a.graceful_fallback));
+      }
       if (a.ok && a.cmd_id === 0x0E && Array.isArray(a.result_i16)) {
         state.benchText = `${a.result_i16[0]}/${a.result_i16[1]}/${a.result_i16[2]} us`;
         if (state.tab === 4) put("dwt-bench", state.benchText);
@@ -1223,15 +1258,19 @@
       } else if (a.cmd_id === 0x13 || a.cmd_id === 0x15 || a.cmd_id === 0x16) {
         state.lastDiagEcho = `${a.ts || ""} [0x${Number(a.cmd_id).toString(16).toUpperCase()}] status=${a.status} ${a.status_message}${detail}${rtt}`;
         if (state.tab === 2) put("v63-diag-echo", state.lastDiagEcho);
-      } else if (a.ok && a.cmd_id === 0x18 && a.safe_profile) {
-        state.lastSafeProfile = a.safe_profile;
-        state.uiProfileIdx = Number(a.safe_profile.profile_idx);
-        if (state.lastPrecrouch && state.lastPrecrouch.supported) {
-          state.lastPrecrouch = { ...state.lastPrecrouch, enabled: state.uiProfileIdx !== 1 };
+      } else if (a.cmd_id === 0x18) {
+        if (a.probe_ignored) {
+          // Pre-Run19A firmware rejected 0x18(0xFF) read-only query; ignore gracefully
+        } else if (a.ok && a.safe_profile) {
+          state.lastSafeProfile = a.safe_profile;
+          state.uiProfileIdx = Number(a.safe_profile.profile_idx);
+          if (state.lastPrecrouch && state.lastPrecrouch.supported && state.uiProfileIdx >= 0) {
+            state.lastPrecrouch = { ...state.lastPrecrouch, enabled: state.uiProfileIdx !== 1 };
+          }
+          state.uiStandupMode = Number(a.safe_profile.standup_mode || 0);
+          state.uiRouteMode = state.uiStandupMode === 4 ? "legacy" : (state.uiStandupMode === 1 || state.uiStandupMode === 3 ? "lqr" : "unified");
+          if (state.tab === 4) renderActiveTab(true);
         }
-        state.uiStandupMode = Number(a.safe_profile.standup_mode || 0);
-        state.uiRouteMode = state.uiStandupMode === 4 ? "legacy" : (state.uiStandupMode === 1 || state.uiStandupMode === 3 ? "lqr" : "unified");
-        if (state.tab === 4) renderActiveTab(true);
       } else if (a.ok && a.cmd_id === 0x19 && a.buzzer) {
         state.lastBuzzer = a.buzzer;
         if (state.tab === 4) renderActiveTab(true);
@@ -1239,10 +1278,33 @@
         state.lastPrecrouch = a.precrouch;
         if (a.precrouch.supported) {
           state.precrouchDraft = {
-            ramp_ms: Number(a.precrouch.ramp_ms || 1000),
-            max_tau_cnm: Number(a.precrouch.max_tau_cnm || 1200),
-            ff_scale_pct: Number(a.precrouch.ff_scale_pct ?? 35),
-            timeout_ms: Number(a.precrouch.timeout_ms || 2500),
+            ramp_ms: Number(a.precrouch.ramp_ms || 1200),
+            max_tau_cnm: Number(a.precrouch.max_tau_cnm || 1400),
+            ff_scale_pct: Number(a.precrouch.ff_scale_pct ?? 45),
+            timeout_ms: Number(a.precrouch.timeout_ms || 3000),
+          };
+        }
+        if (state.tab === 4) renderActiveTab(true);
+      } else if (a.cmd_id === 0x1B && a.wheel_tune) {
+        state.lastWheelTune = a.wheel_tune;
+        if (a.wheel_tune.supported && a.wheel_tune.ok) {
+          state.wheelTuneDraft = {
+            wheel_gain_pct: Number(a.wheel_tune.wheel_gain_pct ?? 15),
+            dqw_obs_scale_pct: Number(a.wheel_tune.dqw_obs_scale_pct ?? 100),
+            fir_alpha_pct: Number(a.wheel_tune.fir_alpha_pct ?? 65),
+            pitch_bias_cdeg: Number(a.wheel_tune.pitch_bias_cdeg ?? 50),
+          };
+        }
+        if (state.tab === 4) renderActiveTab(true);
+      } else if (a.cmd_id === 0x1F && a.hip_comp && a.ok) {
+        const hidx = Number(a.hip_comp.hip_idx);
+        state.hipComp[String(hidx)] = a.hip_comp;
+        if (hidx === Number(state.hipCompEditIdx)) {
+          state.hipCompDraft = {
+            kp_scale_pct: Number(a.hip_comp.kp_scale_pct),
+            ff_scale_pct: Number(a.hip_comp.ff_scale_pct),
+            coulomb_cnm: Number(a.hip_comp.coulomb_cnm),
+            max_tau_cnm: Number(a.hip_comp.max_tau_cnm),
           };
         }
         if (state.tab === 4) renderActiveTab(true);
@@ -1716,7 +1778,7 @@
         return;
       }
       case "tr-preset": {
-        const durMs = Number(arg) || 6000;
+        const durMs = Number(arg) || 8000;
         state.uiLaunchDurMs = durMs;
         const durEl = $("tr-dur");
         if (durEl) durEl.value = String(durMs);
@@ -1724,15 +1786,10 @@
           const bDur = Number(btn.dataset.act.split(":")[1]);
           btn.setAttribute("aria-pressed", bDur === durMs ? "true" : "false");
         });
-        const launchBtn = document.querySelector('[data-act="pol-timed-run"].caution-btn');
-        if (launchBtn && launchBtn.closest("#s0-card") === null) {
-          document.querySelectorAll('[data-act="pol-timed-run"]').forEach((b) => {
-            if (b.textContent.includes("定時起立")) {
-              const secTxt = (durMs / 1000).toFixed(durMs % 1000 === 0 ? 0 : 1);
-              b.textContent = `定時起立 [0x0D · ${secTxt}s]`;
-            }
-          });
-        }
+        const newLbl = window.MC02Ui.formatTimedLaunchLabel ? window.MC02Ui.formatTimedLaunchLabel(state, durMs) : `啟動定時試運行 [0x0D · ${(durMs / 1000).toFixed(0)}s]`;
+        document.querySelectorAll('[data-act="pol-timed-run"]').forEach((b) => {
+          b.textContent = newLbl;
+        });
         showAckBanner(`已填入定時試運行時長 ${durMs} ms (${(durMs / 1000).toFixed(durMs % 1000 === 0 ? 0 : 1)}s)`, true);
         return;
       }
@@ -1740,6 +1797,63 @@
         const pidx = Number(arg);
         state.uiProfileIdx = pidx;
         sendWs({ type: "set_safe_profile", profile_idx: pidx });
+        return;
+      }
+      case "pol-profile-query":
+        sendWs({ type: "set_safe_profile", profile_idx: 0xFF });
+        return;
+      case "v63-sync-all":
+        sendWs({ type: "sync_all_params" });
+        showAckBanner("已啟動全參數只讀同步 (0x25 -> 0x18 0xFF -> 0x1A -> 0x1F 0..3 -> 0x1B)", true);
+        return;
+      case "v63-wt": {
+        const op = Number(arg);
+        if (op === 2) {
+          const parseSent = (id, sentinel) => {
+            const raw = $("wt-" + id)?.value;
+            if (raw === undefined || raw === null || String(raw).trim() === "") return sentinel;
+            const n = Number(raw);
+            return Number.isFinite(n) ? Math.trunc(n) : sentinel;
+          };
+          const gain = parseSent("gain", -1);
+          const dqw = parseSent("dqw", -1);
+          const fir = parseSent("fir", -1);
+          const pitch = parseSent("pitch", -32768);
+          sendWs({
+            type: "wheel_tune_cfg",
+            op: 2,
+            wheel_gain_pct: gain,
+            dqw_obs_scale_pct: dqw,
+            fir_alpha_pct: fir,
+            pitch_bias_cdeg: pitch,
+          });
+        } else {
+          sendWs({ type: "wheel_tune_cfg", op });
+        }
+        return;
+      }
+      case "v63-hc-query-all":
+        sendWs({ type: "hip_comp_query_all" });
+        return;
+      case "v63-hc-query": {
+        const hidx = Number($("hc-idx")?.value ?? state.hipCompEditIdx ?? 2);
+        state.hipCompEditIdx = hidx;
+        sendWs({ type: "hip_comp", hip_idx: hidx, kp_scale_pct: 0, ff_scale_pct: 0, coulomb_cnm: 0, max_tau_cnm: 0 });
+        return;
+      }
+      case "v63-hc-write": {
+        const hidx = Number($("hc-idx")?.value ?? state.hipCompEditIdx ?? 2);
+        const kp = Math.trunc(Number($("hc-kp")?.value ?? state.hipCompDraft.kp_scale_pct));
+        const ff = Math.trunc(Number($("hc-ff")?.value ?? state.hipCompDraft.ff_scale_pct));
+        const coul = Math.trunc(Number($("hc-coulomb")?.value ?? state.hipCompDraft.coulomb_cnm));
+        const rawMaxTau = Math.trunc(Number($("hc-maxtau")?.value ?? state.hipCompDraft.max_tau_cnm));
+        if (rawMaxTau > 3000 || rawMaxTau < 0) {
+          showAckBanner(`0x1F max_tau_cNm 超出硬上限 (0..3000 cNm): ${rawMaxTau}`, false);
+          return;
+        }
+        state.hipCompEditIdx = hidx;
+        state.hipCompDraft = { kp_scale_pct: kp, ff_scale_pct: ff, coulomb_cnm: coul, max_tau_cnm: rawMaxTau };
+        sendWs({ type: "hip_comp", hip_idx: hidx, kp_scale_pct: kp, ff_scale_pct: ff, coulomb_cnm: coul, max_tau_cnm: rawMaxTau });
         return;
       }
       case "v63-buz": {
@@ -1763,10 +1877,10 @@
           const ffScalePct = parseField("ff", state.precrouchDraft.ff_scale_pct);
           const timeoutMs = parseField("timeout", state.precrouchDraft.timeout_ms);
           state.precrouchDraft = {
-            ramp_ms: rampMs || 1000,
-            max_tau_cnm: maxTauCnm || 1200,
+            ramp_ms: rampMs || 1200,
+            max_tau_cnm: maxTauCnm || 1400,
             ff_scale_pct: ffScalePct,
-            timeout_ms: timeoutMs || 2500,
+            timeout_ms: timeoutMs || 3000,
           };
           sendWs({
             type: "precrouch_cfg",
@@ -1813,7 +1927,7 @@
         sendWs({
           type: "cmd",
           cmd_id: 0x0D,
-          arg_i16: [Number($("tr-dur")?.value || state.uiLaunchDurMs || 6000), 0, 0, 0],
+          arg_i16: [Number($("tr-dur")?.value || state.uiLaunchDurMs || 8000), 0, 0, 0],
           arg_f32: [Number($("tr-vx")?.value || 0), Number($("tr-wz")?.value || 0), Number($("tr-dz")?.value || 0)],
         });
         return;
@@ -1987,7 +2101,7 @@
     } else if (el.id === "v63-buz-tone") {
       state.buzzerToneId = Number(el.value);
     } else if (el.id === "tr-dur") {
-      state.uiLaunchDurMs = Number(el.value) || 6000;
+      state.uiLaunchDurMs = Number(el.value) || 8000;
     } else if (el.id === "pc-ramp") {
       state.precrouchDraft.ramp_ms = Number(el.value);
     } else if (el.id === "pc-tau") {
@@ -1996,6 +2110,22 @@
       state.precrouchDraft.ff_scale_pct = Number(el.value);
     } else if (el.id === "pc-timeout") {
       state.precrouchDraft.timeout_ms = Number(el.value);
+    } else if (el.id === "wt-gain") {
+      state.wheelTuneDraft.wheel_gain_pct = Number(el.value);
+    } else if (el.id === "wt-dqw") {
+      state.wheelTuneDraft.dqw_obs_scale_pct = Number(el.value);
+    } else if (el.id === "wt-fir") {
+      state.wheelTuneDraft.fir_alpha_pct = Number(el.value);
+    } else if (el.id === "wt-pitch") {
+      state.wheelTuneDraft.pitch_bias_cdeg = Number(el.value);
+    } else if (el.id === "hc-kp") {
+      state.hipCompDraft.kp_scale_pct = Number(el.value);
+    } else if (el.id === "hc-ff") {
+      state.hipCompDraft.ff_scale_pct = Number(el.value);
+    } else if (el.id === "hc-coulomb") {
+      state.hipCompDraft.coulomb_cnm = Number(el.value);
+    } else if (el.id === "hc-maxtau") {
+      state.hipCompDraft.max_tau_cnm = Number(el.value);
     } else if (el.id === "guide-scrubber") {
       const g = state.guide;
       g.playing = false;
@@ -2053,7 +2183,24 @@
 
   document.addEventListener("change", (e) => {
     const el = e.target;
-    if (el.id === "v63-clr-hip") {
+    if (el.id === "hc-idx") {
+      const hidx = Number(el.value);
+      state.hipCompEditIdx = hidx;
+      const rec = state.hipComp[String(hidx)];
+      if (rec && rec.ok) {
+        state.hipCompDraft = {
+          kp_scale_pct: Number(rec.kp_scale_pct),
+          ff_scale_pct: Number(rec.ff_scale_pct),
+          coulomb_cnm: Number(rec.coulomb_cnm),
+          max_tau_cnm: Number(rec.max_tau_cnm),
+        };
+      } else {
+        state.hipCompDraft = hidx === 2
+          ? { kp_scale_pct: 180, ff_scale_pct: 130, coulomb_cnm: 240, max_tau_cnm: 3000 }
+          : { kp_scale_pct: 100, ff_scale_pct: 100, coulomb_cnm: 0, max_tau_cnm: 1800 };
+      }
+      if (state.tab === 4) renderActiveTab(true);
+    } else if (el.id === "v63-clr-hip") {
       state.guide.clearHipIdx = Number(el.value);
       const clrBtn = $("v63-clear-hip-btn");
       const clrHint = $("v63-clear-hip-hint");

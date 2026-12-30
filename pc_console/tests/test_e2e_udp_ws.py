@@ -168,6 +168,7 @@ class E2eUdpWsTest(unittest.TestCase):
                     initial_mode="udp",
                     pico_host="127.0.0.1",
                     pico_port=pico_port,
+                    auto_sync_on_connect=False,
                 )
                 try:
                     _, port = await app.start()
@@ -367,6 +368,7 @@ class E2eUdpWsTest(unittest.TestCase):
                     initial_mode="udp",
                     pico_host="127.0.0.1",
                     pico_port=pico_port,
+                    auto_sync_on_connect=False,
                 )
                 try:
                     _, port = await app.start()
@@ -537,6 +539,7 @@ class E2eUdpWsTest(unittest.TestCase):
                     initial_mode="udp",
                     pico_host="127.0.0.1",
                     pico_port=pico_port,
+                    auto_sync_on_connect=False,
                 )
                 try:
                     _, port = await app.start()
@@ -870,16 +873,17 @@ class E2eUdpWsTest(unittest.TestCase):
                     initial_mode="udp",
                     pico_host="127.0.0.1",
                     pico_port=pico_port,
+                    auto_sync_on_connect=False,
                 )
                 try:
                     _, port = await app.start()
                     st, _, body = await _http_get("127.0.0.1", port, "/")
                     self.assertEqual(st, 200)
-                    self.assertIn(b"v4.0.1", body)
+                    self.assertIn(b"v4.1.0", body)
 
                     ws = await _MiniWsClient.connect("127.0.0.1", port)
                     init_msg = await ws.recv_json()
-                    self.assertEqual(init_msg["status"]["version"], "4.0.1")
+                    self.assertEqual(init_msg["status"]["version"], "4.1.0")
                     self.assertEqual(init_msg["stage0_specs"]["launch_duration_presets_s"], [6, 8, 10])
                     self.assertEqual(init_msg["stage0_specs"]["hip_q_limit_rad"], 1.30)
 
@@ -941,6 +945,207 @@ class E2eUdpWsTest(unittest.TestCase):
                     self.assertEqual(fb_ack["precrouch"]["message"], "固件默认随档位自动启用（P0/P2–P5 开启，P1 关闭）")
                     self.assertIsNotNone(tr_ack)
                     self.assertTrue(tr_ack["ok"])
+
+                    await ws.close()
+                finally:
+                    pico_task.cancel()
+                    try:
+                        await pico_task
+                    except asyncio.CancelledError:
+                        pass
+                    pico_sock.close()
+                    await app.stop()
+
+        asyncio.run(_run())
+
+    def test_v410_auto_sync_probe_0x18ff_0x1f_0x1b_e2e(self):
+        from mc02_console.demo_sim import DemoSimulator
+
+        # 1. Verify DemoSimulator Run 18+ defaults, 0x18(0xFF), 0x1F & 0x1B
+        sim_frames = []
+        sim = DemoSimulator(on_wire_bytes=lambda b: sim_frames.extend(proto.StreamFrameParser().feed(b)))
+        self.assertEqual(sim.active_profile_idx, 4)
+        self.assertEqual(
+            (sim.precrouch_ramp_ms, sim.precrouch_max_tau_cnm, sim.precrouch_ff_scale_pct, sim.precrouch_timeout_ms),
+            (1200, 1400, 45, 3000),
+        )
+        sim.armed = True
+        sim.handle_upstream(proto.encode_query_safe_profile(seq=1))
+        self.assertEqual(sim_frames[-1].status, proto.ACK_OK)
+        self.assertEqual(sim_frames[-1].result_i16[0], 4)
+        self.assertEqual(sim_frames[-1].reserved_u32, 4000 | (5000 << 16))
+        sim.handle_upstream(proto.encode_hip_comp(seq=2, hip_idx=2, kp_scale_pct=200, ff_scale_pct=140, coulomb_cnm=250, max_tau_cnm=2900))
+        self.assertEqual(sim_frames[-1].status, proto.ACK_ERR_ARMED)
+        sim.handle_upstream(proto.encode_set_wheel_tune_cfg(seq=3, op=2, wheel_gain_pct=20, dqw_obs_scale_pct=90, fir_alpha_pct=70, pitch_bias_cdeg=20))
+        self.assertEqual(sim_frames[-1].status, proto.ACK_ERR_ARMED)
+
+        sim.armed = False
+        sim.handle_upstream(proto.encode_query_hip_comp(seq=4, hip_idx=2))
+        self.assertEqual(sim_frames[-1].result_i16, (180, 130, 240, 3000))
+        sim.handle_upstream(proto.encode_query_hip_comp(seq=5, hip_idx=0))
+        self.assertEqual(sim_frames[-1].result_i16, (100, 100, 0, 1800))
+        sim.handle_upstream(proto.encode_hip_comp(seq=6, hip_idx=2, kp_scale_pct=200, ff_scale_pct=140, coulomb_cnm=250, max_tau_cnm=2900))
+        self.assertEqual(sim_frames[-1].result_i16, (200, 140, 250, 2900))
+        # Direct malformed fir_alpha=40 rejected by simulator
+        sim.handle_upstream(proto.encode_app_command(7, proto.ACT_SET_WHEEL_TUNE_CFG, 2, (20, 90, 40, 0), (0.0, 0.0, 0.0)))
+        self.assertEqual(sim_frames[-1].status, proto.ACK_ERR_INVALID_ARG)
+        sim.handle_upstream(proto.encode_set_wheel_tune_cfg(seq=8, op=2, wheel_gain_pct=20, dqw_obs_scale_pct=90, fir_alpha_pct=70, pitch_bias_cdeg=-25))
+        self.assertEqual(sim_frames[-1].result_i16, (20, 90, 70, -25))
+        self.assertEqual(sim_frames[-1].reserved_u32, 1)
+        sim.handle_upstream(proto.encode_set_wheel_tune_cfg(seq=9, op=1))
+        self.assertEqual(sim_frames[-1].result_i16, (15, 100, 65, 50))
+        self.assertEqual(sim_frames[-1].reserved_u32, 0)
+
+        # 2. Full UDP/WS E2E with auto_sync_on_connect=True + pre-Run19A 0x18(0xFF) & 0x1B fallbacks
+        async def _run():
+            pico_sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+            pico_sock.bind(("127.0.0.1", 0))
+            pico_sock.setblocking(False)
+            pico_port = pico_sock.getsockname()[1]
+
+            loop = asyncio.get_running_loop()
+            probe_order = []
+            hc_store = {k: list(v) for k, v in proto.HIP_COMP_DEFAULTS.items()}
+            wt_store = [15, 100, 65, 50, 0]
+            pre_run19a = False
+            wt_unsupported = False
+
+            async def mock_mcu():
+                while True:
+                    data, addr = await sock_recvfrom_compat(loop, pico_sock, 1024)
+                    if len(data) < 3 or data[0] != proto.SOF0 or data[1] != proto.SOF1:
+                        continue
+                    mtype = data[2]
+                    if mtype == proto.MSG_APP_HELLO:
+                        tlm = proto.encode_telemetry(
+                            proto.TelemetryFrame(seq=1, status_flags=proto.TLM_STATUS_IMU_ONLINE, loop_hz=500)
+                        )
+                        pico_sock.sendto(tlm, addr)
+                    elif mtype == proto.MSG_APP_CMD_UP:
+                        cmd = proto.decode_app_command(data)
+                        cid, u8, seq = cmd["cmd_id"], cmd["arg_u8"], cmd["seq"]
+                        probe_order.append((cid, u8))
+                        if cid == proto.ACT_PICO_GET_VERSION:
+                            ack = proto.AckFrame(seq, cid, proto.ACK_OK, (4, 1, 0, 2), 0xABCDEF01, 0x03)
+                        elif cid == proto.ACT_SET_SAFE_PROFILE:
+                            if pre_run19a and u8 == 0xFF:
+                                ack = proto.AckFrame(seq, cid, proto.ACK_ERR_INVALID_ARG)
+                            else:
+                                ack = proto.AckFrame(seq, cid, proto.ACK_OK, (4, 0, 1800, 416), 0x20261230, 4000 | (5000 << 16))
+                        elif cid == proto.ACT_SET_PRECROUCH_CFG:
+                            ack = proto.AckFrame(seq, cid, proto.ACK_OK, (1200, 1400, 45, 3000), 0x20261230, 1)
+                        elif cid == proto.ACT_SET_HIP_COMP:
+                            self.assertEqual(data[14:26], b"\x00" * 12)
+                            if any(cmd["arg_i16"]):
+                                hc_store[u8] = list(cmd["arg_i16"])
+                            v = hc_store[u8]
+                            ack = proto.AckFrame(seq, cid, proto.ACK_OK, tuple(v), 0x20261230, u8)
+                        elif cid == proto.ACT_SET_WHEEL_TUNE_CFG:
+                            self.assertEqual(data[14:26], b"\x00" * 12)
+                            if wt_unsupported:
+                                ack = proto.AckFrame(seq, cid, proto.ACK_ERR_UNSUPPORTED)
+                            else:
+                                if u8 == 1:
+                                    wt_store[:] = [15, 100, 65, 50, 0]
+                                elif u8 == 2:
+                                    g, d, f, p = cmd["arg_i16"]
+                                    if g != -1:
+                                        wt_store[0] = g
+                                    if d not in (-1, 0):
+                                        wt_store[1] = d
+                                    if f != -1:
+                                        wt_store[2] = f
+                                    if p != -32768:
+                                        wt_store[3] = p
+                                    wt_store[4] = 1
+                                ack = proto.AckFrame(seq, cid, proto.ACK_OK, tuple(wt_store[:4]), 0x20261230, wt_store[4])
+                        else:
+                            ack = proto.AckFrame(seq, cid, proto.ACK_OK)
+                        pico_sock.sendto(proto.encode_ack(ack), addr)
+
+            pico_task = asyncio.create_task(mock_mcu())
+            with tempfile.TemporaryDirectory() as tmp:
+                app = Mc02ConsoleApp(
+                    web_dir=PC_CONSOLE_DIR / "web",
+                    assets_dir=None,
+                    data_dir=Path(tmp),
+                    bind_host="127.0.0.1",
+                    http_port=0,
+                    initial_mode="udp",
+                    pico_host="127.0.0.1",
+                    pico_port=pico_port,
+                    auto_sync_on_connect=True,
+                    auto_sync_delay_s=0.04,
+                    auto_sync_pace_s=0.015,
+                )
+                try:
+                    _, port = await app.start()
+                    ws = await _MiniWsClient.connect("127.0.0.1", port)
+                    init_msg = await ws.recv_json()
+                    self.assertEqual(init_msg["primary_default_profile_idx"], 4)
+
+                    sync_acks = []
+                    deadline = asyncio.get_running_loop().time() + 3.0
+                    while asyncio.get_running_loop().time() < deadline and len(sync_acks) < 8:
+                        msg = await ws.recv_json(timeout=2.5)
+                        if msg["type"] == "ack" and msg["data"].get("silent_sync"):
+                            sync_acks.append(msg["data"])
+
+                    self.assertEqual(
+                        probe_order[:8],
+                        [(0x25, 0), (0x18, 0xFF), (0x1A, 0), (0x1F, 0), (0x1F, 1), (0x1F, 2), (0x1F, 3), (0x1B, 0)],
+                    )
+                    self.assertEqual(len(sync_acks), 8)
+                    self.assertEqual(app.last_safe_profile["profile_id"], "p4")
+                    self.assertEqual(app.last_hip_comp[2]["max_tau_cnm"], 3000)
+                    self.assertEqual(app.last_wheel_tune["fir_alpha_pct"], 65)
+
+                    # 0x1F RF update & max_tau > 3000 local reject + 0x1B apply/reset
+                    await ws.send_json({"type": "hip_comp", "hip_idx": 2, "kp_scale_pct": 190, "ff_scale_pct": 135, "coulomb_cnm": 260, "max_tau_cnm": 3000})
+                    await ws.send_json({"type": "hip_comp", "hip_idx": 2, "kp_scale_pct": 190, "ff_scale_pct": 135, "coulomb_cnm": 260, "max_tau_cnm": 3001})
+                    await ws.send_json({"type": "wheel_tune_cfg", "op": 2, "wheel_gain_pct": 22, "dqw_obs_scale_pct": 90, "fir_alpha_pct": 70, "pitch_bias_cdeg": 10})
+                    await ws.send_json({"type": "wheel_tune_cfg", "op": 1})
+
+                    edit_acks = []
+                    deadline = asyncio.get_running_loop().time() + 2.5
+                    while asyncio.get_running_loop().time() < deadline and len(edit_acks) < 4:
+                        msg = await ws.recv_json(timeout=2.0)
+                        if msg["type"] == "ack" and msg["data"]["cmd_id"] in (0x1F, 0x1B):
+                            edit_acks.append(msg["data"])
+                    hc_acks = [a for a in edit_acks if a["cmd_id"] == 0x1F]
+                    wt_acks = [a for a in edit_acks if a["cmd_id"] == 0x1B]
+                    self.assertEqual(len(hc_acks), 2)
+                    self.assertTrue(any(a["ok"] for a in hc_acks))
+                    self.assertTrue(any(a["status"] == proto.ACK_ERR_INVALID_ARG for a in hc_acks))
+                    self.assertEqual(app.last_hip_comp[2]["kp_scale_pct"], 190)
+                    self.assertEqual(len(wt_acks), 2)
+                    self.assertTrue(wt_acks[0]["wheel_tune"]["modified"])
+                    self.assertFalse(wt_acks[1]["wheel_tune"]["modified"])
+
+                    # Pre-Run19A 0x18(0xFF) graceful ignore + 0x1B unsupported fallback does not block 0x0D
+                    pre_run19a = True
+                    wt_unsupported = True
+                    await ws.send_json({"type": "set_safe_profile", "profile_idx": 0xFF})
+                    await ws.send_json({"type": "wheel_tune_cfg", "op": 0})
+                    await ws.send_json({"type": "cmd", "cmd_id": proto.ACT_TIMED_RUN, "arg_i16": [8000, 0, 0, 0]})
+
+                    fb18 = fb1b = launch0d = None
+                    deadline = asyncio.get_running_loop().time() + 2.5
+                    while asyncio.get_running_loop().time() < deadline and not (fb18 and fb1b and launch0d):
+                        msg = await ws.recv_json(timeout=2.0)
+                        if msg["type"] == "ack":
+                            if msg["data"]["cmd_id"] == 0x18:
+                                fb18 = msg["data"]
+                            elif msg["data"]["cmd_id"] == 0x1B:
+                                fb1b = msg["data"]
+                            elif msg["data"]["cmd_id"] == 0x0D:
+                                launch0d = msg["data"]
+                    self.assertTrue(fb18["probe_ignored"])
+                    self.assertTrue(fb18["graceful_fallback"])
+                    self.assertEqual(app.last_safe_profile["profile_id"], "p4")
+                    self.assertTrue(fb1b["graceful_fallback"])
+                    self.assertEqual(fb1b["wheel_tune"]["message"], "固件使用内置轮控参数（暂未启用 0x1B 在线调参）")
+                    self.assertTrue(launch0d["ok"])
 
                     await ws.close()
                 finally:
