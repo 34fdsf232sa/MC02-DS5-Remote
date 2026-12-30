@@ -743,7 +743,7 @@ object BridgeProtocol {
                 val startDeg = (reservedU32 and 0xFFFFL) / 100f
                 val runDeg = ((reservedU32 ushr 16) and 0xFFFFL) / 100f
                 val pCode = if (idx < 0) "custom" else (GroundSafeProfile.entries.getOrNull(idx)?.code ?: "p$idx")
-                "当前档位 %s (mode=%d, cfg=v%d) · H%.2f/W%.2fNm · %.1f°/%.1f°".format(
+                "当前档位 %s (mode=%d, cfg=v%d) · H%.2f/W%.2fNm · %.2f°/%.2f°".format(
                     java.util.Locale.ROOT, pCode.uppercase(), modeId, detailU32, hipNm, wheelNm, startDeg, runDeg
                 )
             } else {
