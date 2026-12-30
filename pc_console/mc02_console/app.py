@@ -61,6 +61,9 @@ class Mc02ConsoleApp:
         wpm_url: str = "",
         wpm_hz: float = 2.0,
         wpm_auto: bool = False,
+        auto_sync_on_connect: bool = True,
+        auto_sync_delay_s: float = 0.25,
+        auto_sync_pace_s: float = 0.10,
     ) -> None:
         self.web_dir = Path(web_dir)
         self.assets_dir = Path(assets_dir) if assets_dir else None
@@ -84,6 +87,9 @@ class Mc02ConsoleApp:
         self._init_wpm_url = (wpm_url or "").strip()
         self._init_wpm_hz = float(wpm_hz)
         self._init_wpm_auto = bool(wpm_auto) or (self._init_wpm_url.lower() == "auto")
+        self._auto_sync_on_connect = bool(auto_sync_on_connect)
+        self._auto_sync_delay_s = max(0.0, float(auto_sync_delay_s))
+        self._auto_sync_pace_s = max(0.0, float(auto_sync_pace_s))
 
         self.parser = proto.StreamFrameParser()
         self.cli = CliStreamProcessor()
@@ -124,6 +130,8 @@ class Mc02ConsoleApp:
         self._cmd_seq: int = 1
         self._cli_tx_seq: int = 1
         self._pending_requests: Dict[Tuple[int, int], int] = {}
+        self._probe_requests: set[Tuple[int, int]] = set()
+        self._pending_profile_queries: set[int] = set()
         self._pending_preflight: Optional[Dict[str, Any]] = None
         self._last_preflight_sent_mono: float = 0.0
         self._used_preflight_nonces: set[int] = set()
@@ -131,7 +139,11 @@ class Mc02ConsoleApp:
         self.last_safe_profile: Optional[Dict[str, object]] = None
         self.last_buzzer: Optional[Dict[str, object]] = None
         self.last_precrouch: Optional[Dict[str, object]] = None
+        self.last_hip_comp: Dict[int, Dict[str, object]] = {}
+        self.last_wheel_tune: Optional[Dict[str, object]] = None
         self.last_pico_version: Optional[Dict[str, object]] = None
+        self._sync_task: Optional[asyncio.Task] = None
+        self._sync_triggered_for_conn: bool = False
 
         self.last_tlm: Optional[proto.TelemetryFrame] = None
         self.last_ext: Optional[proto.TelemetryExtFrame] = None
@@ -186,13 +198,14 @@ class Mc02ConsoleApp:
 
     async def stop(self) -> None:
         self._stopping = True
-        for t in (self._cli_flush_task, self._bg_task):
+        for t in (self._sync_task, self._cli_flush_task, self._bg_task):
             if t is not None:
                 t.cancel()
                 try:
                     await t
                 except asyncio.CancelledError:
                     pass
+        self._sync_task = None
         await self.disconnect(reason="Server shutting down")
         self.recorder.stop()
         self.link_diag.close()
@@ -231,7 +244,12 @@ class Mc02ConsoleApp:
         self.last_safe_profile = None
         self.last_buzzer = None
         self.last_precrouch = None
+        self.last_hip_comp = {}
+        self.last_wheel_tune = None
         self.last_pico_version = None
+        self._probe_requests.clear()
+        self._pending_profile_queries.clear()
+        self._sync_triggered_for_conn = False
         self._rx_hz_window = 0
         self._last_tlm_rx_mono = None
         self.is_stale = False
@@ -269,6 +287,13 @@ class Mc02ConsoleApp:
 
     async def disconnect(self, reason: str = "已中斷連線") -> None:
         old_mode = self.link_mode
+        if self._sync_task is not None:
+            self._sync_task.cancel()
+            try:
+                await self._sync_task
+            except asyncio.CancelledError:
+                pass
+            self._sync_task = None
         if self.transport is not None:
             await self.transport.stop()
             self.transport = None
@@ -282,7 +307,12 @@ class Mc02ConsoleApp:
         self.last_safe_profile = None
         self.last_buzzer = None
         self.last_precrouch = None
+        self.last_hip_comp = {}
+        self.last_wheel_tune = None
         self.last_pico_version = None
+        self._probe_requests.clear()
+        self._pending_profile_queries.clear()
+        self._sync_triggered_for_conn = False
         self._rx_hz_window = 0
         self._last_tlm_rx_mono = None
         self.link_message = reason
@@ -334,6 +364,8 @@ class Mc02ConsoleApp:
                     self.link_connected = True
                 self.is_stale = False
                 has_tlm_update = True
+                if self._auto_sync_on_connect and not self._sync_triggered_for_conn:
+                    self._schedule_auto_sync(silent=True)
 
                 self.vofa_bridge.publish(frame, self.last_ext, self.last_left_pose, self.last_right_pose)
                 self.pj_bridge.publish(
@@ -366,10 +398,14 @@ class Mc02ConsoleApp:
                     self.recorder.record_event_line(f"{ev.source} {ev.text}")
 
             elif isinstance(frame, proto.AckFrame):
-                req_ns = self._pending_requests.pop((frame.seq, frame.cmd_id), None)
+                req_key = (frame.seq, frame.cmd_id)
+                req_ns = self._pending_requests.pop(req_key, None)
+                is_silent_probe = req_key in self._probe_requests
+                self._probe_requests.discard(req_key)
                 rtt_ms = round((time.monotonic_ns() - req_ns) / 1e6, 1) if req_ns else None
                 ack_dict = frame.to_dict()
                 ack_dict["rtt_ms"] = rtt_ms
+                ack_dict["silent_sync"] = is_silent_probe
                 ack_dict["ts"] = datetime.now().strftime("%H:%M:%S.%f")[:-3]
                 if frame.cmd_id == proto.ACT_STAND_PREFLIGHT:
                     pend = self._pending_preflight
@@ -396,16 +432,27 @@ class Mc02ConsoleApp:
                     self.last_standup_mode = int(frame.result_i16[0])
                 elif frame.is_ok and frame.cmd_id == proto.ACT_SET_MODEL_AND_MIT:
                     self.last_standup_mode = int(frame.result_i16[2])
-                elif frame.is_ok and frame.cmd_id == proto.ACT_SET_SAFE_PROFILE:
-                    parsed_prof = proto.parse_safe_profile_ack(frame)
-                    ack_dict["safe_profile"] = parsed_prof
-                    self.last_safe_profile = parsed_prof
-                    self.last_standup_mode = int(parsed_prof["standup_mode"])
-                    if self.last_precrouch is not None and self.last_precrouch.get("supported") is True:
-                        self.last_precrouch = {
-                            **self.last_precrouch,
-                            "enabled": int(parsed_prof["profile_idx"]) != 1,
-                        }
+                elif frame.cmd_id == proto.ACT_SET_SAFE_PROFILE:
+                    was_query = frame.seq in self._pending_profile_queries
+                    self._pending_profile_queries.discard(frame.seq)
+                    if frame.is_ok:
+                        parsed_prof = proto.parse_safe_profile_ack(frame)
+                        ack_dict["safe_profile"] = parsed_prof
+                        self.last_safe_profile = parsed_prof
+                        self.last_standup_mode = int(parsed_prof["standup_mode"])
+                        if (
+                            self.last_precrouch is not None
+                            and self.last_precrouch.get("supported") is True
+                            and int(parsed_prof["profile_idx"]) >= 0
+                        ):
+                            self.last_precrouch = {
+                                **self.last_precrouch,
+                                "enabled": int(parsed_prof["profile_idx"]) != 1,
+                            }
+                    elif was_query and frame.status == proto.ACK_ERR_INVALID_ARG:
+                        ack_dict["graceful_fallback"] = True
+                        ack_dict["probe_ignored"] = True
+                        ack_dict["detail_message"] = "舊版韌體不支援 0x18(0xFF) 只讀查詢（已平滑忽略）"
                 elif frame.is_ok and frame.cmd_id == proto.ACT_SET_BUZZER_CFG:
                     parsed_buz = proto.parse_buzzer_cfg_ack(frame)
                     ack_dict["buzzer"] = parsed_buz
@@ -419,6 +466,22 @@ class Mc02ConsoleApp:
                         ack_dict["graceful_fallback"] = True
                         ack_dict["detail_message"] = proto.PRECROUCH_UNSUPPORTED_FALLBACK_MSG
                         self.last_precrouch = parsed_pc
+                elif frame.cmd_id == proto.ACT_SET_HIP_COMP:
+                    parsed_hc = proto.parse_hip_comp_ack(frame)
+                    ack_dict["hip_comp"] = parsed_hc
+                    if frame.is_ok:
+                        self.last_hip_comp[int(parsed_hc["hip_idx"])] = parsed_hc
+                    elif frame.status == proto.ACK_ERR_UNSUPPORTED:
+                        ack_dict["graceful_fallback"] = True
+                elif frame.cmd_id == proto.ACT_SET_WHEEL_TUNE_CFG:
+                    parsed_wt = proto.parse_wheel_tune_ack(frame)
+                    ack_dict["wheel_tune"] = parsed_wt
+                    if frame.is_ok:
+                        self.last_wheel_tune = parsed_wt
+                    elif frame.status == proto.ACK_ERR_UNSUPPORTED:
+                        ack_dict["graceful_fallback"] = True
+                        ack_dict["detail_message"] = proto.WHEEL_TUNE_UNSUPPORTED_FALLBACK_MSG
+                        self.last_wheel_tune = parsed_wt
                 elif frame.is_ok and frame.cmd_id == proto.ACT_PICO_GET_VERSION:
                     parsed_ver = proto.parse_pico_version_ack(frame)
                     ack_dict["pico_version"] = parsed_ver
@@ -465,7 +528,9 @@ class Mc02ConsoleApp:
         self._cmd_seq = 1 if seq >= 255 else seq + 1
         return seq
 
-    def _dispatch_raw(self, raw: bytes, seq: int, cmd_id: int, label: str) -> bool:
+    def _dispatch_raw(
+        self, raw: bytes, seq: int, cmd_id: int, label: str, *, silent: bool = False
+    ) -> bool:
         if self.transport is None:
             ev = self.cli.add_event("SYS", f"未連線，無法發送 {label}", level="WARN")
             self._cli_batch.append(ev.to_dict())
@@ -480,13 +545,17 @@ class Mc02ConsoleApp:
                         "status_message": "尚未連線目標設備（請先啟動 UDP / 串口 / Demo 模擬器）",
                         "ok": False,
                         "rtt_ms": None,
+                        "silent_sync": silent,
                     },
                 },
                 droppable=False,
             )
             return False
 
-        self._pending_requests[(seq & 0xFF, cmd_id & 0xFF)] = time.monotonic_ns()
+        req_key = (seq & 0xFF, cmd_id & 0xFF)
+        self._pending_requests[req_key] = time.monotonic_ns()
+        if silent:
+            self._probe_requests.add(req_key)
         self.tx_cmd_count += 1
         self.link_diag.on_tx(1)
         self.recorder.record_request(seq, cmd_id, label)
@@ -586,9 +655,10 @@ class Mc02ConsoleApp:
         self._cli_batch.append(ev.to_dict())
         return True
 
-    def send_safe_profile(self, profile_idx: int) -> bool:
+    def send_safe_profile(self, profile_idx: int, *, silent: bool = False) -> bool:
         label = proto.cmd_name(proto.ACT_SET_SAFE_PROFILE)
-        if not self._require_disarmed(proto.ACT_SET_SAFE_PROFILE, label):
+        is_query = profile_idx == proto.SAFE_PROFILE_QUERY
+        if not is_query and not self._require_disarmed(proto.ACT_SET_SAFE_PROFILE, label):
             return False
         try:
             seq = self._next_seq()
@@ -597,7 +667,9 @@ class Mc02ConsoleApp:
             return self._reject_local_ack(
                 proto.ACT_SET_SAFE_PROFILE, label, str(exc), status=proto.ACK_ERR_INVALID_ARG
             )
-        return self._dispatch_raw(raw, seq, proto.ACT_SET_SAFE_PROFILE, label)
+        if is_query:
+            self._pending_profile_queries.add(seq & 0xFF)
+        return self._dispatch_raw(raw, seq, proto.ACT_SET_SAFE_PROFILE, label, silent=silent)
 
     def send_buzzer_cfg(self, op: int, tone_id: int = 0) -> bool:
         label = proto.cmd_name(proto.ACT_SET_BUZZER_CFG)
@@ -619,6 +691,8 @@ class Mc02ConsoleApp:
         max_tau_cnm: int = 0,
         ff_scale_pct: int = 0,
         timeout_ms: int = 0,
+        *,
+        silent: bool = False,
     ) -> bool:
         label = proto.cmd_name(proto.ACT_SET_PRECROUCH_CFG)
         if op in (proto.PRECROUCH_OP_DISABLE, proto.PRECROUCH_OP_ENABLE) and not self._require_disarmed(
@@ -639,13 +713,112 @@ class Mc02ConsoleApp:
             return self._reject_local_ack(
                 proto.ACT_SET_PRECROUCH_CFG, label, str(exc), status=proto.ACK_ERR_INVALID_ARG
             )
-        return self._dispatch_raw(raw, seq, proto.ACT_SET_PRECROUCH_CFG, label)
+        return self._dispatch_raw(raw, seq, proto.ACT_SET_PRECROUCH_CFG, label, silent=silent)
 
-    def send_pico_get_version(self) -> bool:
+    def send_hip_comp(
+        self,
+        hip_idx: int,
+        kp_scale_pct: int = 0,
+        ff_scale_pct: int = 0,
+        coulomb_cnm: int = 0,
+        max_tau_cnm: int = 0,
+        *,
+        silent: bool = False,
+    ) -> bool:
+        label = proto.cmd_name(proto.ACT_SET_HIP_COMP)
+        is_query = (kp_scale_pct, ff_scale_pct, coulomb_cnm, max_tau_cnm) == (0, 0, 0, 0)
+        if not is_query and not self._require_disarmed(proto.ACT_SET_HIP_COMP, label):
+            return False
+        try:
+            seq = self._next_seq()
+            raw = proto.encode_hip_comp(
+                seq,
+                hip_idx,
+                kp_scale_pct=kp_scale_pct,
+                ff_scale_pct=ff_scale_pct,
+                coulomb_cnm=coulomb_cnm,
+                max_tau_cnm=max_tau_cnm,
+            )
+        except (TypeError, ValueError) as exc:
+            return self._reject_local_ack(
+                proto.ACT_SET_HIP_COMP, label, str(exc), status=proto.ACK_ERR_INVALID_ARG
+            )
+        return self._dispatch_raw(raw, seq, proto.ACT_SET_HIP_COMP, label, silent=silent)
+
+    def send_wheel_tune_cfg(
+        self,
+        op: int,
+        wheel_gain_pct: int = 0,
+        dqw_obs_scale_pct: int = 0,
+        fir_alpha_pct: int = 0,
+        pitch_bias_cdeg: int = 0,
+        *,
+        silent: bool = False,
+    ) -> bool:
+        label = proto.cmd_name(proto.ACT_SET_WHEEL_TUNE_CFG)
+        if op in (proto.WHEEL_TUNE_OP_RESET, proto.WHEEL_TUNE_OP_APPLY) and not self._require_disarmed(
+            proto.ACT_SET_WHEEL_TUNE_CFG, label
+        ):
+            return False
+        try:
+            seq = self._next_seq()
+            raw = proto.encode_set_wheel_tune_cfg(
+                seq,
+                op,
+                wheel_gain_pct=wheel_gain_pct,
+                dqw_obs_scale_pct=dqw_obs_scale_pct,
+                fir_alpha_pct=fir_alpha_pct,
+                pitch_bias_cdeg=pitch_bias_cdeg,
+            )
+        except (TypeError, ValueError) as exc:
+            return self._reject_local_ack(
+                proto.ACT_SET_WHEEL_TUNE_CFG, label, str(exc), status=proto.ACK_ERR_INVALID_ARG
+            )
+        return self._dispatch_raw(raw, seq, proto.ACT_SET_WHEEL_TUNE_CFG, label, silent=silent)
+
+    def send_pico_get_version(self, *, silent: bool = False) -> bool:
         label = proto.cmd_name(proto.ACT_PICO_GET_VERSION)
         seq = self._next_seq()
         raw = proto.encode_pico_get_version(seq)
-        return self._dispatch_raw(raw, seq, proto.ACT_PICO_GET_VERSION, label)
+        return self._dispatch_raw(raw, seq, proto.ACT_PICO_GET_VERSION, label, silent=silent)
+
+    def _schedule_auto_sync(self, *, silent: bool = True) -> None:
+        if self._stopping:
+            return
+        if self._sync_task is not None and not self._sync_task.done():
+            return
+        if silent:
+            self._sync_triggered_for_conn = True
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            return
+        self._sync_task = loop.create_task(self._run_auto_sync_probe(silent=silent))
+
+    async def _run_auto_sync_probe(self, *, silent: bool = True) -> None:
+        try:
+            if silent and self._auto_sync_delay_s > 0.0:
+                await asyncio.sleep(self._auto_sync_delay_s)
+            if self._stopping or self.transport is None:
+                return
+            steps = (
+                lambda: self.send_pico_get_version(silent=silent),
+                lambda: self.send_safe_profile(proto.SAFE_PROFILE_QUERY, silent=silent),
+                lambda: self.send_precrouch_cfg(proto.PRECROUCH_OP_QUERY, silent=silent),
+                lambda: self.send_hip_comp(0, silent=silent),
+                lambda: self.send_hip_comp(1, silent=silent),
+                lambda: self.send_hip_comp(2, silent=silent),
+                lambda: self.send_hip_comp(3, silent=silent),
+                lambda: self.send_wheel_tune_cfg(proto.WHEEL_TUNE_OP_QUERY, silent=silent),
+            )
+            for idx, fn in enumerate(steps):
+                if self._stopping or self.transport is None:
+                    return
+                fn()
+                if idx + 1 < len(steps) and self._auto_sync_pace_s > 0.0:
+                    await asyncio.sleep(self._auto_sync_pace_s)
+        except asyncio.CancelledError:
+            pass
 
     def _resolve_p2_guide_path(self) -> Optional[Path]:
         candidates: List[Path] = []
@@ -791,6 +964,36 @@ class Mc02ConsoleApp:
                 ff_scale_pct=arg_i16[2],
                 timeout_ms=arg_i16[3],
             )
+        if cmd_id == proto.ACT_SET_WHEEL_TUNE_CFG:
+            if tuple(float(v) for v in arg_f32) != (0.0, 0.0, 0.0):
+                return self._reject_local_ack(
+                    cmd_id,
+                    proto.cmd_name(cmd_id),
+                    "0x1B arg_f32[0..2] 保留欄位必須全部為 0x00",
+                    status=proto.ACK_ERR_INVALID_ARG,
+                )
+            return self.send_wheel_tune_cfg(
+                arg_u8,
+                wheel_gain_pct=arg_i16[0],
+                dqw_obs_scale_pct=arg_i16[1],
+                fir_alpha_pct=arg_i16[2],
+                pitch_bias_cdeg=arg_i16[3],
+            )
+        if cmd_id == proto.ACT_SET_HIP_COMP:
+            if tuple(float(v) for v in arg_f32) != (0.0, 0.0, 0.0):
+                return self._reject_local_ack(
+                    cmd_id,
+                    proto.cmd_name(cmd_id),
+                    "0x1F arg_f32[0..2] 保留欄位必須全部為 0x00",
+                    status=proto.ACK_ERR_INVALID_ARG,
+                )
+            return self.send_hip_comp(
+                arg_u8,
+                kp_scale_pct=arg_i16[0],
+                ff_scale_pct=arg_i16[1],
+                coulomb_cnm=arg_i16[2],
+                max_tau_cnm=arg_i16[3],
+            )
         if cmd_id == proto.ACT_PICO_GET_VERSION:
             if arg_u8 != 0 or tuple(arg_i16) != (0, 0, 0, 0) or tuple(float(v) for v in arg_f32) != (0.0, 0.0, 0.0):
                 return self._reject_local_ack(
@@ -861,6 +1064,9 @@ class Mc02ConsoleApp:
             "last_safe_profile": self.last_safe_profile,
             "last_buzzer": self.last_buzzer,
             "last_precrouch": self.last_precrouch,
+            "last_hip_comp": {str(k): v for k, v in sorted(self.last_hip_comp.items())},
+            "last_wheel_tune": self.last_wheel_tune,
+            "primary_default_profile_idx": proto.PRIMARY_DEFAULT_PROFILE_IDX,
             "pico_version": self.last_pico_version,
             "tx_cmd_count": self.tx_cmd_count,
             "crc_errors": self.parser.crc_errors,
@@ -988,6 +1194,9 @@ class Mc02ConsoleApp:
             "last_safe_profile": self.last_safe_profile,
             "last_buzzer": self.last_buzzer,
             "last_precrouch": self.last_precrouch,
+            "last_hip_comp": {str(k): v for k, v in sorted(self.last_hip_comp.items())},
+            "last_wheel_tune": self.last_wheel_tune,
+            "primary_default_profile_idx": proto.PRIMARY_DEFAULT_PROFILE_IDX,
             "stage0_specs": {
                 "default_enabled_profiles": sorted(proto.STAGE0_DEFAULT_ENABLED_PROFILES),
                 "hip_q_limit_rad": proto.STAGE0_HIP_Q_LIMIT_RAD,
@@ -1173,6 +1382,46 @@ class Mc02ConsoleApp:
                 ff_scale_pct=ff_scale_pct,
                 timeout_ms=timeout_ms,
             )
+            return
+        if mtype == "hip_comp":
+            label = proto.cmd_name(proto.ACT_SET_HIP_COMP)
+            try:
+                hip_idx = int(msg.get("hip_idx", 2))
+                kp = int(msg.get("kp_scale_pct", 0) or 0)
+                ff = int(msg.get("ff_scale_pct", 0) or 0)
+                coulomb = int(msg.get("coulomb_cnm", 0) or 0)
+                max_tau = int(msg.get("max_tau_cnm", 0) or 0)
+            except (TypeError, ValueError) as exc:
+                self._reject_local_ack(
+                    proto.ACT_SET_HIP_COMP, label, str(exc), status=proto.ACK_ERR_INVALID_ARG
+                )
+                return
+            self.send_hip_comp(hip_idx, kp, ff, coulomb, max_tau)
+            return
+        if mtype == "hip_comp_query_all":
+            for idx in range(4):
+                self.send_hip_comp(idx, 0, 0, 0, 0)
+            return
+        if mtype == "wheel_tune_cfg":
+            label = proto.cmd_name(proto.ACT_SET_WHEEL_TUNE_CFG)
+            try:
+                op = int(msg.get("op", 0))
+                if op in (proto.WHEEL_TUNE_OP_QUERY, proto.WHEEL_TUNE_OP_RESET):
+                    gain = dqw = fir = pitch = 0
+                else:
+                    gain = int(msg.get("wheel_gain_pct", proto.WHEEL_TUNE_UNCHANGED_I16))
+                    dqw = int(msg.get("dqw_obs_scale_pct", proto.WHEEL_TUNE_UNCHANGED_I16))
+                    fir = int(msg.get("fir_alpha_pct", proto.WHEEL_TUNE_UNCHANGED_I16))
+                    pitch = int(msg.get("pitch_bias_cdeg", proto.WHEEL_TUNE_PITCH_UNCHANGED))
+            except (TypeError, ValueError) as exc:
+                self._reject_local_ack(
+                    proto.ACT_SET_WHEEL_TUNE_CFG, label, str(exc), status=proto.ACK_ERR_INVALID_ARG
+                )
+                return
+            self.send_wheel_tune_cfg(op, gain, dqw, fir, pitch)
+            return
+        if mtype == "sync_all_params":
+            self._schedule_auto_sync(silent=False)
             return
         if mtype == "pico_get_version":
             self.send_pico_get_version()

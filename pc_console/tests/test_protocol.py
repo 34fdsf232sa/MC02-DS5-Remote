@@ -302,7 +302,7 @@ class ProtocolAndKeymapTest(unittest.TestCase):
         self.assertEqual(proto.ZERO_FLOOR_OP_CHECK, 0)
         self.assertEqual(proto.ZERO_FLOOR_OP_COMMIT, 1)
         self.assertEqual(proto.ZERO_FLOOR_OP_SHOW, 2)
-        self.assertEqual(proto.FIRMWARE_SYNC_TAG, "v6.3 vNext · 289eb3a · v3b best")
+        self.assertEqual(proto.FIRMWARE_SYNC_TAG, "v6.3 Wave 2 · Run 18+ · 自适应")
         self.assertEqual(proto.ACK_DETAIL_HIP_ONLINE_HEALTHY, 0x1501)
         ack_1501 = proto.AckFrame(
             seq=80,
@@ -599,7 +599,7 @@ class ProtocolAndKeymapTest(unittest.TestCase):
     def test_v401_0x1a_precrouch_cfg_and_stage0_3state_gates(self):
         from mc02_console import VERSION
 
-        self.assertEqual(VERSION, "4.0.1")
+        self.assertEqual(VERSION, "4.1.0")
         self.assertEqual(proto.ACT_SET_PRECROUCH_CFG, 0x1A)
         self.assertEqual(proto.LAUNCH_DURATION_PRESETS_S, (6, 8, 10))
         self.assertEqual(proto.BATTERY_RECOMMENDED_MIN_V, 23.0)
@@ -764,6 +764,168 @@ class ProtocolAndKeymapTest(unittest.TestCase):
         )
         self.assertEqual(r_bad_tilt["state"], "blocked")
         self.assertIn("tilt", r_bad_tilt["violating_axes"])
+
+    def test_v410_profiles_0x18ff_0x1f_0x1b_and_live_gate_override(self):
+        # 1. Corrected Run 18+ P0..P5 profiles, tilt gates, timeout & primary P4 default
+        self.assertIs(proto.GROUND_SAFE_PROFILES, proto.GROUND_PROFILES)
+        self.assertEqual(proto.PRIMARY_DEFAULT_PROFILE_IDX, 4)
+        self.assertEqual(proto.DEFAULT_LAUNCH_DURATION_MS, 8000)
+        by_id = {p["id"]: p for p in proto.GROUND_SAFE_PROFILES}
+        self.assertEqual(by_id["p0"]["label"], "P0 零力干跑自检 (6s)")
+        self.assertEqual(by_id["p1"]["label"], "P1 弱力通信探测 (6s/无Stage-0)")
+        self.assertFalse(by_id["p1"]["stage0_default"])
+        self.assertEqual(by_id["p2"]["label"], "P2 保守低矩试站 (6s)")
+        self.assertAlmostEqual(by_id["p2"]["start_tilt_deg"], 20.0)
+        self.assertAlmostEqual(by_id["p2"]["run_tilt_deg"], 36.9)
+        self.assertEqual(by_id["p3"]["label"], "P3 标准平地起身 (8s)")
+        self.assertAlmostEqual(by_id["p3"]["start_tilt_deg"], 25.0)
+        self.assertAlmostEqual(by_id["p3"]["run_tilt_deg"], 40.0)
+        self.assertEqual(by_id["p4"]["label"], "P4 全力平地自主起身 (8s·主力)")
+        self.assertTrue(by_id["p4"]["primary"])
+        self.assertAlmostEqual(by_id["p4"]["start_tilt_deg"], 40.0)
+        self.assertAlmostEqual(by_id["p4"]["start_up_z"], 0.766)
+        self.assertAlmostEqual(by_id["p4"]["run_tilt_deg"], 50.0)
+        self.assertAlmostEqual(by_id["p4"]["run_up_z"], 0.643)
+        self.assertAlmostEqual(by_id["p4"]["timeout_s"], 4.0)
+        self.assertEqual(by_id["p5"]["label"], "P5 LQR->RL 备用起身 (8s)")
+        self.assertAlmostEqual(by_id["p5"]["start_tilt_deg"], 40.0)
+        self.assertAlmostEqual(by_id["p5"]["run_tilt_deg"], 50.0)
+
+        # Updated 0x1A defaults
+        self.assertEqual(
+            (
+                proto.PRECROUCH_RAMP_MS_DEFAULT,
+                proto.PRECROUCH_MAX_TAU_CNM_DEFAULT,
+                proto.PRECROUCH_FF_SCALE_PCT_DEFAULT,
+                proto.PRECROUCH_TIMEOUT_MS_DEFAULT,
+            ),
+            (1200, 1400, 45, 3000),
+        )
+
+        # 2. 0x18(0xFF) read-only query, custom=-1 ACK, and live 40 deg gate override
+        raw_q18 = proto.encode_query_safe_profile(seq=7)
+        self.assertEqual(raw_q18[4], 0x18)
+        self.assertEqual(raw_q18[5], 0xFF)
+        self.assertEqual(raw_q18[6:26], b"\x00" * 20)
+
+        ack_p4 = proto.AckFrame(
+            seq=7,
+            cmd_id=proto.ACT_SET_SAFE_PROFILE,
+            status=proto.ACK_OK,
+            result_i16=(4, 0, 1800, 416),
+            detail_u32=0x20261230,
+            reserved_u32=4000 | (5000 << 16),
+        )
+        p4_parsed = proto.parse_safe_profile_ack(ack_p4)
+        self.assertTrue(p4_parsed["ok"])
+        self.assertEqual(p4_parsed["profile_id"], "p4")
+        self.assertAlmostEqual(p4_parsed["start_up_z"], 0.766, places=3)
+        self.assertAlmostEqual(p4_parsed["run_up_z"], 0.6428, places=3)
+
+        ack_custom = proto.AckFrame(
+            seq=8,
+            cmd_id=proto.ACT_SET_SAFE_PROFILE,
+            status=proto.ACK_OK,
+            result_i16=(-1, 0, 1600, 390),
+            detail_u32=0x20261230,
+            reserved_u32=3800 | (4800 << 16),
+        )
+        custom_parsed = proto.parse_safe_profile_ack(ack_custom)
+        self.assertEqual(custom_parsed["profile_id"], "custom")
+        self.assertTrue(custom_parsed["is_custom"])
+        self.assertIn("profile=custom", ack_custom.to_dict()["detail_message"])
+
+        # up_z=0.79 (~37.8 deg) fails fallback 35 deg gate, passes live P4 40 deg gate; up_z=0.75 fails both
+        tlm_38 = proto.TelemetryFrame(q_hip_rad=(0.2, 0.2, 0.2, 0.2), up_in_body=(0.613, 0.0, 0.79))
+        self.assertEqual(
+            proto.classify_stage0_readiness(tlm_38, stage0_active=True, profile_idx=4, live_profile=None)["state"],
+            "blocked",
+        )
+        r_live_ok = proto.classify_stage0_readiness(tlm_38, stage0_active=True, profile_idx=4, live_profile=p4_parsed)
+        self.assertEqual(r_live_ok["state"], "stage0_ready")
+        self.assertEqual(r_live_ok["limits"]["source"], "live_0x18")
+        self.assertEqual(
+            proto.classify_stage0_readiness(
+                proto.TelemetryFrame(q_hip_rad=(0.2, 0.2, 0.2, 0.2), up_in_body=(0.661, 0.0, 0.75)),
+                stage0_active=True,
+                profile_idx=4,
+                live_profile=p4_parsed,
+            )["state"],
+            "blocked",
+        )
+
+        # 3. 0x1F hip comp query/write/validation/ACK
+        raw_q1f = proto.encode_query_hip_comp(seq=11, hip_idx=2)
+        self.assertEqual(raw_q1f[4], 0x1F)
+        self.assertEqual(raw_q1f[5], 2)
+        self.assertEqual(raw_q1f[6:26], b"\x00" * 20)
+        raw_w1f = proto.encode_hip_comp(seq=12, hip_idx=2, kp_scale_pct=180, ff_scale_pct=130, coulomb_cnm=240, max_tau_cnm=3000)
+        self.assertEqual(struct.unpack_from("<4h", raw_w1f, 6), (180, 130, 240, 3000))
+        self.assertEqual(raw_w1f[14:26], b"\x00" * 12)
+        for bad in (
+            {"hip_idx": 4},
+            {"hip_idx": -1},
+            {"hip_idx": 2, "kp_scale_pct": 49, "ff_scale_pct": 100, "coulomb_cnm": 0, "max_tau_cnm": 1800},
+            {"hip_idx": 2, "kp_scale_pct": 100, "ff_scale_pct": 301, "coulomb_cnm": 0, "max_tau_cnm": 1800},
+            {"hip_idx": 2, "kp_scale_pct": 100, "ff_scale_pct": 100, "coulomb_cnm": 601, "max_tau_cnm": 1800},
+            {"hip_idx": 2, "kp_scale_pct": 100, "ff_scale_pct": 100, "coulomb_cnm": 0, "max_tau_cnm": 3001},
+        ):
+            with self.assertRaises(ValueError):
+                proto.encode_hip_comp(seq=1, **bad)
+        ack_1f = proto.AckFrame(
+            seq=12, cmd_id=proto.ACT_SET_HIP_COMP, status=proto.ACK_OK,
+            result_i16=(180, 130, 240, 3000), detail_u32=0x20261230, reserved_u32=2,
+        )
+        hc = proto.parse_hip_comp_ack(ack_1f)
+        self.assertTrue(hc["ok"])
+        self.assertEqual(hc["hip_code"], "RF")
+        self.assertEqual(hc["max_tau_cnm"], 3000)
+        self.assertIn("RF(2)", ack_1f.to_dict()["detail_message"])
+
+        # 4. 0x1B wheel tune query/reset/apply/sentinels/fir 0..49 reject/unsupported fallback
+        for op in (0, 1):
+            raw_1b = proto.encode_set_wheel_tune_cfg(seq=20 + op, op=op)
+            self.assertEqual(raw_1b[4], 0x1B)
+            self.assertEqual(raw_1b[5], op)
+            self.assertEqual(raw_1b[6:26], b"\x00" * 20)
+            with self.assertRaises(ValueError):
+                proto.encode_set_wheel_tune_cfg(seq=20, op=op, wheel_gain_pct=15)
+
+        raw_1b_sent = proto.encode_set_wheel_tune_cfg(
+            seq=22, op=2, wheel_gain_pct=-1, dqw_obs_scale_pct=0, fir_alpha_pct=-1, pitch_bias_cdeg=-32768
+        )
+        self.assertEqual(struct.unpack_from("<4h", raw_1b_sent, 6), (-1, 0, -1, -32768))
+        self.assertEqual(raw_1b_sent[14:26], b"\x00" * 12)
+        for bad_kw in (
+            {"op": 2, "wheel_gain_pct": -2, "dqw_obs_scale_pct": -1, "fir_alpha_pct": -1, "pitch_bias_cdeg": -32768},
+            {"op": 2, "wheel_gain_pct": 51, "dqw_obs_scale_pct": -1, "fir_alpha_pct": -1, "pitch_bias_cdeg": -32768},
+            {"op": 2, "wheel_gain_pct": -1, "dqw_obs_scale_pct": 49, "fir_alpha_pct": -1, "pitch_bias_cdeg": -32768},
+            {"op": 2, "wheel_gain_pct": -1, "dqw_obs_scale_pct": 101, "fir_alpha_pct": -1, "pitch_bias_cdeg": -32768},
+            {"op": 2, "wheel_gain_pct": -1, "dqw_obs_scale_pct": -1, "fir_alpha_pct": 0, "pitch_bias_cdeg": -32768},
+            {"op": 2, "wheel_gain_pct": -1, "dqw_obs_scale_pct": -1, "fir_alpha_pct": 49, "pitch_bias_cdeg": -32768},
+            {"op": 2, "wheel_gain_pct": -1, "dqw_obs_scale_pct": -1, "fir_alpha_pct": 101, "pitch_bias_cdeg": -32768},
+            {"op": 2, "wheel_gain_pct": -1, "dqw_obs_scale_pct": -1, "fir_alpha_pct": -1, "pitch_bias_cdeg": -301},
+            {"op": 2, "wheel_gain_pct": -1, "dqw_obs_scale_pct": -1, "fir_alpha_pct": -1, "pitch_bias_cdeg": 301},
+        ):
+            with self.assertRaises(ValueError):
+                proto.encode_set_wheel_tune_cfg(seq=1, **bad_kw)
+
+        ack_1b = proto.AckFrame(
+            seq=23, cmd_id=proto.ACT_SET_WHEEL_TUNE_CFG, status=proto.ACK_OK,
+            result_i16=(22, 85, 70, -40), detail_u32=0x20261230, reserved_u32=1,
+        )
+        wt = proto.parse_wheel_tune_ack(ack_1b)
+        self.assertTrue(wt["ok"])
+        self.assertTrue(wt["modified"])
+        self.assertAlmostEqual(wt["pitch_bias_deg"], -0.4, places=2)
+        self.assertIn("MOD", ack_1b.to_dict()["detail_message"])
+
+        ack_1b_unsup = proto.AckFrame(seq=24, cmd_id=proto.ACT_SET_WHEEL_TUNE_CFG, status=proto.ACK_ERR_UNSUPPORTED)
+        wt_u = proto.parse_wheel_tune_ack(ack_1b_unsup)
+        self.assertFalse(wt_u["ok"])
+        self.assertFalse(wt_u["supported"])
+        self.assertEqual(wt_u["message"], "固件使用内置轮控参数（暂未启用 0x1B 在线调参）")
+        self.assertEqual(ack_1b_unsup.to_dict()["detail_message"], "固件使用内置轮控参数（暂未启用 0x1B 在线调参）")
 
 
 if __name__ == "__main__":
