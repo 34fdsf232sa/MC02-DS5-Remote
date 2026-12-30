@@ -18,8 +18,8 @@ android {
         applicationId = "com.mc02.balance"
         minSdk = 26
         targetSdk = 35
-        versionCode = 16
-        versionName = "4.1.0"
+        versionCode = 17
+        versionName = "4.2.0"
 
         vectorDrawables {
             useSupportLibrary = true

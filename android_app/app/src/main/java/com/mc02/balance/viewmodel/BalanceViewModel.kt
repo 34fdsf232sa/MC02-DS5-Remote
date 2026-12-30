@@ -184,6 +184,10 @@ data class BalanceUiState(
     val hipCompEntries: Map<Int, HipCompEntry> = emptyMap(),
     val preCrouchCfg: PreCrouchConfigState = PreCrouchConfigState(),
     val wheelTuneCfg: WheelTuneConfigState = WheelTuneConfigState(),
+    val hipOffsetsMrad: List<Int>? = null,
+    val hipWrapRecoveryPending: Boolean = false,
+    val hipWrapRecoverySucceeded: Boolean = false,
+    val hipWrapRecoveryMessage: String = "",
     val launchOutcomeMessage: String = "",
     val launchOutcomeIsError: Boolean = false
 ) {
@@ -223,6 +227,16 @@ class BalanceViewModel(application: Application) : AndroidViewModel(application)
     private var connectSyncJob: Job? = null
     private var pendingImuCalSeq: Int? = null
     private var imuCalTimeout: Job? = null
+
+    private data class PendingWrapTxn(
+        val pingSeq: Int?,
+        val writeSeq: Int?,
+        val deltaMradByHip: Map<Int, Int>,
+        val label: String,
+        val generation: Long
+    )
+    private var pendingWrapTxn: PendingWrapTxn? = null
+    private var wrapTxnTimeout: Job? = null
 
     private val displayThrottle = DisplayThrottleGate(125L)
     private var heartbeatPulseTick: Int = 0
@@ -464,7 +478,78 @@ class BalanceViewModel(application: Application) : AndroidViewModel(application)
             if (connectionGeneration != expectedGen || !_uiState.value.linkConnected) return@launch
 
             sendSilentProbe { BridgeProtocol.encodeWheelTuneCfg(it, BridgeProtocol.WHEEL_TUNE_OP_QUERY) }
+            delay(45L)
+            if (connectionGeneration != expectedGen || !_uiState.value.linkConnected) return@launch
+
+            sendSilentProbe { BridgeProtocol.encodePingSensors(it) }
         }
+    }
+
+    @Synchronized fun queryHipOffsetsPing() {
+        val state = _uiState.value
+        if (!state.linkConnected) return
+        val seq = cmdSeq.getAndIncrement() and 0xFF
+        dispatchRawCommand(BridgeProtocol.encodePingSensors(seq))
+    }
+
+    @Synchronized fun applyDetectedHipWrap(detection: HipWrapDetection) {
+        val deltas = detection.fixes.associate { it.hipIdx to it.deltaOffsetMrad }
+        val desc = detection.fixes.joinToString(" · ") { "${it.hipName} ${it.turnLabel}" }
+        recoverHipWrap(deltas, desc)
+    }
+
+    @Synchronized fun adjustSingleHipByTurns(hipIdx: Int, deltaQTurns: Int) {
+        if (hipIdx !in 0..3 || deltaQTurns == 0) return
+        val deltaOff = BridgeProtocol.hipWrapDeltaOffsetMrad(hipIdx, removeTurnsM = -deltaQTurns)
+        val hipShort = BridgeProtocol.HIP_NAMES[hipIdx].substringBefore(' ')
+        val label = "$hipShort ${if (deltaQTurns > 0) "+$deltaQTurns" else "$deltaQTurns"} 圈 ($deltaOff mrad)"
+        recoverHipWrap(mapOf(hipIdx to deltaOff), label)
+    }
+
+    /**
+     * Safe 2-step 0x02 (read exact live offsets) -> 0x07 (write adjusted offsets + Sector 7 Flash) flow
+     * for Xiaomi 9:1 single-turn (+/-2*pi/9 = +/-698 mrad) power-cycle wrap recovery.
+     * Strictly disarmed-only and never energizes motors.
+     */
+    @Synchronized fun recoverHipWrap(deltaMradByHip: Map<Int, Int>, label: String) {
+        val state = _uiState.value
+        if (!state.isDisarmedForFloorZero || state.hipWrapRecoveryPending || deltaMradByHip.isEmpty()) return
+        val pingSeq = cmdSeq.getAndIncrement() and 0xFF
+        val gen = connectionGeneration
+        pendingWrapTxn = PendingWrapTxn(
+            pingSeq = pingSeq,
+            writeSeq = null,
+            deltaMradByHip = deltaMradByHip,
+            label = label,
+            generation = gen
+        )
+        wrapTxnTimeout?.cancel()
+        wrapTxnTimeout = viewModelScope.launch {
+            delay(5000L)
+            synchronized(this@BalanceViewModel) {
+                val txn = pendingWrapTxn
+                if (txn != null && txn.generation == gen) {
+                    pendingWrapTxn = null
+                    _uiState.update {
+                        it.copy(
+                            hipWrapRecoveryPending = false,
+                            hipWrapRecoverySucceeded = false,
+                            hipWrapRecoveryMessage = "跳圈恢复应答超时（请重新读取 0x02 核对零偏后再试）"
+                        )
+                    }
+                    publishUiProjection(forceDisplay = true)
+                }
+            }
+        }
+        _uiState.update {
+            it.copy(
+                hipWrapRecoveryPending = true,
+                hipWrapRecoverySucceeded = false,
+                hipWrapRecoveryMessage = "正在读取当前四髋零偏 [0x02] ($label)..."
+            )
+        }
+        publishUiProjection(forceDisplay = true)
+        dispatchRawCommand(BridgeProtocol.encodePingSensors(pingSeq))
     }
 
     @Synchronized fun verticalHipCalibration(apply: Boolean) {
@@ -849,6 +934,141 @@ class BalanceViewModel(application: Application) : AndroidViewModel(application)
 
     private fun handleAckFrame(ack: AckFrame) {
         val isSilentProbe = synchronized(this) { silentProbeSeqs.remove(ack.seq) }
+        if (ack.cmdId == BridgeProtocol.ACT_PING_SENSORS) {
+            val activeTxn = synchronized(this) {
+                val txn = pendingWrapTxn
+                if (txn != null && txn.pingSeq == ack.seq && txn.generation == connectionGeneration) txn else null
+            }
+            if (activeTxn != null) {
+                if (!ack.isOk || ack.resultI16.size < 4) {
+                    synchronized(this) {
+                        wrapTxnTimeout?.cancel()
+                        pendingWrapTxn = null
+                    }
+                    val errMsg = "0x02 读取当前零偏失败: ${BridgeProtocol.ackStatusMessage(ack.status, ack.detailU32)}"
+                    _uiState.update {
+                        it.copy(
+                            hipWrapRecoveryPending = false,
+                            hipWrapRecoverySucceeded = false,
+                            hipWrapRecoveryMessage = errMsg,
+                            lastAckBanner = "[单髋跳圈恢复] $errMsg",
+                            lastAckSuccess = false,
+                            lastAckTimestamp = nowHms(),
+                            ackBannerVisible = true
+                        )
+                    }
+                    return
+                }
+                if (!_uiState.value.isDisarmedForFloorZero) {
+                    synchronized(this) {
+                        wrapTxnTimeout?.cancel()
+                        pendingWrapTxn = null
+                    }
+                    val errMsg = "底盘状态已变为非失能，已中止 0x07 零偏写入"
+                    _uiState.update {
+                        it.copy(
+                            hipOffsetsMrad = ack.resultI16.toList(),
+                            hipWrapRecoveryPending = false,
+                            hipWrapRecoverySucceeded = false,
+                            hipWrapRecoveryMessage = errMsg
+                        )
+                    }
+                    return
+                }
+                val updated = IntArray(4) { i -> ack.resultI16[i] + (activeTxn.deltaMradByHip[i] ?: 0) }
+                val outOfBoundsIdx = updated.indexOfFirst {
+                    it !in BridgeProtocol.HIP_ZERO_OFFSET_MIN_MRAD..BridgeProtocol.HIP_ZERO_OFFSET_MAX_MRAD
+                }
+                if (outOfBoundsIdx >= 0) {
+                    synchronized(this) {
+                        wrapTxnTimeout?.cancel()
+                        pendingWrapTxn = null
+                    }
+                    val errMsg = "目标零偏越界 (${updated[outOfBoundsIdx]} mrad 超出 ±12500 mrad)，已中止写入"
+                    _uiState.update {
+                        it.copy(
+                            hipOffsetsMrad = ack.resultI16.toList(),
+                            hipWrapRecoveryPending = false,
+                            hipWrapRecoverySucceeded = false,
+                            hipWrapRecoveryMessage = errMsg
+                        )
+                    }
+                    return
+                }
+                val writeSeq = cmdSeq.getAndIncrement() and 0xFF
+                synchronized(this) {
+                    pendingWrapTxn = activeTxn.copy(pingSeq = null, writeSeq = writeSeq)
+                }
+                _uiState.update {
+                    it.copy(
+                        hipOffsetsMrad = ack.resultI16.toList(),
+                        hipWrapRecoveryMessage = "已读零偏 ${ack.resultI16.joinToString()}，正在写入 ${updated.joinToString()} [0x07]..."
+                    )
+                }
+                dispatchRawCommand(BridgeProtocol.encodeSetHipZeroCustom(writeSeq, updated))
+                return
+            }
+            if (isSilentProbe && !ack.isOk) return
+            if (ack.isOk && ack.resultI16.size >= 4) {
+                val msg = ack.statusMessage
+                _uiState.update { prev ->
+                    prev.copy(
+                        hipOffsetsMrad = ack.resultI16.toList(),
+                        lastAckBanner = if (isSilentProbe) prev.lastAckBanner else "[0x02 零偏查询] $msg",
+                        lastAckSuccess = if (isSilentProbe) prev.lastAckSuccess else true,
+                        lastAckTimestamp = if (isSilentProbe) prev.lastAckTimestamp else nowHms(),
+                        ackBannerVisible = if (isSilentProbe) prev.ackBannerVisible else true
+                    )
+                }
+            } else if (!isSilentProbe) {
+                val msg = "[0x02 零偏查询] 拒绝: ${ack.statusMessage}"
+                _uiState.update {
+                    it.copy(
+                        lastAckBanner = msg,
+                        lastAckSuccess = false,
+                        lastAckTimestamp = nowHms(),
+                        ackBannerVisible = true
+                    )
+                }
+            }
+            return
+        }
+        if (ack.cmdId == BridgeProtocol.ACT_SET_HIP_ZERO_CUSTOM) {
+            val activeTxn = synchronized(this) {
+                val txn = pendingWrapTxn
+                if (txn != null && txn.writeSeq == ack.seq && txn.generation == connectionGeneration) {
+                    wrapTxnTimeout?.cancel()
+                    pendingWrapTxn = null
+                    txn
+                } else null
+            }
+            val persistedOk = (ack.reservedU32 and BridgeProtocol.ZERO_MEASURED_RES_PERSISTED_OK) != 0L
+            val persistErr = (ack.reservedU32 and BridgeProtocol.ZERO_MEASURED_RES_PERSIST_ERR) != 0L
+            val labelPrefix = activeTxn?.label?.let { "($it) " }.orEmpty()
+            val msg = when {
+                ack.isOk && persistedOk ->
+                    "跳圈恢复完成 ${labelPrefix}· 已持久化至 Sector 7 Flash · mrad [${ack.resultI16.joinToString()}]（若仍显示历史故障=超限，可直接起立）"
+                ack.isOk && persistErr ->
+                    "跳圈恢复已写入 RAM ${labelPrefix}，但 Sector 7 Flash 写入失败 · mrad [${ack.resultI16.joinToString()}]"
+                ack.isOk ->
+                    "跳圈恢复已写入 RAM ${labelPrefix}· mrad [${ack.resultI16.joinToString()}]"
+                else ->
+                    "0x07 写入零偏拒绝: ${ack.statusMessage}"
+            }
+            _uiState.update { prev ->
+                prev.copy(
+                    hipOffsetsMrad = if (ack.isOk && ack.resultI16.size >= 4) ack.resultI16.toList() else prev.hipOffsetsMrad,
+                    hipWrapRecoveryPending = if (activeTxn != null) false else prev.hipWrapRecoveryPending,
+                    hipWrapRecoverySucceeded = if (activeTxn != null) ack.isOk else prev.hipWrapRecoverySucceeded,
+                    hipWrapRecoveryMessage = if (activeTxn != null) msg else prev.hipWrapRecoveryMessage,
+                    lastAckBanner = "[0x07 零偏写入] $msg",
+                    lastAckSuccess = ack.isOk,
+                    lastAckTimestamp = nowHms(),
+                    ackBannerVisible = true
+                )
+            }
+            return
+        }
         if (ack.cmdId == BridgeProtocol.ACT_STAND_PREFLIGHT) {
             val pending = preflightRequests.pending
             val result = preflightRequests.take(
@@ -1034,6 +1254,7 @@ class BalanceViewModel(application: Application) : AndroidViewModel(application)
             val request = measuredZeroRequests.take(ack, connectionGeneration, SystemClock.elapsedRealtime()) ?: return
             val wrote = isGuideCalibrationWrite(request, ack)
             _uiState.update { it.copy(
+                hipOffsetsMrad = if (wrote && ack.resultI16.size >= 4) ack.resultI16.toList() else it.hipOffsetsMrad,
                 measuredZeroPending = false,
                 measuredZeroSucceeded = wrote,
                 measuredZeroMessage = when {
@@ -1379,6 +1600,8 @@ class BalanceViewModel(application: Application) : AndroidViewModel(application)
         pendingHipCompSeq.clear()
         pendingImuCalSeq = null
         imuCalTimeout?.cancel()
+        pendingWrapTxn = null
+        wrapTxnTimeout?.cancel()
         val wasDemoWpm = _uiState.value.linkMode == LinkMode.DEMO_SIM && !_uiState.value.wpmPollingActive
         _uiState.update {
             it.copy(
@@ -1406,6 +1629,10 @@ class BalanceViewModel(application: Application) : AndroidViewModel(application)
                 hipCompEntries = emptyMap(),
                 preCrouchCfg = PreCrouchConfigState(),
                 wheelTuneCfg = WheelTuneConfigState(),
+                hipOffsetsMrad = null,
+                hipWrapRecoveryPending = false,
+                hipWrapRecoverySucceeded = false,
+                hipWrapRecoveryMessage = "",
                 launchOutcomeMessage = "",
                 launchOutcomeIsError = false,
                 wpmPower = if (wasDemoWpm) WpmPowerTelemetry(host = it.wpmHostInput) else it.wpmPower,

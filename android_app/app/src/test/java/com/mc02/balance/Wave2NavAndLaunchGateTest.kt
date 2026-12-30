@@ -18,37 +18,48 @@ import com.mc02.balance.viewmodel.RlSubSheet
 import com.mc02.balance.viewmodel.Stage0PoseClass
 import com.mc02.balance.viewmodel.WheelTuneConfigState
 import com.mc02.balance.viewmodel.classifyStage0Pose
+import com.mc02.balance.viewmodel.detectHipPowerCycleWrap
 import com.mc02.balance.viewmodel.evaluateProfileLaunchReadiness
+import com.mc02.balance.viewmodel.previewManualHipTurnAdjust
 import com.mc02.balance.viewmodel.toTopBarUiState
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import java.util.concurrent.LinkedBlockingQueue
 import java.util.concurrent.TimeUnit
+import kotlin.math.abs
 
 class Wave2NavAndLaunchGateTest {
 
     private fun healthyTelemetry(
         upZ: Float = 0.99f,
         qHip: FloatArray = floatArrayOf(-0.20f, 0.35f, -0.18f, 0.32f),
+        pHipRaw: FloatArray = floatArrayOf(0f, 0f, 0f, 0f),
+        gyroRadS: FloatArray = floatArrayOf(0f, 0f, 0f),
         armed: Boolean = false,
         rlMode: Int = 0,
         rlFault: Int = 0,
-        wheelsOnline: Boolean = true
+        wheelsOnline: Boolean = true,
+        motorOnlineMask: Int? = null
     ): TelemetryFrame {
         var flags = BridgeProtocol.TLM_STATUS_IMU_ONLINE or BridgeProtocol.TLM_STATUS_HIPS_ONLINE
         if (wheelsOnline) flags = flags or BridgeProtocol.TLM_STATUS_WHEELS_ONLINE
         if (armed) flags = flags or BridgeProtocol.TLM_STATUS_ARMED
+        val resolvedMask = motorOnlineMask ?: if (wheelsOnline) 0x3F else 0x0F
         return TelemetryFrame(
             attitudeValid = true,
             rlMode = rlMode,
             rlFault = rlFault,
             statusFlags = flags,
             upInBody = floatArrayOf(0f, 0f, upZ),
+            gyroRadS = gyroRadS,
             qHipRad = qHip,
-            motorOnlineMask = if (wheelsOnline) 0x3F else 0x0F
+            pHipRawRad = pHipRaw,
+            motorOnlineMask = resolvedMask
         )
     }
 
@@ -218,7 +229,7 @@ class Wave2NavAndLaunchGateTest {
         assertEquals(Stage0PoseClass.CROUCH_DIRECT_RL, crouched.poseClass)
         assertTrue(crouched.headline.contains("跳过 Stage-0"))
 
-        // Missing wheels or armed or fault blocks launch
+        // Missing wheels or armed or non-5 / active-mode fault blocks launch
         assertFalse(
             evaluateProfileLaunchReadiness(
                 GroundSafeProfile.P3_STAND8_STD, true, true, healthyTelemetry(wheelsOnline = false)
@@ -231,9 +242,44 @@ class Wave2NavAndLaunchGateTest {
         )
         assertFalse(
             evaluateProfileLaunchReadiness(
-                GroundSafeProfile.P3_STAND8_STD, true, true, healthyTelemetry(rlFault = 5)
+                GroundSafeProfile.P3_STAND8_STD, true, true, healthyTelemetry(rlFault = 4)
             ).canAttemptLaunch
         )
+        assertFalse(
+            evaluateProfileLaunchReadiness(
+                GroundSafeProfile.P4_STAND8_FULL, true, true, healthyTelemetry(rlMode = 3, rlFault = 5)
+            ).canAttemptLaunch
+        )
+        // Historical latched fault==5 while disarmed & mode==0 with all live poses/nodes green MUST NOT block launch
+        val histCleared = evaluateProfileLaunchReadiness(
+            GroundSafeProfile.P4_STAND8_FULL,
+            linkConnected = true,
+            fresh = true,
+            t = healthyTelemetry(
+                upZ = 0.998f,
+                qHip = floatArrayOf(0.225f, 1.174f, 0.219f, 1.156f),
+                rlMode = 0,
+                rlFault = BridgeProtocol.RL_FAULT_HIP_LIMIT
+            )
+        )
+        assertTrue("Disarmed mode==0 historical fault==5 with green pose must not block launch", histCleared.canAttemptLaunch)
+        assertTrue(histCleared.historicalHipLimitCleared)
+        assertTrue(histCleared.items.any { it.detail.contains("上次锁存故障: 超限 (已修正，可直接起立)") })
+
+        // Historical fault==5 STILL blocks if live hip is still out of bounds (e.g. before 0x07 recovery)
+        val stillOverLimit = evaluateProfileLaunchReadiness(
+            GroundSafeProfile.P4_STAND8_FULL,
+            linkConnected = true,
+            fresh = true,
+            t = healthyTelemetry(
+                upZ = 0.998f,
+                qHip = floatArrayOf(0.225f, 1.174f, 0.219f, 1.854f),
+                rlMode = 0,
+                rlFault = BridgeProtocol.RL_FAULT_HIP_LIMIT
+            )
+        )
+        assertFalse(stillOverLimit.canAttemptLaunch)
+        assertFalse(stillOverLimit.historicalHipLimitCleared)
     }
 
     @Test
@@ -412,34 +458,34 @@ class Wave2NavAndLaunchGateTest {
         assertTrue("Live 0x18 tilt cap must override hardcoded fallback", adapted.canAttemptLaunch)
         assertTrue(adapted.effectiveLimits.syncedFromFirmware)
 
-        // 0x1B op=0 query returns Run 18 defaults [15, 100, 65, +50]
+        // 0x1B op=0 query returns BOOT-3 frozen P4 defaults [35, 90, 50, +70]
         sim.sendCommand(BridgeProtocol.encodeWheelTuneCfg(seq = 41, op = BridgeProtocol.WHEEL_TUNE_OP_QUERY))
         val wtQuery = requireNotNull(replies.poll(2, TimeUnit.SECONDS))
         assertTrue(wtQuery.isOk)
-        assertArrayEquals(intArrayOf(15, 100, 65, 50), wtQuery.resultI16)
+        assertArrayEquals(intArrayOf(35, 90, 50, 70), wtQuery.resultI16)
         assertEquals(0L, wtQuery.reservedU32)
 
-        // 0x1B op=2 Run 19A apply with unchanged sentinels (-1, -32768)
+        // 0x1B op=2 apply with unchanged sentinels (-1, -32768)
         sim.sendCommand(
             BridgeProtocol.encodeWheelTuneCfg(
                 seq = 42,
                 op = BridgeProtocol.WHEEL_TUNE_OP_APPLY,
                 wheelGainPct = BridgeProtocol.WHEEL_TUNE_GAIN_UNCHANGED,
-                dqwObsScalePct = 88,
+                dqwObsScalePct = 85,
                 firAlphaPct = BridgeProtocol.WHEEL_TUNE_FIR_UNCHANGED,
                 pitchBiasCdeg = BridgeProtocol.WHEEL_TUNE_PITCH_UNCHANGED
             )
         )
         val wtApply = requireNotNull(replies.poll(2, TimeUnit.SECONDS))
         assertTrue(wtApply.isOk)
-        assertArrayEquals(intArrayOf(15, 88, 65, 50), wtApply.resultI16)
+        assertArrayEquals(intArrayOf(35, 85, 50, 70), wtApply.resultI16)
         assertEquals(1L, wtApply.reservedU32) // modified_from_default=1
 
-        // 0x1B op=1 reset restores defaults [15, 100, 65, 50]
+        // 0x1B op=1 reset restores BOOT-3 defaults [35, 90, 50, +70]
         sim.sendCommand(BridgeProtocol.encodeWheelTuneCfg(seq = 43, op = BridgeProtocol.WHEEL_TUNE_OP_RESET))
         val wtReset = requireNotNull(replies.poll(2, TimeUnit.SECONDS))
         assertTrue(wtReset.isOk)
-        assertArrayEquals(intArrayOf(15, 100, 65, 50), wtReset.resultI16)
+        assertArrayEquals(intArrayOf(35, 90, 50, 70), wtReset.resultI16)
         assertEquals(0L, wtReset.reservedU32)
 
         // 0x1B armed check: query allowed, apply/reset rejected; 0x18(0xFF) allowed while armed
@@ -457,11 +503,194 @@ class Wave2NavAndLaunchGateTest {
             BridgeProtocol.WHEEL_TUNE_UNSUPPORTED_FALLBACK,
             BridgeProtocol.formatCommandAckMessage(BridgeProtocol.ACT_SET_WHEEL_TUNE_CFG, BridgeProtocol.ACK_ERR_UNSUPPORTED)
         )
-        assertEquals(15, WheelTuneConfigState().wheelGainPct)
+        assertEquals(35, WheelTuneConfigState().wheelGainPct)
+        assertEquals(90, WheelTuneConfigState().dqwObsScalePct)
+        assertEquals(50, WheelTuneConfigState().firAlphaPct)
+        assertEquals(70, WheelTuneConfigState().pitchBiasCdeg)
         assertEquals(GroundSafeProfile.P4_STAND8_FULL, BalanceUiState().selectedGroundProfile)
         assertEquals(40.0f, GroundSafeProfile.P4_STAND8_FULL.startTiltDeg, 0.01f)
         assertEquals(50.0f, GroundSafeProfile.P4_STAND8_FULL.runTiltDeg, 0.01f)
         assertEquals(40.0f, GroundSafeProfile.P5_LQR8_SAFE.startTiltDeg, 0.01f)
         assertEquals(50.0f, GroundSafeProfile.P5_LQR8_SAFE.runTiltDeg, 0.01f)
+    }
+
+    @Test
+    fun hipWrapSignMath_allFourHipsLfLrRfRr_exactOneAndTwoTurns() {
+        // Live Slot 23 baseline: p_raw = [-1.710, +2.891, +0.243, +1.052], off = [-1.485, +4.065, +0.024, -0.104]
+        val baseRaw = floatArrayOf(-1.710f, 2.891f, 0.243f, 1.052f)
+        val baseOffMrad = intArrayOf(-1485, 4065, 24, -104)
+        val baseQ = FloatArray(4) { k -> BridgeProtocol.HIP_SIGNS[k] * (baseRaw[k] - baseOffMrad[k] * 0.001f) }
+        assertEquals(0.225f, baseQ[0], 0.001f)
+        assertEquals(1.174f, baseQ[1], 0.001f)
+        assertEquals(0.219f, baseQ[2], 0.001f)
+        assertEquals(1.156f, baseQ[3], 0.001f)
+
+        // Exact delta_offset_mrad signs for all 4 hips
+        assertEquals(-698, BridgeProtocol.hipWrapDeltaOffsetMrad(0, 1))  // LF sign=-1, m=+1
+        assertEquals(698, BridgeProtocol.hipWrapDeltaOffsetMrad(0, -1))  // LF sign=-1, m=-1
+        assertEquals(-698, BridgeProtocol.hipWrapDeltaOffsetMrad(1, 1))  // LR sign=-1, m=+1
+        assertEquals(698, BridgeProtocol.hipWrapDeltaOffsetMrad(1, -1))  // LR sign=-1, m=-1
+        assertEquals(698, BridgeProtocol.hipWrapDeltaOffsetMrad(2, 1))   // RF sign=+1, m=+1
+        assertEquals(-698, BridgeProtocol.hipWrapDeltaOffsetMrad(2, -1)) // RF sign=+1, m=-1
+        assertEquals(698, BridgeProtocol.hipWrapDeltaOffsetMrad(3, 1))   // RR sign=+1, m=+1
+        assertEquals(-698, BridgeProtocol.hipWrapDeltaOffsetMrad(3, -1)) // RR sign=+1, m=-1
+        assertEquals(-1396, BridgeProtocol.hipWrapDeltaOffsetMrad(0, 2))
+        assertEquals(1396, BridgeProtocol.hipWrapDeltaOffsetMrad(3, 2))
+
+        // Closed-loop verification: simulating +m rotor wrap in q[k] for every hip & m in {-2,-1,+1,+2}
+        val step = BridgeProtocol.ONE_ROTOR_TURN_RAD
+        for (k in 0..3) {
+            val sign = BridgeProtocol.HIP_SIGNS[k]
+            for (m in intArrayOf(-2, -1, 1, 2)) {
+                // Encoder jumped so q_wrapped = baseQ[k] + m * step => raw_wrapped = baseRaw[k] + sign * m * step
+                val rawWrapped = baseRaw[k] + sign * m * step
+                val deltaMrad = BridgeProtocol.hipWrapDeltaOffsetMrad(k, m)
+                val newOffRad = (baseOffMrad[k] + deltaMrad) * 0.001f
+                val restoredQ = sign * (rawWrapped - newOffRad)
+                assertEquals("Hip $k wrap m=$m must restore exact q", baseQ[k], restoredQ, 0.0015f)
+            }
+        }
+    }
+
+    @Test
+    fun hipWrapDetector_reproducesLiveBenchIncidentAndRejectsFalsePositives() {
+        // 1. Exact Dec 30 17:00 live bench RR +2*pi/9 power-cycle incident
+        val liveOffsets = listOf(-1485, 4065, 24, -104)
+        val liveRRWrap = healthyTelemetry(
+            upZ = 0.998f,
+            qHip = floatArrayOf(0.225f, 1.174f, 0.219f, 1.854f),
+            pHipRaw = floatArrayOf(-1.710f, 2.891f, 0.243f, 1.750f),
+            gyroRadS = floatArrayOf(0.01f, -0.02f, 0.005f),
+            rlFault = BridgeProtocol.RL_FAULT_HIP_LIMIT
+        )
+        val det = requireNotNull(detectHipPowerCycleWrap(true, true, liveRRWrap, liveOffsets))
+        assertEquals(1, det.fixes.size)
+        val rrFix = det.fixes[0]
+        assertEquals(3, rrFix.hipIdx)
+        assertEquals("RR", rrFix.hipName)
+        assertEquals(1, rrFix.removeTurnsM)
+        assertEquals(-1, rrFix.deltaQTurns)
+        assertEquals(698, rrFix.deltaOffsetMrad)
+        assertEquals(594, rrFix.estimatedNewOffsetMrad)
+        assertEquals(1.156f, rrFix.correctedQRad, 0.002f)
+        assertEquals(-0.937f, det.correctedDiffR, 0.003f)
+        assertTrue(det.summaryText.contains("检测到上电单髋跳圈"))
+        assertTrue(det.summaryText.contains("RR +1.854 -> +1.156 rad (-1 圈)"))
+
+        // 2. Same live incident WITHOUT pre-synced knownOffsets (live p_raw - sign*q estimate must match exact -104 -> +594!)
+        val detEst = requireNotNull(detectHipPowerCycleWrap(true, true, liveRRWrap, knownOffsetsMrad = null))
+        assertEquals(-104, detEst.fixes[0].estimatedOldOffsetMrad)
+        assertEquals(594, detEst.fixes[0].estimatedNewOffsetMrad)
+
+        // 3. Single-hip wraps across LF (m=-1, sign=-1 -> +698), LR (m=+1, sign=-1 -> -698), RF (m=-2, sign=+1 -> -1396)
+        val step = BridgeProtocol.ONE_ROTOR_TURN_RAD
+        val lfNegWrap = healthyTelemetry(
+            qHip = floatArrayOf(0.225f - step, 1.174f, 0.219f, 1.156f),
+            pHipRaw = floatArrayOf(-1.710f + step, 2.891f, 0.243f, 1.052f)
+        )
+        val detLf = requireNotNull(detectHipPowerCycleWrap(true, true, lfNegWrap, liveOffsets))
+        assertEquals(0, detLf.fixes[0].hipIdx)
+        assertEquals(-1, detLf.fixes[0].removeTurnsM)
+        assertEquals(698, detLf.fixes[0].deltaOffsetMrad)
+
+        val lrPosWrap = healthyTelemetry(
+            qHip = floatArrayOf(0.225f, 1.174f + step, 0.219f, 1.156f),
+            pHipRaw = floatArrayOf(-1.710f, 2.891f - step, 0.243f, 1.052f)
+        )
+        val detLr = requireNotNull(detectHipPowerCycleWrap(true, true, lrPosWrap, liveOffsets))
+        assertEquals(1, detLr.fixes[0].hipIdx)
+        assertEquals(1, detLr.fixes[0].removeTurnsM)
+        assertEquals(-698, detLr.fixes[0].deltaOffsetMrad)
+
+        val rfTwoTurnWrap = healthyTelemetry(
+            qHip = floatArrayOf(0.225f, 1.174f, 0.219f - 2f * step, 1.156f),
+            pHipRaw = floatArrayOf(-1.710f, 2.891f, 0.243f - 2f * step, 1.052f)
+        )
+        val detRf2 = requireNotNull(detectHipPowerCycleWrap(true, true, rfTwoTurnWrap, liveOffsets))
+        assertEquals(2, detRf2.fixes[0].hipIdx)
+        assertEquals(-2, detRf2.fixes[0].removeTurnsM)
+        assertEquals(-1396, detRf2.fixes[0].deltaOffsetMrad)
+
+        // 4. False-positive rejection: genuinely moved asymmetric leg (+0.40 rad, NOT a +/-0.698 rad wrap -> residual 0.298 > 0.25)
+        val realAsymMoved = healthyTelemetry(
+            qHip = floatArrayOf(0.225f, 1.174f, 0.219f, 1.556f), // +0.400 rad off, over 1.30 limit
+            pHipRaw = floatArrayOf(-1.710f, 2.891f, 0.243f, 1.452f)
+        )
+        assertNull("Real non-wrap asymmetric leg movement (+0.40 rad) must NOT trigger wrap recovery",
+            detectHipPowerCycleWrap(true, true, realAsymMoved, liveOffsets))
+
+        // 5. Precondition rejections: armed, moving gyro >= 0.15, missing motor, offset > +-12500 mrad
+        assertNull(detectHipPowerCycleWrap(true, true, liveRRWrap.copy(statusFlags = liveRRWrap.statusFlags or BridgeProtocol.TLM_STATUS_ARMED), liveOffsets))
+        assertNull(detectHipPowerCycleWrap(true, true, liveRRWrap.copy(gyroRadS = floatArrayOf(0.16f, 0f, 0f)), liveOffsets))
+        assertNull(detectHipPowerCycleWrap(true, true, liveRRWrap.copy(motorOnlineMask = 0x3E), liveOffsets))
+        assertNull(detectHipPowerCycleWrap(true, true, liveRRWrap, listOf(-1485, 4065, 24, 12000))) // 12000 + 698 > 12500
+
+        // 6. Manual +/-1-turn preview helper matches exact RR -1 turn math
+        val preview = previewManualHipTurnAdjust(liveRRWrap.qHipRad, liveRRWrap.pHipRawRad, liveOffsets, hipIdx = 3, deltaQTurns = -1)
+        assertEquals(698, preview.deltaOffsetMrad)
+        assertEquals(594, preview.estimatedNewOffsetMrad)
+        assertTrue(preview.offsetInBounds)
+        assertTrue(preview.withinFlatLimits)
+        assertTrue(abs(preview.correctedQRad - 1.156f) < 0.002f)
+    }
+
+    @Test
+    fun hipWrapRecovery0x02To0x07ProtocolAndSimulatorEndToEndFlow() {
+        val replies = LinkedBlockingQueue<AckFrame>()
+        val sim = DemoSimulatorTransport(object : TransportListener {
+            override fun onConnectionChanged(connected: Boolean, message: String) = Unit
+            override fun onDownlinkFrame(frame: ParsedDownlinkFrame) {
+                if (frame is AckFrame) replies.add(frame)
+            }
+        })
+
+        // Step 1: 0x02 read live hip offsets in mrad
+        val pingFrame = BridgeProtocol.encodePingSensors(seq = 50)
+        assertEquals(BridgeProtocol.SIZE_APP_CMD_UP, pingFrame.size)
+        assertEquals(BridgeProtocol.ACT_PING_SENSORS, pingFrame[4].toInt() and 0xFF)
+        sim.sendCommand(pingFrame)
+        val pingAck = requireNotNull(replies.poll(2, TimeUnit.SECONDS))
+        assertTrue(pingAck.isOk)
+        assertEquals(0x3FL, pingAck.detailU32)
+
+        // Step 2: Apply +698 mrad ONLY to RR (hipIdx = 3) and send 0x07
+        val targetOffsets = pingAck.resultI16.copyOf()
+        targetOffsets[3] += BridgeProtocol.hipWrapDeltaOffsetMrad(3, 1)
+        val writeFrame = BridgeProtocol.encodeSetHipZeroCustom(seq = 51, offsetsMrad = targetOffsets)
+        assertEquals(BridgeProtocol.ACT_SET_HIP_ZERO_CUSTOM, writeFrame[4].toInt() and 0xFF)
+        assertTrue((14..25).all { writeFrame[it].toInt() == 0 })
+        sim.sendCommand(writeFrame)
+        val writeAck = requireNotNull(replies.poll(2, TimeUnit.SECONDS))
+        assertTrue(writeAck.isOk)
+        assertArrayEquals(targetOffsets, writeAck.resultI16)
+        assertEquals(BridgeProtocol.ZERO_MEASURED_RES_PERSISTED_OK, writeAck.reservedU32)
+        assertTrue(writeAck.statusMessage.contains("Sector 7 Flash"))
+
+        // Step 3: Re-query via 0x02 confirms updated offsets persisted
+        sim.sendCommand(BridgeProtocol.encodePingSensors(seq = 52))
+        val verifyAck = requireNotNull(replies.poll(2, TimeUnit.SECONDS))
+        assertTrue(verifyAck.isOk)
+        assertArrayEquals(targetOffsets, verifyAck.resultI16)
+
+        // Step 4: Safety rejections: encoder rejects > 12500 mrad; simulator rejects armed & non-zero f32
+        var threwBound = false
+        try {
+            BridgeProtocol.encodeSetHipZeroCustom(seq = 53, offsetsMrad = intArrayOf(0, 0, 0, 12501))
+        } catch (_: IllegalArgumentException) {
+            threwBound = true
+        }
+        assertTrue(threwBound)
+
+        val badF32 = BridgeProtocol.encodeAppCommand(
+            seq = 54, cmdId = BridgeProtocol.ACT_SET_HIP_ZERO_CUSTOM,
+            argU8 = 0, argI16 = targetOffsets, argF32 = floatArrayOf(1f, 0f, 0f)
+        )
+        sim.sendCommand(badF32)
+        assertEquals(BridgeProtocol.ACK_ERR_INVALID_ARG, requireNotNull(replies.poll(2, TimeUnit.SECONDS)).status)
+
+        sim.sendCommand(BridgeProtocol.encodeAction(seq = 55, cmdId = BridgeProtocol.ACT_ARM_TELEOP, argU8 = 1))
+        requireNotNull(replies.poll(2, TimeUnit.SECONDS))
+        sim.sendCommand(BridgeProtocol.encodeSetHipZeroCustom(seq = 56, offsetsMrad = targetOffsets))
+        assertEquals(BridgeProtocol.ACK_ERR_ARMED, requireNotNull(replies.poll(2, TimeUnit.SECONDS)).status)
     }
 }

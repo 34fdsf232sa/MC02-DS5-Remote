@@ -59,6 +59,7 @@ import com.mc02.balance.viewmodel.LiveProfileLimits
 import com.mc02.balance.viewmodel.NavUiState
 import com.mc02.balance.viewmodel.Stage0PoseClass
 import com.mc02.balance.viewmodel.Stage0PoseEvaluation
+import com.mc02.balance.viewmodel.detectHipPowerCycleWrap
 import com.mc02.balance.viewmodel.evaluateProfileLaunchReadiness
 import com.mc02.balance.viewmodel.resolveEffectiveProfileLimits
 import kotlinx.coroutines.delay
@@ -135,6 +136,14 @@ fun StandupGuideDialog(
             t = t,
             stage0EnabledOverride = state.preCrouchCfg.enabledOverride,
             liveLimits = liveLimits
+        )
+    }
+    val wrapDetection = remember(state.linkConnected, state.hasFreshTelemetry, t, state.hipOffsetsMrad) {
+        detectHipPowerCycleWrap(
+            linkConnected = state.linkConnected,
+            fresh = state.hasFreshTelemetry,
+            t = t,
+            knownOffsetsMrad = state.hipOffsetsMrad
         )
     }
 
@@ -281,6 +290,27 @@ fun StandupGuideDialog(
                                             message = state.measuredZeroMessage,
                                             isError = !state.measuredZeroSucceeded && state.measuredZeroMessage.contains("拒绝")
                                         )
+                                    }
+
+                                    HipWrapRecoveryCard(
+                                        detection = wrapDetection,
+                                        recoveryPending = state.hipWrapRecoveryPending,
+                                        recoveryMessage = state.hipWrapRecoveryMessage,
+                                        recoverySucceeded = state.hipWrapRecoverySucceeded,
+                                        enabled = state.isDisarmedForFloorZero,
+                                        onConfirmRecover = viewModel::applyDetectedHipWrap
+                                    )
+
+                                    var calTurnToolOpen by remember { mutableStateOf(false) }
+                                    SecondaryKey(
+                                        text = if (calTurnToolOpen) "收起单髋 ±1 圈 (±40°) 微调" else "上电未动车跳圈？展开 ±1 圈微调 [0x02→0x07]",
+                                        accent = p.amber,
+                                        onClick = { calTurnToolOpen = !calTurnToolOpen },
+                                        minHeight = 38.dp,
+                                        modifier = Modifier.fillMaxWidth()
+                                    )
+                                    if (calTurnToolOpen) {
+                                        ManualHipTurnAdjustCard(state = state, viewModel = viewModel)
                                     }
 
                                     PrimaryKey(
@@ -442,6 +472,15 @@ fun StandupGuideDialog(
                         Stage0PoseStatusBanner(
                             poseEval = readiness.poseEval,
                             batteryVoltageV = state.liveBatteryVoltageV
+                        )
+
+                        HipWrapRecoveryCard(
+                            detection = wrapDetection,
+                            recoveryPending = state.hipWrapRecoveryPending,
+                            recoveryMessage = state.hipWrapRecoveryMessage,
+                            recoverySucceeded = state.hipWrapRecoverySucceeded,
+                            enabled = state.isDisarmedForFloorZero,
+                            onConfirmRecover = viewModel::applyDetectedHipWrap
                         )
 
                         Text(
@@ -613,6 +652,15 @@ fun StandupGuideDialog(
                         Stage0PoseStatusBanner(
                             poseEval = readiness.poseEval,
                             batteryVoltageV = state.liveBatteryVoltageV
+                        )
+
+                        HipWrapRecoveryCard(
+                            detection = wrapDetection,
+                            recoveryPending = state.hipWrapRecoveryPending,
+                            recoveryMessage = state.hipWrapRecoveryMessage,
+                            recoverySucceeded = state.hipWrapRecoverySucceeded,
+                            enabled = state.isDisarmedForFloorZero,
+                            onConfirmRecover = viewModel::applyDetectedHipWrap
                         )
 
                         ProfileSelectorMatrix(

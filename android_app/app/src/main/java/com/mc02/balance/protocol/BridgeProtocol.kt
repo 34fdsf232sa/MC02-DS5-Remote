@@ -52,9 +52,8 @@ object BridgeProtocol {
     const val SIZE_TELEMETRY_EXT_DOWN = 96
     const val SIZE_KEYMAP_CFG_DOWN = 64
 
-    // 0x02 App calibration & control command IDs (0x02..0x08 are DEPRECATED reserved IDs)
+    // 0x02 App calibration & control command IDs (0x04..0x06, 0x08 are DEPRECATED reserved IDs)
     const val ACT_EMERGENCY_STOP = 0x01
-    @Deprecated("Deprecated reserved command ID (0x02); calibration removed in v3")
     const val ACT_PING_SENSORS = 0x02
     const val ACT_CALIBRATE_IMU = 0x03
     @Deprecated("Deprecated reserved command ID (0x04); calibration removed in v3")
@@ -63,7 +62,6 @@ object BridgeProtocol {
     const val ACT_ZERO_HIPS_NOMINAL = 0x05
     @Deprecated("Deprecated reserved command ID (0x06); calibration removed in v3")
     const val ACT_ZERO_HIPS_PRESET = 0x06
-    @Deprecated("Deprecated reserved command ID (0x07); calibration removed in v3")
     const val ACT_SET_HIP_ZERO_CUSTOM = 0x07
     @Deprecated("Deprecated reserved command ID (0x08); calibration removed in v3")
     const val ACT_SET_WHEEL_MAP = 0x08
@@ -114,27 +112,47 @@ object BridgeProtocol {
     const val PRECROUCH_TIMEOUT_MS_DEFAULT = 3000
     const val PRECROUCH_UNSUPPORTED_FALLBACK = "固件默认随档位自动启用（P0/P2–P5 开启，P1 关闭）"
 
-    // 0x1B Live wheel / rock-damping tuning (Run 18+ / Run 19A exact MC02 clamps)
+    // 0x1B Live wheel / rock-damping tuning (BOOT-3 frozen P4 defaults & exact MC02 clamps)
     const val WHEEL_TUNE_OP_QUERY = 0
     const val WHEEL_TUNE_OP_RESET = 1
     const val WHEEL_TUNE_OP_APPLY = 2
     const val WHEEL_TUNE_GAIN_MIN = 0
     const val WHEEL_TUNE_GAIN_MAX = 50
-    const val WHEEL_TUNE_GAIN_DEFAULT = 15
+    const val WHEEL_TUNE_GAIN_DEFAULT = 35
     const val WHEEL_TUNE_GAIN_UNCHANGED = -1
     const val WHEEL_TUNE_DQW_MIN = 50
     const val WHEEL_TUNE_DQW_MAX = 100
-    const val WHEEL_TUNE_DQW_DEFAULT = 100
+    const val WHEEL_TUNE_DQW_DEFAULT = 90
     const val WHEEL_TUNE_DQW_UNCHANGED = -1
     const val WHEEL_TUNE_FIR_MIN = 50
     const val WHEEL_TUNE_FIR_MAX = 100
-    const val WHEEL_TUNE_FIR_DEFAULT = 65
+    const val WHEEL_TUNE_FIR_DEFAULT = 50
     const val WHEEL_TUNE_FIR_UNCHANGED = -1
     const val WHEEL_TUNE_PITCH_MIN_CDEG = -300
     const val WHEEL_TUNE_PITCH_MAX_CDEG = 300
-    const val WHEEL_TUNE_PITCH_DEFAULT_CDEG = 50
+    const val WHEEL_TUNE_PITCH_DEFAULT_CDEG = 70
     const val WHEEL_TUNE_PITCH_UNCHANGED = -32768
     const val WHEEL_TUNE_UNSUPPORTED_FALLBACK = "固件使用内置轮控参数（暂未启用 0x1B 在线调参）"
+
+    // Xiaomi 9:1 planetary hip single-turn rotor wrap constants (1 rotor rev = 2*pi/9 rad = 40.0 deg = 698.1317 mrad)
+    const val HIP_ROTOR_GEAR_RATIO = 9.0
+    const val ONE_ROTOR_TURN_RAD = (2.0 * kotlin.math.PI / 9.0).toFloat()
+    const val ONE_ROTOR_TURN_MRAD_EXACT = 2000.0 * kotlin.math.PI / 9.0
+    const val ONE_ROTOR_TURN_DEG = 40.0f
+    const val HIP_ZERO_OFFSET_MIN_MRAD = -12500
+    const val HIP_ZERO_OFFSET_MAX_MRAD = 12500
+    val HIP_SIGNS = floatArrayOf(-1f, -1f, 1f, 1f)
+    const val RL_FAULT_HIP_LIMIT = 5
+
+    /**
+     * Computes exact zero_offset delta (in mrad) to shift q[hipIdx] by -removeTurnsM * (2*pi/9) rad:
+     * q[k] = HIP_SIGNS[k] * (p_raw[k] - zero_offset[k])
+     * => q'[k] = q[k] - removeTurnsM * (2*pi/9) requires delta_offset = round(HIP_SIGNS[k] * removeTurnsM * 698.1317).
+     */
+    fun hipWrapDeltaOffsetMrad(hipIdx: Int, removeTurnsM: Int): Int {
+        require(hipIdx in 0..3) { "Hip index must be 0..3" }
+        return (HIP_SIGNS[hipIdx].toDouble() * removeTurnsM * ONE_ROTOR_TURN_MRAD_EXACT).roundToInt()
+    }
 
     // 0x1F Hip compensation bounds & Run 18+ defaults (UI hard cap <= 3000 cNm = 30.0 Nm)
     const val HIP_COMP_KP_MIN = 50
@@ -162,17 +180,17 @@ object BridgeProtocol {
     // Recommended pre-launch battery threshold (Run 1 sagged 22.70 V -> 19.26 V at 295.5 W / 15.34 A)
     const val PRELAUNCH_RECOMMENDED_BATTERY_V = 23.0f
 
-    // Firmware & CAN bus isolation sync metadata (MC02-Infantry feat/rl-v6.3-deploy Run 18+)
-    const val FIRMWARE_SYNC_TAG = "v6.3 Wave 2 · Run 18+ · 自适应"
+    // Firmware & CAN bus isolation sync metadata (MC02-Infantry feat/rl-v6.3-deploy BOOT-3 P4)
+    const val FIRMWARE_SYNC_TAG = "v6.3 Wave 2 · BOOT-3 P4 · 自适应"
     const val BUS_FDCAN1_SUMMARY = "FDCAN1 · 4×Mi Hips (ID2..5 / 0x006)"
     const val BUS_FDCAN2_SUMMARY = "FDCAN2 · 2×M3508 (0x202/0x204) + M2006 ID5 (0x205/0x1FF)"
 
     val WAVE2_OPERATING_NOTICES: List<Pair<String, String>> = listOf(
-        "01 平地自主起身（P4 主力 · Run 18 已 8s 全稳验证）" to "P0/P2–P5 默认启用 Stage-0 自动进蹲姿（平地/小腿垂直姿无需垫尾或手扶折腿，入口 |q|<1.30 rad、前后差 (-1.28,+1.06) rad、倾角 ≤35°）；P4/P5 交接与运行倾角门限为 40°/50°（连车自动同步车端实测值），请置于防滑橡胶垫（μ≥0.8），切勿在光滑瓷砖直接起立。",
-        "02 上力前静置 ≥2 秒与电压检查" to "每次上力/定时起立前请保持底盘静置 ≥2 秒，让失能态 Mahony（kp=1.50/ki=0.02）充分收敛陀螺零偏后再切入运行态；同时确认电池电压 ≥23.0 V（Run 1 峰值 295.5 W 下 22.70 V 压降至 19.26 V）；0x14 标定已自动落盘 Sector 7 Flash。",
-        "03 档位递进与时长预设" to "推荐递进：P0 零力干跑自检 (6s) → P2 保守低矩试站 (6s) / P3 标准平地起身 (8s) → P4 全力平地自主起身 (8s·主力)；P5 为 LQR->RL 备用起身 (8s)；P1 弱力通信探测无 Stage-0（保持严格 |q|<0.80 / (-1.16,+1.06) / ≤15°）。",
-        "04 四髋补偿 (0x1F) 与轮控调参 (0x1B)" to "Run 18 默认 RF 补偿 {180%, 130%, 2.40Nm, 30.0Nm}（App 失能可调，UI 硬上限 ≤30.0 Nm）及 0x1B 在线轮控抗晃调参，连车自动同步当前固件生效值；在线健康髋严禁发 0x15 清错。",
-        "05 急停优先" to "任意阶段红色急停（0x01）或松开 L1 立即卸力；故障锁存后先卸力复位再启动。"
+        "01 平地自主起身（BOOT-3 P4 冷启动主力）" to "BOOT-3 固件冷启动默认 P4（40°/50° 门限，Stage-0 平地自动进蹲入口 |q|<1.30 rad、前后差 (-1.28,+1.06) rad、倾角 ≤35°）；连车自动同步实车参数，请置于防滑橡胶垫（μ≥0.8），切勿在光滑瓷砖直接起立。",
+        "02 上电未动车单髋跳圈（±40° / ±698 mrad 一键恢复）" to "小米 9:1 髋关节为单圈转子编码器，24V 重启后偶发边界跳圈（±2π/9 ≈ ±0.698 rad）导致超限；确认未动车且物理姿态左右对称时，直接使用界面 0x02→0x07 一键恢复并落盘 Sector 7 Flash，无需重新起立标定。",
+        "03 上力前静置 ≥2 秒与电压检查" to "每次上力/定时起立前请保持底盘静置 ≥2 秒，让失能态 Mahony（kp=1.50/ki=0.02）充分收敛陀螺零偏后再切入运行态；同时确认电池电压 ≥23.0 V（Run 1 峰值 295.5 W 下 22.70 V 压降至 19.26 V）。",
+        "04 四髋补偿 (0x1F) 与轮控调参 (0x1B)" to "BOOT-3 默认 0x1B 轮控 {gain=35%, dqw=90%, fir=50%, bias=+0.70°}、RF 补偿 {180%, 130%, 2.40Nm, 30.0Nm}（UI 硬上限 ≤30.0 Nm）；在线健康髋严禁发 0x15 清错。",
+        "05 急停优先" to "任意阶段红色急停（0x01）或松开 L1 立即卸力；跳圈修正后若遥测仍显示上次历史锁存 fault=5，实测姿态转绿即可直接起立（车端会在下次解锁时清零历史故障）。"
     )
 
     const val ZERO_FLOOR_OP_CHECK = 0
@@ -447,6 +465,30 @@ object BridgeProtocol {
     fun encodeCalibrateImu(seq: Int): ByteArray =
         encodeAction(seq, ACT_CALIBRATE_IMU, 0)
 
+    /** Read-only query returning current 4 hip zero offsets in mrad (ACK result_i16[0..3]). */
+    fun encodePingSensors(seq: Int): ByteArray =
+        encodeAction(seq, ACT_PING_SENSORS, 0)
+
+    /**
+     * Disarmed-only custom 4-hip zero offset write (mrad, each within [-12500, +12500]).
+     * Used for 9:1 single-turn (+/-2*pi/9 = +/-698 mrad) power-cycle wrap recovery with Sector 7 Flash persistence.
+     */
+    fun encodeSetHipZeroCustom(seq: Int, offsetsMrad: IntArray): ByteArray {
+        require(offsetsMrad.size == 4) { "Hip zero offsets must have 4 entries [LF, LR, RF, RR]" }
+        for (i in 0..3) {
+            require(offsetsMrad[i] in HIP_ZERO_OFFSET_MIN_MRAD..HIP_ZERO_OFFSET_MAX_MRAD) {
+                "Hip[$i] offset ${offsetsMrad[i]} mrad outside [$HIP_ZERO_OFFSET_MIN_MRAD, $HIP_ZERO_OFFSET_MAX_MRAD]"
+            }
+        }
+        return encodeAppCommand(
+            seq = seq,
+            cmdId = ACT_SET_HIP_ZERO_CUSTOM,
+            argU8 = 0,
+            argI16 = offsetsMrad,
+            argF32 = FloatArray(3)
+        )
+    }
+
     fun encodeQueryHipComp(seq: Int, hipIndex: Int): ByteArray {
         require(hipIndex in 0..3) { "Hip index must be 0..3" }
         return encodeAction(seq, ACT_SET_HIP_COMP, hipIndex)
@@ -712,9 +754,26 @@ object BridgeProtocol {
                 ACK_ERR_INVALID_ARG -> "0x1B 参数越界（gain 0..50%, dqw 50..100%, fir 50..100%, bias ±3.00°）"
                 else -> ackStatusMessage(status, detailU32)
             }
+            ACT_SET_HIP_ZERO_CUSTOM -> when (status) {
+                ACK_ERR_ARMED -> "底盘未完全失能或忙，拒绝写入四髋零偏 [0x07]"
+                ACK_ERR_INVALID_ARG -> "四髋零偏越界（须在 -12500..+12500 mrad，且浮点段全零）"
+                else -> ackStatusMessage(status, detailU32)
+            }
             else -> ackStatusMessage(status, detailU32)
         }
         return when (cmdId) {
+            ACT_PING_SENSORS -> if (resultI16.size >= 4) {
+                "当前四髋零偏 mrad [${resultI16.joinToString()}] · mask=0x${detailU32.toString(16).uppercase()}"
+            } else {
+                "已查询四髋零偏 [0x02]"
+            }
+            ACT_SET_HIP_ZERO_CUSTOM -> when {
+                (reservedU32 and ZERO_MEASURED_RES_PERSISTED_OK) != 0L ->
+                    "四髋零偏已写入并持久化至 Sector 7 Flash · mrad [${resultI16.joinToString()}]"
+                (reservedU32 and ZERO_MEASURED_RES_PERSIST_ERR) != 0L ->
+                    "四髋零偏已写入 RAM，但 Sector 7 Flash 写入失败 · mrad [${resultI16.joinToString()}]"
+                else -> "四髋零偏已写入 RAM · mrad [${resultI16.joinToString()}]"
+            }
             ACT_ZERO_HIPS_MEASURED -> when {
                 (reservedU32 and ZERO_MEASURED_RES_PERSISTED_OK) != 0L ->
                     "垂直标定已写入 RAM 并持久化至 Sector 7 Flash · mrad ${resultI16.joinToString()}"

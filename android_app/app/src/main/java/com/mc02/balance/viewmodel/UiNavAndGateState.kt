@@ -11,6 +11,8 @@ import kotlin.math.abs
 import kotlin.math.acos
 import kotlin.math.cos
 import kotlin.math.max
+import kotlin.math.roundToInt
+import kotlin.math.sqrt
 
 enum class RlSubSheet {
     NONE,
@@ -170,7 +172,7 @@ data class WheelTuneConfigState(
     val pitchBiasCdeg: Int = BridgeProtocol.WHEEL_TUNE_PITCH_DEFAULT_CDEG,
     val modifiedFromDefault: Boolean = false,
     val configVersion: Long? = null,
-    val statusMessage: String = "待同步 0x1B 轮控参数（Run 18 默认 gain=15% dqw=100% fir=65% bias=+0.50°）"
+    val statusMessage: String = "待同步 0x1B 轮控参数（BOOT-3 默认 gain=35% dqw=90% fir=50% bias=+0.70°）"
 )
 
 /**
@@ -291,8 +293,329 @@ data class ProfileLaunchReadiness(
     val summary: String,
     val tiltDeg: Float?,
     val poseEval: Stage0PoseEvaluation,
-    val effectiveLimits: EffectiveProfileLimits
+    val effectiveLimits: EffectiveProfileLimits,
+    val historicalHipLimitCleared: Boolean = false
 )
+
+/**
+ * Single hip adjustment computed by [detectHipPowerCycleWrap] for Xiaomi 9:1 single-turn (+/-2*pi/9)
+ * power-cycle wrap recovery via 0x02 (read offsets) -> 0x07 (write offsets + Sector 7 Flash).
+ */
+data class HipWrapFix(
+    val hipIdx: Int,
+    val hipName: String,
+    val removeTurnsM: Int,
+    val deltaQTurns: Int,
+    val currentQRad: Float,
+    val correctedQRad: Float,
+    val mirrorHipName: String,
+    val mirrorQRad: Float,
+    val deltaOffsetMrad: Int,
+    val estimatedOldOffsetMrad: Int,
+    val estimatedNewOffsetMrad: Int
+) {
+    val turnLabel: String
+        get() = "%+d 圈".format(Locale.ROOT, deltaQTurns)
+}
+
+data class HipWrapDetection(
+    val fixes: List<HipWrapFix>,
+    val correctedQ: List<Float>,
+    val correctedDiffL: Float,
+    val correctedDiffR: Float,
+    val summaryText: String,
+    val detailText: String
+)
+
+data class ManualHipTurnPreview(
+    val hipIdx: Int,
+    val hipName: String,
+    val deltaQTurns: Int,
+    val removeTurnsM: Int,
+    val currentQRad: Float,
+    val correctedQRad: Float,
+    val currentDiffRad: Float,
+    val correctedDiffRad: Float,
+    val deltaOffsetMrad: Int,
+    val estimatedOldOffsetMrad: Int,
+    val estimatedNewOffsetMrad: Int,
+    val offsetInBounds: Boolean,
+    val withinFlatLimits: Boolean
+)
+
+private val HIP_SHORT_NAMES = arrayOf("LF", "LR", "RF", "RR")
+
+/**
+ * Estimates current 4 hip zero offsets in mrad from known 0x02/0x07/0x14 offsets or live 0x82
+ * q[k] = HIP_SIGNS[k] * (p_raw[k] - offset[k]) => offset[k] = p_raw[k] - HIP_SIGNS[k] * q[k].
+ */
+fun estimateHipOffsetsMrad(
+    qHipRad: FloatArray,
+    pHipRawRad: FloatArray,
+    knownOffsetsMrad: List<Int>? = null
+): IntArray {
+    if (knownOffsetsMrad != null && knownOffsetsMrad.size == 4) {
+        return IntArray(4) { knownOffsetsMrad[it] }
+    }
+    return IntArray(4) { i ->
+        val q = qHipRad.getOrElse(i) { 0f }
+        val raw = pHipRawRad.getOrElse(i) { 0f }
+        if (q.isFinite() && raw.isFinite()) {
+            ((raw.toDouble() - BridgeProtocol.HIP_SIGNS[i].toDouble() * q.toDouble()) * 1000.0).roundToInt()
+        } else {
+            0
+        }
+    }
+}
+
+/**
+ * Automatic Xiaomi 9:1 single-turn (+/-2*pi/9 = +/-0.698132 rad = +/-40.0 deg) power-cycle wrap detector.
+ *
+ * Preconditions (strict):
+ * - Connected & fresh 0x82 telemetry, disarmed (armed=0, hw=0, deadman=0, rlMode=0)
+ * - All 6 motors online ((motorOnlineMask & 0x3F) == 0x3F, hips & wheels online)
+ * - Stationary (||gyro|| < 0.15 rad/s), finite q_hip / p_raw / gyro
+ *
+ * Trigger:
+ * - At least 1 hip violates flat-floor Stage-0 limits (|q| >= 1.30 or pair_diff outside (-1.28, +1.06))
+ *   OR large L/R single-hip asymmetry (|q_L - q_R| > 0.50 rad) while mirror hip is valid.
+ *
+ * Search (prefers single-hip first; falls back to 2-hip on distinct mirror pairs only if no single-hip fits):
+ * - Integer turns m in {-1, +1, -2, +2} so q'[k] = q[k] - m * (2*pi/9):
+ *   1) All 4 hips strictly inside |q'| < 1.25 rad and pair_diff' in (-1.24, +1.02) rad;
+ *   2) Each corrected hip matches its opposite-leg mirror within |q'[k] - q'[mirror(k)]| <= 0.25 rad;
+ *   3) Resulting zero_offset stays within [-12500, +12500] mrad.
+ */
+fun detectHipPowerCycleWrap(
+    linkConnected: Boolean,
+    fresh: Boolean,
+    t: TelemetryFrame,
+    knownOffsetsMrad: List<Int>? = null
+): HipWrapDetection? {
+    if (!linkConnected || !fresh) return null
+    if (t.isArmed || t.isHwEnabled || t.isDs5Deadman || t.rlMode != 0) return null
+    if ((t.motorOnlineMask and 0x3F) != 0x3F || !t.areHipsOnline || !t.areWheelsOnline) return null
+    if (t.qHipRad.size != 4 || t.pHipRawRad.size != 4 || t.gyroRadS.size != 3) return null
+    if (!t.qHipRad.all { it.isFinite() } || !t.pHipRawRad.all { it.isFinite() } || !t.gyroRadS.all { it.isFinite() }) {
+        return null
+    }
+
+    val gyroNorm = sqrt(
+        t.gyroRadS[0].toDouble() * t.gyroRadS[0].toDouble() +
+            t.gyroRadS[1].toDouble() * t.gyroRadS[1].toDouble() +
+            t.gyroRadS[2].toDouble() * t.gyroRadS[2].toDouble()
+    )
+    if (gyroNorm >= 0.15) return null
+
+    val q = t.qHipRad
+    val diffL = q[0] - q[1]
+    val diffR = q[2] - q[3]
+    val leftDiffBad = diffL <= BridgeProtocol.STAGE0_ENTRY_PAIR_DIFF_MIN_RAD ||
+        diffL >= BridgeProtocol.STAGE0_ENTRY_PAIR_DIFF_MAX_RAD
+    val rightDiffBad = diffR <= BridgeProtocol.STAGE0_ENTRY_PAIR_DIFF_MIN_RAD ||
+        diffR >= BridgeProtocol.STAGE0_ENTRY_PAIR_DIFF_MAX_RAD
+    val anyLimitBad = q.any { abs(it) >= BridgeProtocol.STAGE0_ENTRY_MAX_ABS_HIP_RAD } || leftDiffBad || rightDiffBad
+    val frontAsym = abs(q[0] - q[2]) > 0.50f
+    val rearAsym = abs(q[1] - q[3]) > 0.50f
+    if (!anyLimitBad && !frontAsym && !rearAsym) return null
+
+    val baseOffsets = estimateHipOffsetsMrad(q, t.pHipRawRad, knownOffsetsMrad)
+    val turnStep = BridgeProtocol.ONE_ROTOR_TURN_RAD
+    val turnsToTry = intArrayOf(-1, 1, -2, 2)
+
+    fun isHipOffending(k: Int): Boolean {
+        val mirror = k xor 2
+        val legDiffBad = if (k < 2) leftDiffBad else rightDiffBad
+        return abs(q[k]) >= BridgeProtocol.STAGE0_ENTRY_MAX_ABS_HIP_RAD ||
+            legDiffBad ||
+            abs(q[k] - q[mirror]) > 0.50f
+    }
+
+    fun buildDetection(fixes: List<HipWrapFix>, qPrime: FloatArray): HipWrapDetection {
+        val dL = qPrime[0] - qPrime[1]
+        val dR = qPrime[2] - qPrime[3]
+        val fixDesc = fixes.joinToString(" · ") { f ->
+            "%s %+.3f -> %+.3f rad (%s)".format(
+                Locale.ROOT, f.hipName, f.currentQRad, f.correctedQRad, f.turnLabel
+            )
+        }
+        val titlePrefix = if (fixes.size == 1) {
+            "检测到上电单髋跳圈（未动车 9:1 编码器 ±40° 边界跳变）"
+        } else {
+            "检测到上电多髋跳圈（未动车 9:1 编码器 ±40° 边界跳变）"
+        }
+        val offsetDesc = fixes.joinToString(" · ") { f ->
+            "%s 零偏 %+d mrad (%d -> %d)".format(
+                Locale.ROOT, f.hipName, f.deltaOffsetMrad, f.estimatedOldOffsetMrad, f.estimatedNewOffsetMrad
+            )
+        }
+        return HipWrapDetection(
+            fixes = fixes,
+            correctedQ = qPrime.toList(),
+            correctedDiffL = dL,
+            correctedDiffR = dR,
+            summaryText = "$titlePrefix: $fixDesc",
+            detailText = "$offsetDesc · 修正后髋差 L%+.2f / R%+.2f rad".format(Locale.ROOT, dL, dR)
+        )
+    }
+
+    // Pass 1 (strictly preferred): single-hip wrap with valid opposite-leg mirror
+    var bestSingle: Pair<Pair<Int, Float>, HipWrapDetection>? = null
+    for (k in 0..3) {
+        if (!isHipOffending(k)) continue
+        val mirror = k xor 2
+        if (abs(q[mirror]) >= BridgeProtocol.STAGE0_ENTRY_MAX_ABS_HIP_RAD) continue
+        for (m in turnsToTry) {
+            val deltaOff = BridgeProtocol.hipWrapDeltaOffsetMrad(k, m)
+            val newOff = baseOffsets[k] + deltaOff
+            if (newOff !in BridgeProtocol.HIP_ZERO_OFFSET_MIN_MRAD..BridgeProtocol.HIP_ZERO_OFFSET_MAX_MRAD) continue
+
+            val qPrime = q.copyOf()
+            qPrime[k] = q[k] - m * turnStep
+            if (!qPrime.all { abs(it) < 1.25f }) continue
+            val dL = qPrime[0] - qPrime[1]
+            val dR = qPrime[2] - qPrime[3]
+            if (dL <= -1.24f || dL >= 1.02f || dR <= -1.24f || dR >= 1.02f) continue
+
+            val mirrorErr = abs(qPrime[k] - qPrime[mirror])
+            if (mirrorErr > 0.25f) continue
+
+            val fix = HipWrapFix(
+                hipIdx = k,
+                hipName = HIP_SHORT_NAMES[k],
+                removeTurnsM = m,
+                deltaQTurns = -m,
+                currentQRad = q[k],
+                correctedQRad = qPrime[k],
+                mirrorHipName = HIP_SHORT_NAMES[mirror],
+                mirrorQRad = qPrime[mirror],
+                deltaOffsetMrad = deltaOff,
+                estimatedOldOffsetMrad = baseOffsets[k],
+                estimatedNewOffsetMrad = newOff
+            )
+            val score = abs(m) to mirrorErr
+            val prev = bestSingle
+            if (prev == null || score.first < prev.first.first ||
+                (score.first == prev.first.first && score.second < prev.first.second)
+            ) {
+                bestSingle = score to buildDetection(listOf(fix), qPrime)
+            }
+        }
+    }
+    if (bestSingle != null) return bestSingle.second
+
+    // Pass 2 (only if single-hip cannot resolve): 2-hip wrap on distinct mirror pairs ({0|2} and {1|3})
+    var bestDouble: Pair<Pair<Int, Float>, HipWrapDetection>? = null
+    val frontCandidates = intArrayOf(0, 2)
+    val rearCandidates = intArrayOf(1, 3)
+    for (k1 in frontCandidates) {
+        val m1Mirror = k1 xor 2
+        if (abs(q[m1Mirror]) >= BridgeProtocol.STAGE0_ENTRY_MAX_ABS_HIP_RAD) continue
+        for (k2 in rearCandidates) {
+            val m2Mirror = k2 xor 2
+            if (abs(q[m2Mirror]) >= BridgeProtocol.STAGE0_ENTRY_MAX_ABS_HIP_RAD) continue
+            if (!isHipOffending(k1) && !isHipOffending(k2)) continue
+            for (m1 in turnsToTry) {
+                val dOff1 = BridgeProtocol.hipWrapDeltaOffsetMrad(k1, m1)
+                val newOff1 = baseOffsets[k1] + dOff1
+                if (newOff1 !in BridgeProtocol.HIP_ZERO_OFFSET_MIN_MRAD..BridgeProtocol.HIP_ZERO_OFFSET_MAX_MRAD) continue
+                for (m2 in turnsToTry) {
+                    val dOff2 = BridgeProtocol.hipWrapDeltaOffsetMrad(k2, m2)
+                    val newOff2 = baseOffsets[k2] + dOff2
+                    if (newOff2 !in BridgeProtocol.HIP_ZERO_OFFSET_MIN_MRAD..BridgeProtocol.HIP_ZERO_OFFSET_MAX_MRAD) continue
+
+                    val qPrime = q.copyOf()
+                    qPrime[k1] = q[k1] - m1 * turnStep
+                    qPrime[k2] = q[k2] - m2 * turnStep
+                    if (!qPrime.all { abs(it) < 1.25f }) continue
+                    val dL = qPrime[0] - qPrime[1]
+                    val dR = qPrime[2] - qPrime[3]
+                    if (dL <= -1.24f || dL >= 1.02f || dR <= -1.24f || dR >= 1.02f) continue
+
+                    val err1 = abs(qPrime[k1] - qPrime[m1Mirror])
+                    val err2 = abs(qPrime[k2] - qPrime[m2Mirror])
+                    if (err1 > 0.25f || err2 > 0.25f) continue
+
+                    val fixes = listOf(
+                        HipWrapFix(
+                            hipIdx = k1, hipName = HIP_SHORT_NAMES[k1],
+                            removeTurnsM = m1, deltaQTurns = -m1,
+                            currentQRad = q[k1], correctedQRad = qPrime[k1],
+                            mirrorHipName = HIP_SHORT_NAMES[m1Mirror], mirrorQRad = qPrime[m1Mirror],
+                            deltaOffsetMrad = dOff1, estimatedOldOffsetMrad = baseOffsets[k1],
+                            estimatedNewOffsetMrad = newOff1
+                        ),
+                        HipWrapFix(
+                            hipIdx = k2, hipName = HIP_SHORT_NAMES[k2],
+                            removeTurnsM = m2, deltaQTurns = -m2,
+                            currentQRad = q[k2], correctedQRad = qPrime[k2],
+                            mirrorHipName = HIP_SHORT_NAMES[m2Mirror], mirrorQRad = qPrime[m2Mirror],
+                            deltaOffsetMrad = dOff2, estimatedOldOffsetMrad = baseOffsets[k2],
+                            estimatedNewOffsetMrad = newOff2
+                        )
+                    )
+                    val score = (abs(m1) + abs(m2)) to (err1 + err2)
+                    val prev = bestDouble
+                    if (prev == null || score.first < prev.first.first ||
+                        (score.first == prev.first.first && score.second < prev.first.second)
+                    ) {
+                        bestDouble = score to buildDetection(fixes, qPrime)
+                    }
+                }
+            }
+        }
+    }
+    return bestDouble?.second
+}
+
+/**
+ * Live preview helper for the disarmed manual "-1 圈 (-40°)" / "+1 圈 (+40°)" single-hip tool.
+ * [deltaQTurns] = -1 shifts q[hipIdx] by -2*pi/9 (-0.698 rad); +1 shifts q[hipIdx] by +2*pi/9 (+0.698 rad).
+ */
+fun previewManualHipTurnAdjust(
+    qHipRad: FloatArray,
+    pHipRawRad: FloatArray,
+    knownOffsetsMrad: List<Int>?,
+    hipIdx: Int,
+    deltaQTurns: Int
+): ManualHipTurnPreview {
+    require(hipIdx in 0..3) { "Hip index must be 0..3" }
+    val removeTurnsM = -deltaQTurns
+    val baseOffsets = estimateHipOffsetsMrad(qHipRad, pHipRawRad, knownOffsetsMrad)
+    val deltaOff = BridgeProtocol.hipWrapDeltaOffsetMrad(hipIdx, removeTurnsM)
+    val oldOff = baseOffsets[hipIdx]
+    val newOff = oldOff + deltaOff
+    val qCur = qHipRad.getOrElse(hipIdx) { 0f }
+    val qPrime = FloatArray(4) { i ->
+        val base = qHipRad.getOrElse(i) { 0f }
+        if (i == hipIdx) base + deltaQTurns * BridgeProtocol.ONE_ROTOR_TURN_RAD else base
+    }
+    val curDiff = if (hipIdx < 2) qHipRad.getOrElse(0) { 0f } - qHipRad.getOrElse(1) { 0f }
+    else qHipRad.getOrElse(2) { 0f } - qHipRad.getOrElse(3) { 0f }
+    val nextDiff = if (hipIdx < 2) qPrime[0] - qPrime[1] else qPrime[2] - qPrime[3]
+    val dL = qPrime[0] - qPrime[1]
+    val dR = qPrime[2] - qPrime[3]
+    val flatOk = qPrime.all { it.isFinite() && abs(it) < BridgeProtocol.STAGE0_ENTRY_MAX_ABS_HIP_RAD } &&
+        dL > BridgeProtocol.STAGE0_ENTRY_PAIR_DIFF_MIN_RAD &&
+        dL < BridgeProtocol.STAGE0_ENTRY_PAIR_DIFF_MAX_RAD &&
+        dR > BridgeProtocol.STAGE0_ENTRY_PAIR_DIFF_MIN_RAD &&
+        dR < BridgeProtocol.STAGE0_ENTRY_PAIR_DIFF_MAX_RAD
+    return ManualHipTurnPreview(
+        hipIdx = hipIdx,
+        hipName = HIP_SHORT_NAMES[hipIdx],
+        deltaQTurns = deltaQTurns,
+        removeTurnsM = removeTurnsM,
+        currentQRad = qCur,
+        correctedQRad = qPrime[hipIdx],
+        currentDiffRad = curDiff,
+        correctedDiffRad = nextDiff,
+        deltaOffsetMrad = deltaOff,
+        estimatedOldOffsetMrad = oldOff,
+        estimatedNewOffsetMrad = newOff,
+        offsetInBounds = newOff in BridgeProtocol.HIP_ZERO_OFFSET_MIN_MRAD..BridgeProtocol.HIP_ZERO_OFFSET_MAX_MRAD,
+        withinFlatLimits = flatOk
+    )
+}
 
 fun classifyStage0Pose(
     profile: GroundSafeProfile,
@@ -496,15 +819,8 @@ fun evaluateProfileLaunchReadiness(
         passed = online,
         detail = if (online) "实时连接正常" else "等待 Pico 2 W Wi-Fi / BLE 连接与新鲜 0x82"
     )
-    val disarmedItem = LaunchReadinessItem(
-        label = "失能与无故障",
-        passed = if (!online) null else (!t.isArmed && !t.isHwEnabled && !t.isDs5Deadman && t.rlMode == 0 && t.rlFault == 0),
-        detail = if (!online) "等待遥测" else if (t.rlFault != 0) "存在故障 ${BridgeProtocol.rlFaultName(t.rlFault)}，请先急停复位"
-        else if (t.isArmed || t.isHwEnabled || t.rlMode != 0) "请先锁定失能后再启动"
-        else if (t.isDs5Deadman) "请先松开手柄 L1"
-        else "Disabled · ARMED=0 · fault=0（建议静置 ≥2s 再上力）"
-    )
     val nodesOk = t.attitudeValid && t.isImuOnline && t.areHipsOnline && t.areWheelsOnline
+    val allSixMotorsOnline = (t.motorOnlineMask and 0x3F) == 0x3F
     val nodesItem = LaunchReadinessItem(
         label = "核心节点在线",
         passed = if (!online) null else nodesOk,
@@ -592,6 +908,30 @@ fun evaluateProfileLaunchReadiness(
         detail = tiltDetail
     )
 
+    // MC02 clears latched historical last_fault_ on next clean arming (0x0C/0x0D).
+    // Do NOT hard-block launch solely on historical fault==5 (hip limit) while disarmed & mode==0
+    // once live q_hip, pair_diff, up_z, and motorOnlineMask==0x3F are all green.
+    val historicalHipLimitCleared = online &&
+        !t.isArmed && !t.isHwEnabled && !t.isDs5Deadman &&
+        t.rlMode == 0 && t.rlFault == BridgeProtocol.RL_FAULT_HIP_LIMIT &&
+        nodesOk && allSixMotorsOnline && hardAngleOk && pairDiffOk && tiltOk
+
+    val disarmedItem = LaunchReadinessItem(
+        label = "失能与无故障",
+        passed = if (!online) null else (
+            !t.isArmed && !t.isHwEnabled && !t.isDs5Deadman && t.rlMode == 0 &&
+                (t.rlFault == 0 || historicalHipLimitCleared)
+            ),
+        detail = when {
+            !online -> "等待遥测"
+            historicalHipLimitCleared -> "上次锁存故障: 超限 (已修正，可直接起立)"
+            t.rlFault != 0 -> "存在故障 ${BridgeProtocol.rlFaultName(t.rlFault)}，请先急停复位"
+            t.isArmed || t.isHwEnabled || t.rlMode != 0 -> "请先锁定失能后再启动"
+            t.isDs5Deadman -> "请先松开手柄 L1"
+            else -> "Disabled · ARMED=0 · fault=0（建议静置 ≥2s 再上力）"
+        }
+    )
+
     val items = listOf(linkItem, disarmedItem, nodesItem, hardLimitItem, tiltItem)
     val blocking = items.filter { it.passed != true }
     val canLaunch = blocking.isEmpty()
@@ -601,7 +941,8 @@ fun evaluateProfileLaunchReadiness(
             Stage0PoseClass.FLAT_STAGE0_READY -> "平地自动进蹲姿就绪（Stage-0 -> RL）"
             else -> if (stage0Active) "平地自动进蹲姿" else "直接启动"
         }
-        "${profile.fullTitle} 就绪 · $modeDesc · 静置 ≥2s 后长按 1.2s 启动"
+        val histNote = if (historicalHipLimitCleared) " · 上次锁存故障已修正" else ""
+        "${profile.fullTitle} 就绪 · $modeDesc$histNote · 静置 ≥2s 后长按 1.2s 启动"
     } else {
         "待满足：${blocking.joinToString("、") { it.label }}"
     }
@@ -613,6 +954,7 @@ fun evaluateProfileLaunchReadiness(
         summary = summary,
         tiltDeg = tiltDeg,
         poseEval = poseEval,
-        effectiveLimits = eff
+        effectiveLimits = eff,
+        historicalHipLimitCleared = historicalHipLimitCleared
     )
 }

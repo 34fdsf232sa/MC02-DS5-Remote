@@ -60,9 +60,11 @@ import com.mc02.balance.ui.components.DangerKey
 import com.mc02.balance.ui.components.FaderCapHalfWidth
 import com.mc02.balance.ui.components.HairlineFader
 import com.mc02.balance.ui.components.HardwareOledCard
+import com.mc02.balance.ui.components.HipWrapRecoveryCard
 import com.mc02.balance.ui.components.HoldToConfirmKey
 import com.mc02.balance.ui.components.InterlockStrip
 import com.mc02.balance.ui.components.LaunchDurationPresetRow
+import com.mc02.balance.ui.components.ManualHipTurnAdjustCard
 import com.mc02.balance.ui.components.MatrixCell
 import com.mc02.balance.ui.components.MicroAccentKind
 import com.mc02.balance.ui.components.ModuleIndexBand
@@ -89,7 +91,8 @@ import com.mc02.balance.viewmodel.BalanceViewModel
 import com.mc02.balance.viewmodel.HipCompEntry
 import com.mc02.balance.viewmodel.NavUiState
 import com.mc02.balance.viewmodel.RlSubSheet
-import com.mc02.balance.viewmodel.classifyStage0Pose
+import com.mc02.balance.viewmodel.detectHipPowerCycleWrap
+import com.mc02.balance.viewmodel.evaluateProfileLaunchReadiness
 import com.mc02.balance.viewmodel.resolveEffectiveProfileLimits
 import java.util.Locale
 import kotlin.math.abs
@@ -237,17 +240,26 @@ fun RlConsoleScreen(
 
         // Block 2A: Pin 2 Dithered OLED Policy Card + Stage-0 3-state pose + P0..P5 [0x18] + 6/8/10s + timed launch [0x0D]
         val stage0Effective = state.preCrouchCfg.isEffectiveEnabled(activeProfile)
-        val poseEval = remember(
+        val readiness = remember(
             activeProfile, state.linkConnected, fresh, t,
             state.preCrouchCfg.enabledOverride, liveProfileLimits
         ) {
-            classifyStage0Pose(
+            evaluateProfileLaunchReadiness(
                 profile = activeProfile,
                 linkConnected = state.linkConnected,
                 fresh = fresh,
                 t = t,
                 stage0EnabledOverride = state.preCrouchCfg.enabledOverride,
                 liveLimits = liveProfileLimits
+            )
+        }
+        val poseEval = readiness.poseEval
+        val wrapDetection = remember(state.linkConnected, fresh, t, state.hipOffsetsMrad) {
+            detectHipPowerCycleWrap(
+                linkConnected = state.linkConnected,
+                fresh = fresh,
+                t = t,
+                knownOffsetsMrad = state.hipOffsetsMrad
             )
         }
         val runSec = nav.launchDurationSec
@@ -288,6 +300,25 @@ fun RlConsoleScreen(
                     poseEval = poseEval,
                     batteryVoltageV = state.liveBatteryVoltageV,
                     onOledSurface = true
+                )
+
+                if (readiness.historicalHipLimitCleared) {
+                    Text(
+                        text = "上次锁存故障: 超限 (已修正，可直接起立)",
+                        color = p.spot,
+                        style = Mc02TextStyles.codeTag
+                    )
+                }
+
+                // Auto-detected Xiaomi 9:1 single-turn (+/-40 deg) power-cycle wrap inline recovery prompt
+                HipWrapRecoveryCard(
+                    detection = wrapDetection,
+                    recoveryPending = state.hipWrapRecoveryPending,
+                    recoveryMessage = state.hipWrapRecoveryMessage,
+                    recoverySucceeded = state.hipWrapRecoverySucceeded,
+                    enabled = state.isDisarmedForFloorZero,
+                    onOledSurface = true,
+                    onConfirmRecover = viewModel::applyDetectedHipWrap
                 )
 
                 ProfileSelectorMatrix(
@@ -487,7 +518,7 @@ fun RlConsoleScreen(
                     Locale.ROOT, wt.wheelGainPct, wt.dqwObsScalePct, wt.firAlphaPct, wt.pitchBiasCdeg / 100f
                 )
                 false -> "固件内置"
-                null -> "Run 18 默认 · 可查 0x1B"
+                null -> "BOOT-3 默认 · 可查 0x1B"
             }
             AccordionToggleHeader(
                 title = "轮控与抗晃在线调参 [0x1B]",
@@ -532,7 +563,7 @@ fun RlConsoleScreen(
                         TeleopLimitStrip(
                             paramCode = "WHEEL_GAIN",
                             label = "轮速前馈增益补偿",
-                            rangeTag = "0 —— 50 % (Run 18: 15%)",
+                            rangeTag = "0 —— 50 % (BOOT-3: 35%)",
                             formattedValue = "${wtGainPct.roundToInt()} %",
                             value = wtGainPct,
                             appliedValue = wt.wheelGainPct.toFloat(),
@@ -546,7 +577,7 @@ fun RlConsoleScreen(
                         TeleopLimitStrip(
                             paramCode = "DQW_OBS",
                             label = "轮速观测阻尼缩放",
-                            rangeTag = "50 —— 100 % (Run 19A: 85..90%)",
+                            rangeTag = "50 —— 100 % (BOOT-3: 90%)",
                             formattedValue = "${wtDqwPct.roundToInt()} %",
                             value = wtDqwPct,
                             appliedValue = wt.dqwObsScalePct.toFloat(),
@@ -560,7 +591,7 @@ fun RlConsoleScreen(
                         TeleopLimitStrip(
                             paramCode = "FIR_ALPHA",
                             label = "2-Tap 轮控 FIR 权重",
-                            rangeTag = "50 —— 100 % (Run 18: 65%)",
+                            rangeTag = "50 —— 100 % (BOOT-3: 50%)",
                             formattedValue = "${wtFirPct.roundToInt()} %",
                             value = wtFirPct,
                             appliedValue = wt.firAlphaPct.toFloat(),
@@ -574,7 +605,7 @@ fun RlConsoleScreen(
                         TeleopLimitStrip(
                             paramCode = "PITCH_BIAS",
                             label = "控制俯仰零偏",
-                            rangeTag = "-3.00 —— +3.00° (Run 18: +0.50°)",
+                            rangeTag = "-3.00 —— +3.00° (BOOT-3: +0.70°)",
                             formattedValue = "%+.2f°".format(Locale.ROOT, wtPitchDeg),
                             value = wtPitchDeg,
                             appliedValue = wt.pitchBiasCdeg / 100f,
@@ -1345,6 +1376,7 @@ private fun HipAndCanDiagnosticsPanel(
     val diagEnabled = state.isDisarmedForFloorZero && !state.hipDiagPending
     var selectedDiagSubcode by rememberSaveable { mutableIntStateOf(0) }
     var selectedHipIndex by rememberSaveable { mutableIntStateOf(0) }
+    var hipTurnToolExpanded by rememberSaveable { mutableStateOf(false) }
     var clearError0x15Expanded by rememberSaveable { mutableStateOf(false) }
     var legacy0x12Expanded by rememberSaveable { mutableStateOf(false) }
     val selectedHipHealthyOnline = state.hasFreshTelemetry &&
@@ -1585,6 +1617,20 @@ private fun HipAndCanDiagnosticsPanel(
                     modifier = Modifier.fillMaxWidth()
                 )
             }
+        }
+
+        HorizontalDivider(thickness = hairline, color = p.matrixLine)
+
+        // Disarmed manual +/-1-turn (+/-40 deg / +/-698 mrad) single-hip wrap fine-tune tool (0x02 -> 0x07)
+        AccordionToggleHeader(
+            title = "上电跳圈手动 ±1 圈微调 [0x02→0x07]",
+            expanded = hipTurnToolExpanded,
+            trailing = "±40° / 失能",
+            borderColor = if (hipTurnToolExpanded) p.spot else null,
+            onToggle = { hipTurnToolExpanded = !hipTurnToolExpanded }
+        )
+        if (hipTurnToolExpanded) {
+            ManualHipTurnAdjustCard(state = state, viewModel = viewModel)
         }
 
         HorizontalDivider(thickness = hairline, color = p.matrixLine)

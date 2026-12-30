@@ -651,11 +651,34 @@ class DemoSimulatorTransport(
                     AckFrame(seq, cmdId, BridgeProtocol.ACK_OK, IntArray(4), 0L)
                 }
             }
-            BridgeProtocol.ACT_PING_SENSORS,
+            BridgeProtocol.ACT_PING_SENSORS -> {
+                val offs = IntArray(4) { (hipOffsets[it] * 1000f).roundToInt() }
+                AckFrame(seq, cmdId, BridgeProtocol.ACK_OK, offs, 0x3FL, 0L)
+            }
+            BridgeProtocol.ACT_SET_HIP_ZERO_CUSTOM -> {
+                val f32Zero = (14..25).all { raw[it].toInt() == 0 }
+                if (argU8 != 0 || !f32Zero || argI16.size < 4 ||
+                    argI16.any { it !in BridgeProtocol.HIP_ZERO_OFFSET_MIN_MRAD..BridgeProtocol.HIP_ZERO_OFFSET_MAX_MRAD }
+                ) {
+                    return AckFrame(seq, cmdId, BridgeProtocol.ACK_ERR_INVALID_ARG, IntArray(4), 0L, 0L)
+                }
+                if (armed || recoveryActive || timedRunEndMs > System.currentTimeMillis()) {
+                    return AckFrame(seq, cmdId, BridgeProtocol.ACK_ERR_ARMED, IntArray(4), 0L, 0L)
+                }
+                for (i in 0..3) hipOffsets[i] = argI16[i] * 0.001f
+                configVersion++
+                AckFrame(
+                    seq = seq,
+                    cmdId = cmdId,
+                    status = BridgeProtocol.ACK_OK,
+                    resultI16 = argI16.copyOf(),
+                    detailU32 = configVersion,
+                    reservedU32 = BridgeProtocol.ZERO_MEASURED_RES_PERSISTED_OK
+                )
+            }
             BridgeProtocol.ACT_SET_IMU_AXIS_MAP,
             BridgeProtocol.ACT_ZERO_HIPS_NOMINAL,
             BridgeProtocol.ACT_ZERO_HIPS_PRESET,
-            BridgeProtocol.ACT_SET_HIP_ZERO_CUSTOM,
             BridgeProtocol.ACT_SET_WHEEL_MAP -> {
                 AckFrame(seq, cmdId, BridgeProtocol.ACK_ERR_UNSUPPORTED, IntArray(4), 0L)
             }

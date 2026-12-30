@@ -94,6 +94,7 @@ import com.mc02.balance.viewmodel.BalanceViewModel
 import com.mc02.balance.viewmodel.GuideCalTab
 import com.mc02.balance.viewmodel.Stage0PoseClass
 import com.mc02.balance.viewmodel.classifyStage0Pose
+import com.mc02.balance.viewmodel.detectHipPowerCycleWrap
 import kotlinx.coroutines.delay
 
 @Composable
@@ -1663,12 +1664,24 @@ private fun CompactCalibrationShortcutRow(
             liveLimits = state.liveProfileLimits[profile.index]
         )
     }
-    val (chipFill, chipInk) = when (poseEval.poseClass) {
-        Stage0PoseClass.CROUCH_DIRECT_RL -> p.spot to p.spotInk
-        Stage0PoseClass.FLAT_STAGE0_READY -> p.spot to p.spotInk
-        Stage0PoseClass.OUT_OF_BOUNDS -> p.danger to Color.White
-        Stage0PoseClass.WAITING -> p.surfaceRaised to p.ink3
+    val wrapDetection = remember(
+        state.linkConnected, state.hasFreshTelemetry, state.telemetry, state.hipOffsetsMrad
+    ) {
+        detectHipPowerCycleWrap(
+            linkConnected = state.linkConnected,
+            fresh = state.hasFreshTelemetry,
+            t = state.telemetry,
+            knownOffsetsMrad = state.hipOffsetsMrad
+        )
     }
+    val (chipFill, chipInk) = when {
+        wrapDetection != null -> p.amber to Color.Black
+        poseEval.poseClass == Stage0PoseClass.CROUCH_DIRECT_RL -> p.spot to p.spotInk
+        poseEval.poseClass == Stage0PoseClass.FLAT_STAGE0_READY -> p.spot to p.spotInk
+        poseEval.poseClass == Stage0PoseClass.OUT_OF_BOUNDS -> p.danger to Color.White
+        else -> p.surfaceRaised to p.ink3
+    }
+    val badgeLabel = if (wrapDetection != null) "单髋跳圈" else poseEval.badgeShort
     ChamferStageContainer(
         watermarkText = "CALIB",
         contentPadding = 12.dp,
@@ -1685,7 +1698,8 @@ private fun CompactCalibrationShortcutRow(
         ) {
             OrbitCircleAnchor(
                 size = 8.dp,
-                color = if (poseEval.poseClass == Stage0PoseClass.OUT_OF_BOUNDS) p.danger
+                color = if (wrapDetection != null) p.amber
+                else if (poseEval.poseClass == Stage0PoseClass.OUT_OF_BOUNDS) p.danger
                 else if (state.hasFreshTelemetry) p.spot else p.cobalt
             )
             Column(
@@ -1700,18 +1714,22 @@ private fun CompactCalibrationShortcutRow(
                     overflow = TextOverflow.Ellipsis
                 )
                 Text(
-                    text = "0x14 垂直标定 · 0x03 IMU · Stage-0 / P0..P5",
-                    color = p.ink3,
+                    text = if (wrapDetection != null) {
+                        wrapDetection.summaryText
+                    } else {
+                        "0x14 垂直标定 · 0x03 IMU · Stage-0 / P0..P5"
+                    },
+                    color = if (wrapDetection != null) p.amberInk else p.ink3,
                     style = Mc02TextStyles.microLabel,
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis
                 )
             }
             StatusBlock(
-                text = poseEval.badgeShort,
+                text = badgeLabel,
                 fillColor = chipFill,
                 textColor = chipInk,
-                borderColor = if (poseEval.poseClass == Stage0PoseClass.WAITING) p.matrixLine else null,
+                borderColor = if (wrapDetection == null && poseEval.poseClass == Stage0PoseClass.WAITING) p.matrixLine else null,
                 showDot = false
             )
             Text(
