@@ -6,8 +6,10 @@ import com.mc02.balance.protocol.StandupPhase
 import com.mc02.balance.protocol.TelemetryFrame
 import com.mc02.balance.transport.LinkMode
 import java.util.Locale
+import kotlin.math.PI
 import kotlin.math.abs
 import kotlin.math.acos
+import kotlin.math.cos
 import kotlin.math.max
 
 enum class RlSubSheet {
@@ -37,11 +39,139 @@ data class NavUiState(
     val guideSupported: Boolean = false,
     val guidePeopleClear: Boolean = false,
     val guideTipProtected: Boolean = false,
-    val launchDurationSec: Int = 6
+    val launchDurationSec: Int = 8
 ) {
     val guideChecklistConfirmed: Boolean
         get() = guideSupported && guidePeopleClear && guideTipProtected
 }
+
+/**
+ * Live torque & tilt limits decoded directly from MC02 0x18 ACK (switch or 0xFF read-only query).
+ * Overrides compiled fallback constants automatically so firmware tuning never drifts out of sync.
+ */
+data class LiveProfileLimits(
+    val profileIdx: Int,
+    val standupModeId: Int,
+    val hipCapNm: Float,
+    val wheelCapNm: Float,
+    val startTiltDeg: Float,
+    val runTiltDeg: Float,
+    val startMinUpZ: Float,
+    val runMinUpZ: Float,
+    val configVersion: Long
+) {
+    companion object {
+        fun from0x18Ack(
+            profileIdx: Int,
+            standupModeId: Int,
+            hipCNm: Int,
+            wheelCNm: Int,
+            packedTiltReserved: Long,
+            configVersion: Long
+        ): LiveProfileLimits {
+            val startDeg = ((packedTiltReserved and 0xFFFFL) / 100.0).toFloat().coerceIn(0f, 90f)
+            val runDeg = (((packedTiltReserved ushr 16) and 0xFFFFL) / 100.0).toFloat().coerceIn(0f, 90f)
+            val startUpZ = cos(startDeg * PI / 180.0).toFloat().coerceIn(0f, 1f)
+            val runUpZ = cos(runDeg * PI / 180.0).toFloat().coerceIn(0f, 1f)
+            return LiveProfileLimits(
+                profileIdx = profileIdx,
+                standupModeId = standupModeId,
+                hipCapNm = hipCNm / 100f,
+                wheelCapNm = wheelCNm / 100f,
+                startTiltDeg = startDeg,
+                runTiltDeg = runDeg,
+                startMinUpZ = startUpZ,
+                runMinUpZ = runUpZ,
+                configVersion = configVersion
+            )
+        }
+    }
+}
+
+data class EffectiveProfileLimits(
+    val hipCapNm: Float,
+    val wheelCapNm: Float,
+    val startTiltDeg: Float,
+    val runTiltDeg: Float,
+    val startMinUpZ: Float,
+    val runMinUpZ: Float,
+    val syncedFromFirmware: Boolean,
+    val configVersion: Long?
+)
+
+fun resolveEffectiveProfileLimits(
+    profile: GroundSafeProfile,
+    live: LiveProfileLimits?
+): EffectiveProfileLimits = if (live != null && live.profileIdx == profile.index) {
+    EffectiveProfileLimits(
+        hipCapNm = live.hipCapNm,
+        wheelCapNm = live.wheelCapNm,
+        startTiltDeg = live.startTiltDeg,
+        runTiltDeg = live.runTiltDeg,
+        startMinUpZ = live.startMinUpZ,
+        runMinUpZ = live.runMinUpZ,
+        syncedFromFirmware = true,
+        configVersion = live.configVersion
+    )
+} else {
+    EffectiveProfileLimits(
+        hipCapNm = profile.hipCapNm,
+        wheelCapNm = profile.wheelCapNm,
+        startTiltDeg = profile.startTiltDeg,
+        runTiltDeg = profile.runTiltDeg,
+        startMinUpZ = profile.startMinUpZ,
+        runMinUpZ = profile.runMinUpZ,
+        syncedFromFirmware = false,
+        configVersion = null
+    )
+}
+
+/**
+ * Live 0x1F per-hip compensation entry (query & disarmed edit with hard UI cap <= 3000 cNm).
+ */
+data class HipCompEntry(
+    val hipIdx: Int,
+    val kpScalePct: Int,
+    val ffScalePct: Int,
+    val coulombCNm: Int,
+    val maxTauCNm: Int,
+    val configVersion: Long? = null,
+    val syncedFromFirmware: Boolean = false
+) {
+    fun formatSummary(): String =
+        "kp=%d%% · ff=%d%% · coul=%.2fNm · max=%.2fNm".format(
+            Locale.ROOT, kpScalePct, ffScalePct, coulombCNm / 100f, maxTauCNm / 100f
+        )
+
+    companion object {
+        fun defaultFor(hipIdx: Int): HipCompEntry {
+            val d = if (hipIdx == 2) BridgeProtocol.HIP_COMP_DEFAULT_RF else BridgeProtocol.HIP_COMP_DEFAULT_OTHER
+            return HipCompEntry(
+                hipIdx = hipIdx,
+                kpScalePct = d[0],
+                ffScalePct = d[1],
+                coulombCNm = d[2],
+                maxTauCNm = d[3],
+                syncedFromFirmware = false
+            )
+        }
+    }
+}
+
+/**
+ * Runtime 0x1B Wheel / Rock-Damping tuning state synced with MC02.
+ * Gracefully falls back when connected firmware returns DS5_ACK_ERR_UNSUPPORTED (5).
+ */
+data class WheelTuneConfigState(
+    val supported: Boolean? = null,
+    val wheelGainPct: Int = BridgeProtocol.WHEEL_TUNE_GAIN_DEFAULT,
+    val dqwObsScalePct: Int = BridgeProtocol.WHEEL_TUNE_DQW_DEFAULT,
+    val firAlphaPct: Int = BridgeProtocol.WHEEL_TUNE_FIR_DEFAULT,
+    val pitchBiasCdeg: Int = BridgeProtocol.WHEEL_TUNE_PITCH_DEFAULT_CDEG,
+    val modifiedFromDefault: Boolean = false,
+    val configVersion: Long? = null,
+    val statusMessage: String = "待同步 0x1B 轮控参数（Run 18 默认 gain=15% dqw=100% fir=65% bias=+0.50°）"
+)
 
 /**
  * Runtime Stage-0 Auto-PreCrouch configuration state synced with MC02 [0x1A].
@@ -65,7 +195,7 @@ data class PreCrouchConfigState(
 }
 
 /**
- * 3-state Stage-0 live pose classification aligned with MC02 Run 1 flat-floor limits:
+ * 3-state Stage-0 live pose classification aligned with MC02 Run 1 / Run 18+ flat-floor limits:
  * - CROUCH_DIRECT_RL: fold [0.45, 0.84], swing [-0.12, +0.05], asym <= 0.08, within RL limits -> skips Stage-0.
  * - FLAT_STAGE0_READY: Stage-0 active and |q| < 1.30, pair_diff in (-1.28, +1.06), up_z >= 0.819 -> Stage-0 -> RL.
  * - OUT_OF_BOUNDS: violates hip, pair_diff, or tilt limits (exact axis reported).
@@ -103,7 +233,7 @@ data class SafetyTopBarUiState(
     val rlFault: Int = 0,
     val isArmed: Boolean = false,
     val activeStandupPhase: StandupPhase = StandupPhase.IDLE,
-    val activeProfileCode: String = "P2",
+    val activeProfileCode: String = "P4",
     val ackBannerVisible: Boolean = false,
     val lastAckSuccess: Boolean = true,
     val lastAckTimestamp: String = "",
@@ -160,7 +290,8 @@ data class ProfileLaunchReadiness(
     val canAttemptLaunch: Boolean,
     val summary: String,
     val tiltDeg: Float?,
-    val poseEval: Stage0PoseEvaluation
+    val poseEval: Stage0PoseEvaluation,
+    val effectiveLimits: EffectiveProfileLimits
 )
 
 fun classifyStage0Pose(
@@ -168,8 +299,10 @@ fun classifyStage0Pose(
     linkConnected: Boolean,
     fresh: Boolean,
     t: TelemetryFrame,
-    stage0EnabledOverride: Boolean? = null
+    stage0EnabledOverride: Boolean? = null,
+    liveLimits: LiveProfileLimits? = null
 ): Stage0PoseEvaluation {
+    val eff = resolveEffectiveProfileLimits(profile, liveLimits)
     val stage0Active = profile.stage0Enabled && (stage0EnabledOverride != false)
     val online = linkConnected && fresh
     val hipsFinite = t.qHipRad.size == 4 && t.qHipRad.all { it.isFinite() }
@@ -191,7 +324,7 @@ fun classifyStage0Pose(
                 "平地自动进蹲门限：|q|<1.30 rad · 髋差 (-1.28,+1.06) · 倾角 ≤35°"
             } else {
                 "严格蹲姿门限：|q|<0.80 rad · 髋差 (-1.16,+1.06) · 倾角 ≤%.0f°".format(
-                    Locale.ROOT, profile.startTiltDeg
+                    Locale.ROOT, eff.startTiltDeg
                 )
             }
         )
@@ -215,7 +348,7 @@ fun classifyStage0Pose(
     val crouchFoldOk = foldL in 0.45f..0.84f && foldR in 0.45f..0.84f
     val crouchSwingOk = swingL in -0.12f..0.05f && swingR in -0.12f..0.05f
     val crouchAsymOk = asym <= 0.08f
-    val crouchTiltOk = upZ >= profile.startMinUpZ
+    val crouchTiltOk = upZ >= eff.startMinUpZ
 
     // State 1: Already at symmetric launch crouch -> skips Stage-0 directly into RL
     if (strictHipOk && strictDiffOk && crouchFoldOk && crouchSwingOk && crouchAsymOk && crouchTiltOk) {
@@ -250,8 +383,8 @@ fun classifyStage0Pose(
     } else {
         BridgeProtocol.RL_STRICT_PAIR_DIFF_MAX_RAD
     }
-    val minUpZ = if (stage0Active) BridgeProtocol.STAGE0_ENTRY_MIN_UP_Z else profile.startMinUpZ
-    val maxTiltDeg = if (stage0Active) BridgeProtocol.STAGE0_ENTRY_MAX_TILT_DEG else profile.startTiltDeg
+    val minUpZ = if (stage0Active) BridgeProtocol.STAGE0_ENTRY_MIN_UP_Z else eff.startMinUpZ
+    val maxTiltDeg = if (stage0Active) BridgeProtocol.STAGE0_ENTRY_MAX_TILT_DEG else eff.startTiltDeg
 
     val violations = buildList {
         val axisNames = arrayOf("LF", "LR", "RF", "RR")
@@ -295,7 +428,7 @@ fun classifyStage0Pose(
             stage0Active = false,
             badgeShort = "${profile.code.uppercase()}就绪",
             headline = if (profile == GroundSafeProfile.P1_PROBE6) {
-                "P1 严格限位就绪（无 Stage-0 直接探针）"
+                "P1 弱力通信探测就绪（无 Stage-0）"
             } else {
                 "Stage-0 已关闭 · 满足严格限位（手动蹲姿直起）"
             },
@@ -325,21 +458,22 @@ fun classifyStage0Pose(
 }
 
 /**
- * Wave 2 profile-aware live launch readiness evaluator (aligned with Run 1 hardware-proven limits):
+ * Wave 2 / Run 18+ profile-aware live launch readiness evaluator:
+ * - Consumes live 0x18 ACK tilt/torque caps whenever synced from MC02 (zero-rebuild firmware adaptation).
  * - Stage-0 active (P0/P2/P3/P4/P5, unless disabled via 0x1A):
  *   |q_hip| < 1.30 rad, pair_diff in (-1.28, +1.06) rad, up_z >= 0.819 (<= 35 deg).
- *   No manual leg-folding [0.45, 0.86] and NO rear propping required (works directly from vertical-shin / flat floor).
  * - P1 probe6 or Stage-0 disabled via 0x1A:
- *   Strict |q_hip| < 0.80 rad, pair_diff in (-1.16, +1.06) rad, up_z >= profile.startMinUpZ (P1: 0.966 / <= 15 deg).
- * - Never blocks P0/P1/P3/P4/P5 on P2-only 0x17; MC02 remains the authoritative start gate.
+ *   Strict |q_hip| < 0.80 rad, pair_diff in (-1.16, +1.06) rad, up_z >= effectiveLimits.startMinUpZ.
  */
 fun evaluateProfileLaunchReadiness(
     profile: GroundSafeProfile,
     linkConnected: Boolean,
     fresh: Boolean,
     t: TelemetryFrame,
-    stage0EnabledOverride: Boolean? = null
+    stage0EnabledOverride: Boolean? = null,
+    liveLimits: LiveProfileLimits? = null
 ): ProfileLaunchReadiness {
+    val eff = resolveEffectiveProfileLimits(profile, liveLimits)
     val stage0Active = profile.stage0Enabled && (stage0EnabledOverride != false)
     val online = linkConnected && fresh
     val upZ = t.upInBody.getOrElse(2) { Float.NaN }
@@ -353,7 +487,8 @@ fun evaluateProfileLaunchReadiness(
         linkConnected = linkConnected,
         fresh = fresh,
         t = t,
-        stage0EnabledOverride = stage0EnabledOverride
+        stage0EnabledOverride = stage0EnabledOverride,
+        liveLimits = liveLimits
     )
 
     val linkItem = LaunchReadinessItem(
@@ -367,7 +502,7 @@ fun evaluateProfileLaunchReadiness(
         detail = if (!online) "等待遥测" else if (t.rlFault != 0) "存在故障 ${BridgeProtocol.rlFaultName(t.rlFault)}，请先急停复位"
         else if (t.isArmed || t.isHwEnabled || t.rlMode != 0) "请先锁定失能后再启动"
         else if (t.isDs5Deadman) "请先松开手柄 L1"
-        else "Disabled · ARMED=0 · fault=0"
+        else "Disabled · ARMED=0 · fault=0（建议静置 ≥2s 再上力）"
     )
     val nodesOk = t.attitudeValid && t.isImuOnline && t.areHipsOnline && t.areWheelsOnline
     val nodesItem = LaunchReadinessItem(
@@ -432,23 +567,24 @@ fun evaluateProfileLaunchReadiness(
         }
     )
 
-    val minUpZ = if (stage0Active) BridgeProtocol.STAGE0_ENTRY_MIN_UP_Z else profile.startMinUpZ
-    val maxTilt = if (stage0Active) BridgeProtocol.STAGE0_ENTRY_MAX_TILT_DEG else profile.startTiltDeg
+    val minUpZ = if (stage0Active) BridgeProtocol.STAGE0_ENTRY_MIN_UP_Z else eff.startMinUpZ
+    val maxTilt = if (stage0Active) BridgeProtocol.STAGE0_ENTRY_MAX_TILT_DEG else eff.startTiltDeg
+    val syncSuffix = if (eff.syncedFromFirmware) " [车端实时]" else ""
     val tiltOk = online && t.attitudeValid && upZ.isFinite() && upZ >= minUpZ
     val tiltDetail = if (!online || !t.attitudeValid || tiltDeg == null) {
         if (stage0Active) {
-            "等待 IMU（Stage-0 入口 ≤%.0f° / up_z≥%.3f，交接目标 ≤%.0f°）".format(
-                Locale.ROOT, maxTilt, minUpZ, profile.startTiltDeg
+            "等待 IMU（Stage-0 入口 ≤%.0f° / up_z≥%.3f，交接/运行 ≤%.0f°/%.0f°%s）".format(
+                Locale.ROOT, maxTilt, minUpZ, eff.startTiltDeg, eff.runTiltDeg, syncSuffix
             )
         } else {
-            "等待 IMU（无 Stage-0，须 ≤%.0f° / up_z≥%.3f）".format(Locale.ROOT, maxTilt, minUpZ)
+            "等待 IMU（无 Stage-0，须 ≤%.0f° / up_z≥%.3f%s）".format(Locale.ROOT, maxTilt, minUpZ, syncSuffix)
         }
     } else if (stage0Active) {
-        "当前 %.1f° (up_z=%.3f) · Stage-0 入口 ≤%.0f° · 交接目标 ≤%.0f°".format(
-            Locale.ROOT, tiltDeg, upZ, maxTilt, profile.startTiltDeg
+        "当前 %.1f° (up_z=%.3f) · 入口 ≤%.0f° · 交接/运行 ≤%.0f°/%.0f°%s".format(
+            Locale.ROOT, tiltDeg, upZ, maxTilt, eff.startTiltDeg, eff.runTiltDeg, syncSuffix
         )
     } else {
-        "当前 %.1f° (up_z=%.3f) · 严格入口 ≤%.0f°".format(Locale.ROOT, tiltDeg, upZ, maxTilt)
+        "当前 %.1f° (up_z=%.3f) · 严格入口 ≤%.0f°%s".format(Locale.ROOT, tiltDeg, upZ, maxTilt, syncSuffix)
     }
     val tiltItem = LaunchReadinessItem(
         label = if (stage0Active) "Stage-0 入口倾角" else "严格启动倾角",
@@ -465,7 +601,7 @@ fun evaluateProfileLaunchReadiness(
             Stage0PoseClass.FLAT_STAGE0_READY -> "平地自动进蹲姿就绪（Stage-0 -> RL）"
             else -> if (stage0Active) "平地自动进蹲姿" else "直接启动"
         }
-        "${profile.code.uppercase()} ${profile.shortLabel} 就绪 · $modeDesc · 长按 1.2s 启动"
+        "${profile.fullTitle} 就绪 · $modeDesc · 静置 ≥2s 后长按 1.2s 启动"
     } else {
         "待满足：${blocking.joinToString("、") { it.label }}"
     }
@@ -476,6 +612,7 @@ fun evaluateProfileLaunchReadiness(
         canAttemptLaunch = canLaunch,
         summary = summary,
         tiltDeg = tiltDeg,
-        poseEval = poseEval
+        poseEval = poseEval,
+        effectiveLimits = eff
     )
 }

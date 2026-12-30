@@ -94,7 +94,7 @@ class DemoSimulatorTransport(
     @Volatile
     private var activeKeymapHash: Int = extractKeymapHash(activeKeymapPayload)
     @Volatile
-    private var activeProfileIdx: Int = 2
+    private var activeProfileIdx: Int = 4
     @Volatile
     private var configVersion: Long = 1L
     @Volatile
@@ -111,6 +111,22 @@ class DemoSimulatorTransport(
     private var preCrouchFfScalePct: Int = BridgeProtocol.PRECROUCH_FF_PCT_DEFAULT
     @Volatile
     private var preCrouchTimeoutMs: Int = BridgeProtocol.PRECROUCH_TIMEOUT_MS_DEFAULT
+    @Volatile
+    private var wheelGainPct: Int = BridgeProtocol.WHEEL_TUNE_GAIN_DEFAULT
+    @Volatile
+    private var dqwObsScalePct: Int = BridgeProtocol.WHEEL_TUNE_DQW_DEFAULT
+    @Volatile
+    private var firAlphaPct: Int = BridgeProtocol.WHEEL_TUNE_FIR_DEFAULT
+    @Volatile
+    private var pitchBiasCdeg: Int = BridgeProtocol.WHEEL_TUNE_PITCH_DEFAULT_CDEG
+    @Volatile
+    private var wheelTuneModified: Boolean = false
+    private val hipCompTable: Array<IntArray> = arrayOf(
+        BridgeProtocol.HIP_COMP_DEFAULT_OTHER.copyOf(),
+        BridgeProtocol.HIP_COMP_DEFAULT_OTHER.copyOf(),
+        BridgeProtocol.HIP_COMP_DEFAULT_RF.copyOf(),
+        BridgeProtocol.HIP_COMP_DEFAULT_OTHER.copyOf()
+    )
     private val cliRxAccum = StringBuilder()
     private var cliTxSeq: Int = 0
 
@@ -788,27 +804,34 @@ class DemoSimulatorTransport(
             }
             BridgeProtocol.ACT_SET_SAFE_PROFILE -> {
                 val tailZero = (6..25).all { raw[it].toInt() == 0 }
-                if (argU8 !in 0..5 || !tailZero) {
+                if (!tailZero) {
                     return AckFrame(seq, cmdId, BridgeProtocol.ACK_ERR_INVALID_ARG, IntArray(4), 0L)
                 }
-                if (armed || recoveryActive || timedRunEndMs > System.currentTimeMillis()) {
-                    return AckFrame(seq, cmdId, BridgeProtocol.ACK_ERR_ARMED, IntArray(4), 0L)
+                val isQuery = argU8 == BridgeProtocol.SAFE_PROFILE_QUERY_ACTIVE
+                if (!isQuery && argU8 !in 0..5) {
+                    return AckFrame(seq, cmdId, BridgeProtocol.ACK_ERR_INVALID_ARG, IntArray(4), 0L)
                 }
-                val prof = GroundSafeProfile.entries[argU8]
-                activeProfileIdx = argU8
-                standupMode = prof.standupMode.id
-                fullModel = prof.standupMode.isFullVehicle
-                torqueScale = prof.torqueScalePct / 100f
-                preCrouchEnabled = prof.stage0Enabled
-                configVersion++
-                // Raw profile limits (not multiplied by torque_scale) and tilt cdeg via acos(min_up_z)
-                val (hipCnm, wheelCnm, startCdeg, runCdeg) = when (argU8) {
+                if (!isQuery) {
+                    if (armed || recoveryActive || timedRunEndMs > System.currentTimeMillis()) {
+                        return AckFrame(seq, cmdId, BridgeProtocol.ACK_ERR_ARMED, IntArray(4), 0L)
+                    }
+                    val prof = GroundSafeProfile.entries[argU8]
+                    activeProfileIdx = argU8
+                    standupMode = prof.standupMode.id
+                    fullModel = prof.standupMode.isFullVehicle
+                    torqueScale = prof.torqueScalePct / 100f
+                    preCrouchEnabled = prof.stage0Enabled
+                    configVersion++
+                }
+                // Run 18+ exact kSafeProfiles raw caps and packed start/run tilt cdeg (P4 & P5 = 40/50 deg)
+                val (hipCnm, wheelCnm, startCdeg, runCdeg) = when (activeProfileIdx) {
                     0 -> intArrayOf(0, 0, 1500, 3000)
                     1 -> intArrayOf(1000, 150, 1500, 3000)
                     2 -> intArrayOf(1250, 300, 1995, 3687)
                     3 -> intArrayOf(1550, 380, 2504, 4000)
-                    4 -> intArrayOf(1800, 416, 3000, 4500)
-                    else -> intArrayOf(1500, 350, 1995, 4000)
+                    4 -> intArrayOf(1800, 416, 4000, 5000)
+                    5 -> intArrayOf(1500, 350, 4000, 5000)
+                    else -> intArrayOf(1800, 416, 4000, 5000)
                 }
                 val reserved = (startCdeg.toLong() and 0xFFFFL) or ((runCdeg.toLong() and 0xFFFFL) shl 16)
                 AckFrame(
@@ -898,16 +921,96 @@ class DemoSimulatorTransport(
                     reservedU32 = if (preCrouchEnabled) 1L else 0L
                 )
             }
-            BridgeProtocol.ACT_SET_HIP_COMP -> {
-                if (armed || recoveryActive || timedRunEndMs > System.currentTimeMillis()) {
-                    return AckFrame(seq, cmdId, BridgeProtocol.ACK_ERR_ARMED, IntArray(4), 0L)
-                }
-                if (argU8 !in 0..3) {
+            BridgeProtocol.ACT_SET_WHEEL_TUNE_CFG -> {
+                val f32Zero = (14..25).all { raw[it].toInt() == 0 }
+                if (argU8 !in BridgeProtocol.WHEEL_TUNE_OP_QUERY..BridgeProtocol.WHEEL_TUNE_OP_APPLY || !f32Zero) {
                     return AckFrame(seq, cmdId, BridgeProtocol.ACK_ERR_INVALID_ARG, IntArray(4), 0L)
                 }
-                // Wave 2 defaults: RF(2)={180, 115, 370, 2800}, LF/LR/RR={100, 100, 0, 1800}
-                val res = if (argU8 == 2) intArrayOf(180, 115, 370, 2800) else intArrayOf(100, 100, 0, 1800)
-                AckFrame(seq, cmdId, BridgeProtocol.ACK_OK, res, argU8.toLong(), 0L)
+                if (argU8 == BridgeProtocol.WHEEL_TUNE_OP_QUERY || argU8 == BridgeProtocol.WHEEL_TUNE_OP_RESET) {
+                    val i16Zero = (6..13).all { raw[it].toInt() == 0 }
+                    if (!i16Zero) {
+                        return AckFrame(seq, cmdId, BridgeProtocol.ACK_ERR_INVALID_ARG, IntArray(4), 0L)
+                    }
+                }
+                if (argU8 != BridgeProtocol.WHEEL_TUNE_OP_QUERY &&
+                    (armed || recoveryActive || timedRunEndMs > System.currentTimeMillis())
+                ) {
+                    return AckFrame(seq, cmdId, BridgeProtocol.ACK_ERR_ARMED, IntArray(4), 0L)
+                }
+                if (argU8 == BridgeProtocol.WHEEL_TUNE_OP_RESET) {
+                    wheelGainPct = BridgeProtocol.WHEEL_TUNE_GAIN_DEFAULT
+                    dqwObsScalePct = BridgeProtocol.WHEEL_TUNE_DQW_DEFAULT
+                    firAlphaPct = BridgeProtocol.WHEEL_TUNE_FIR_DEFAULT
+                    pitchBiasCdeg = BridgeProtocol.WHEEL_TUNE_PITCH_DEFAULT_CDEG
+                    wheelTuneModified = false
+                    configVersion++
+                } else if (argU8 == BridgeProtocol.WHEEL_TUNE_OP_APPLY) {
+                    val reqGain = argI16[0]
+                    val reqDqw = argI16[1]
+                    val reqFir = argI16[2]
+                    val reqBias = argI16[3]
+                    val gainValid = reqGain == BridgeProtocol.WHEEL_TUNE_GAIN_UNCHANGED ||
+                        reqGain in BridgeProtocol.WHEEL_TUNE_GAIN_MIN..BridgeProtocol.WHEEL_TUNE_GAIN_MAX
+                    val dqwValid = reqDqw == BridgeProtocol.WHEEL_TUNE_DQW_UNCHANGED || reqDqw == 0 ||
+                        reqDqw in BridgeProtocol.WHEEL_TUNE_DQW_MIN..BridgeProtocol.WHEEL_TUNE_DQW_MAX
+                    val firValid = reqFir == BridgeProtocol.WHEEL_TUNE_FIR_UNCHANGED ||
+                        reqFir in BridgeProtocol.WHEEL_TUNE_FIR_MIN..BridgeProtocol.WHEEL_TUNE_FIR_MAX
+                    val biasValid = reqBias == BridgeProtocol.WHEEL_TUNE_PITCH_UNCHANGED ||
+                        reqBias in BridgeProtocol.WHEEL_TUNE_PITCH_MIN_CDEG..BridgeProtocol.WHEEL_TUNE_PITCH_MAX_CDEG
+                    if (!gainValid || !dqwValid || !firValid || !biasValid) {
+                        return AckFrame(seq, cmdId, BridgeProtocol.ACK_ERR_INVALID_ARG, IntArray(4), 0L)
+                    }
+                    if (reqGain != BridgeProtocol.WHEEL_TUNE_GAIN_UNCHANGED) wheelGainPct = reqGain
+                    if (reqDqw != BridgeProtocol.WHEEL_TUNE_DQW_UNCHANGED && reqDqw != 0) dqwObsScalePct = reqDqw
+                    if (reqFir != BridgeProtocol.WHEEL_TUNE_FIR_UNCHANGED) firAlphaPct = reqFir
+                    if (reqBias != BridgeProtocol.WHEEL_TUNE_PITCH_UNCHANGED) pitchBiasCdeg = reqBias
+                    wheelTuneModified = wheelGainPct != BridgeProtocol.WHEEL_TUNE_GAIN_DEFAULT ||
+                        dqwObsScalePct != BridgeProtocol.WHEEL_TUNE_DQW_DEFAULT ||
+                        firAlphaPct != BridgeProtocol.WHEEL_TUNE_FIR_DEFAULT ||
+                        pitchBiasCdeg != BridgeProtocol.WHEEL_TUNE_PITCH_DEFAULT_CDEG
+                    configVersion++
+                }
+                AckFrame(
+                    seq = seq,
+                    cmdId = cmdId,
+                    status = BridgeProtocol.ACK_OK,
+                    resultI16 = intArrayOf(wheelGainPct, dqwObsScalePct, firAlphaPct, pitchBiasCdeg),
+                    detailU32 = configVersion,
+                    reservedU32 = if (wheelTuneModified) 1L else 0L
+                )
+            }
+            BridgeProtocol.ACT_SET_HIP_COMP -> {
+                val f32Zero = (14..25).all { raw[it].toInt() == 0 }
+                if (argU8 !in 0..3 || !f32Zero) {
+                    return AckFrame(seq, cmdId, BridgeProtocol.ACK_ERR_INVALID_ARG, IntArray(4), 0L)
+                }
+                val isQuery = (6..13).all { raw[it].toInt() == 0 }
+                if (!isQuery) {
+                    if (armed || recoveryActive || timedRunEndMs > System.currentTimeMillis()) {
+                        return AckFrame(seq, cmdId, BridgeProtocol.ACK_ERR_ARMED, IntArray(4), 0L)
+                    }
+                    val kp = argI16[0]
+                    val ff = argI16[1]
+                    val coul = argI16[2]
+                    val maxTau = argI16[3]
+                    if (kp !in BridgeProtocol.HIP_COMP_KP_MIN..BridgeProtocol.HIP_COMP_KP_MAX ||
+                        ff !in BridgeProtocol.HIP_COMP_FF_MIN..BridgeProtocol.HIP_COMP_FF_MAX ||
+                        coul !in BridgeProtocol.HIP_COMP_COULOMB_MIN_CNM..BridgeProtocol.HIP_COMP_COULOMB_MAX_CNM ||
+                        maxTau !in 0..3200
+                    ) {
+                        return AckFrame(seq, cmdId, BridgeProtocol.ACK_ERR_INVALID_ARG, IntArray(4), 0L)
+                    }
+                    hipCompTable[argU8] = intArrayOf(kp, ff, coul, maxTau)
+                    configVersion++
+                }
+                AckFrame(
+                    seq = seq,
+                    cmdId = cmdId,
+                    status = BridgeProtocol.ACK_OK,
+                    resultI16 = hipCompTable[argU8].copyOf(),
+                    detailU32 = configVersion,
+                    reservedU32 = argU8.toLong()
+                )
             }
             BridgeProtocol.ACT_PICO_GET_VERSION -> {
                 val allZero = (5..25).all { raw[it].toInt() == 0 }

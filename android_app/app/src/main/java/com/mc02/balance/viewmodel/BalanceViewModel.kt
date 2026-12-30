@@ -162,13 +162,14 @@ data class BalanceUiState(
     val wpmPollingActive: Boolean = false,
     val wpmStatusMessage: String = "未连接（支持 WPM-PRO 只读 HTTP GET /api/state）",
     val mc02CliStatus: Mc02CliStatus? = null,
-    val selectedGroundProfile: GroundSafeProfile = GroundSafeProfile.P2_STAND6_SAFE,
+    val selectedGroundProfile: GroundSafeProfile = GroundSafeProfile.P4_STAND8_FULL,
     val confirmedProfileIdx: Int? = null,
     val confirmedProfileConfigVersion: Long? = null,
     val confirmedProfileHipCapCNm: Int? = null,
     val confirmedProfileWheelCapCNm: Int? = null,
     val confirmedProfileStartTiltCdeg: Int? = null,
     val confirmedProfileRunTiltCdeg: Int? = null,
+    val liveProfileLimits: Map<Int, LiveProfileLimits> = emptyMap(),
     val picoVersionLabel: String = "",
     val picoCapabilities: Long = 0L,
     val buzzerMuted: Boolean? = null,
@@ -180,7 +181,9 @@ data class BalanceUiState(
     val p2AdvisoryPassed: Boolean? = null,
     val p2AdvisoryStatus: String = "",
     val hipCompReadouts: Map<Int, String> = emptyMap(),
+    val hipCompEntries: Map<Int, HipCompEntry> = emptyMap(),
     val preCrouchCfg: PreCrouchConfigState = PreCrouchConfigState(),
+    val wheelTuneCfg: WheelTuneConfigState = WheelTuneConfigState(),
     val launchOutcomeMessage: String = "",
     val launchOutcomeIsError: Boolean = false
 ) {
@@ -216,6 +219,8 @@ class BalanceViewModel(application: Application) : AndroidViewModel(application)
     private val preflightRequests = StandPreflightRequests()
     private val preflightRandom = java.security.SecureRandom()
     private val pendingHipCompSeq = mutableMapOf<Int, Int>()
+    private val silentProbeSeqs = mutableSetOf<Int>()
+    private var connectSyncJob: Job? = null
     private var pendingImuCalSeq: Int? = null
     private var imuCalTimeout: Job? = null
 
@@ -384,12 +389,81 @@ class BalanceViewModel(application: Application) : AndroidViewModel(application)
 
     @Synchronized fun queryAllHipComp() {
         val state = _uiState.value
-        if (!state.isDisarmedForFloorZero) return
+        if (!state.linkConnected) return
         pendingHipCompSeq.clear()
         for (hipIdx in 0..3) {
             val seq = cmdSeq.getAndIncrement() and 0xFF
             pendingHipCompSeq[seq] = hipIdx
             dispatchRawCommand(BridgeProtocol.encodeQueryHipComp(seq, hipIdx))
+        }
+    }
+
+    @Synchronized fun applyHipComp(
+        hipIndex: Int,
+        kpScalePct: Int,
+        ffScalePct: Int,
+        coulombCNm: Int,
+        maxTauCNm: Int
+    ) {
+        if (hipIndex !in 0..3) return
+        val safeKp = kpScalePct.coerceIn(BridgeProtocol.HIP_COMP_KP_MIN, BridgeProtocol.HIP_COMP_KP_MAX)
+        val safeFf = ffScalePct.coerceIn(BridgeProtocol.HIP_COMP_FF_MIN, BridgeProtocol.HIP_COMP_FF_MAX)
+        val safeCoul = coulombCNm.coerceIn(BridgeProtocol.HIP_COMP_COULOMB_MIN_CNM, BridgeProtocol.HIP_COMP_COULOMB_MAX_CNM)
+        val safeMaxTau = maxTauCNm.coerceIn(0, BridgeProtocol.HIP_COMP_MAX_TAU_UI_CAP_CNM)
+        val seq = cmdSeq.getAndIncrement() and 0xFF
+        pendingHipCompSeq[seq] = hipIndex
+        dispatchRawCommand(
+            BridgeProtocol.encodeSetHipComp(
+                seq = seq,
+                hipIndex = hipIndex,
+                kpScalePct = safeKp,
+                ffScalePct = safeFf,
+                coulombCNm = safeCoul,
+                maxTauCNm = safeMaxTau
+            )
+        )
+    }
+
+    /**
+     * Paced read-only firmware sync handshake on connect (45 ms spacing to protect Pico lwIP pbufs).
+     * Automatically hydrates live 0x25, 0x18(0xFF), 0x1A, 0x1F(0..3), and 0x1B parameters so
+     * firmware updates take effect in UI immediately without an App rebuild.
+     */
+    private fun startConnectSyncHandshake(expectedGen: Long) {
+        connectSyncJob?.cancel()
+        connectSyncJob = viewModelScope.launch {
+            delay(180L)
+            if (connectionGeneration != expectedGen || !_uiState.value.linkConnected) return@launch
+
+            fun sendSilentProbe(buildFrame: (Int) -> ByteArray, trackHipIdx: Int? = null) {
+                val seq = cmdSeq.getAndIncrement() and 0xFF
+                synchronized(this@BalanceViewModel) {
+                    silentProbeSeqs.add(seq)
+                    if (trackHipIdx != null) pendingHipCompSeq[seq] = trackHipIdx
+                }
+                dispatchRawCommand(buildFrame(seq))
+            }
+
+            sendSilentProbe { BridgeProtocol.encodePicoGetVersion(it) }
+            delay(45L)
+            if (connectionGeneration != expectedGen || !_uiState.value.linkConnected) return@launch
+
+            sendSilentProbe { BridgeProtocol.encodeQueryActiveSafeProfile(it) }
+            delay(45L)
+            if (connectionGeneration != expectedGen || !_uiState.value.linkConnected) return@launch
+
+            sendSilentProbe { BridgeProtocol.encodePreCrouchCfg(it, BridgeProtocol.PRECROUCH_OP_QUERY) }
+            delay(45L)
+            if (connectionGeneration != expectedGen || !_uiState.value.linkConnected) return@launch
+
+            for (hipIdx in 0..3) {
+                if (connectionGeneration != expectedGen || !_uiState.value.linkConnected) return@launch
+                sendSilentProbe({ BridgeProtocol.encodeQueryHipComp(it, hipIdx) }, trackHipIdx = hipIdx)
+                delay(45L)
+            }
+            if (connectionGeneration != expectedGen || !_uiState.value.linkConnected) return@launch
+
+            sendSilentProbe { BridgeProtocol.encodeWheelTuneCfg(it, BridgeProtocol.WHEEL_TUNE_OP_QUERY) }
         }
     }
 
@@ -530,6 +604,8 @@ class BalanceViewModel(application: Application) : AndroidViewModel(application)
     @Synchronized override fun onConnectionChanged(connected: Boolean, message: String) {
         clearPreflightState()
         connectionGeneration++
+        connectSyncJob?.cancel()
+        silentProbeSeqs.clear()
         measuredZeroRequests.cancel()
         startRequests.cancel()
         pendingHipCompSeq.clear()
@@ -558,6 +634,9 @@ class BalanceViewModel(application: Application) : AndroidViewModel(application)
             )
         }
         publishUiProjection(forceDisplay = true)
+        if (connected) {
+            startConnectSyncHandshake(connectionGeneration)
+        }
     }
 
     @Synchronized override fun onDownlinkFrame(frame: ParsedDownlinkFrame) {
@@ -769,6 +848,7 @@ class BalanceViewModel(application: Application) : AndroidViewModel(application)
     }
 
     private fun handleAckFrame(ack: AckFrame) {
+        val isSilentProbe = synchronized(this) { silentProbeSeqs.remove(ack.seq) }
         if (ack.cmdId == BridgeProtocol.ACT_STAND_PREFLIGHT) {
             val pending = preflightRequests.pending
             val result = preflightRequests.take(
@@ -815,22 +895,82 @@ class BalanceViewModel(application: Application) : AndroidViewModel(application)
             return
         }
         if (ack.cmdId == BridgeProtocol.ACT_SET_HIP_COMP) {
-            val hipIdx = pendingHipCompSeq.remove(ack.seq) ?: (ack.detailU32.toInt().takeIf { it in 0..3 })
+            val fromPending = pendingHipCompSeq.remove(ack.seq)
+            val hipIdx = (ack.reservedU32.toInt().takeIf { it in 0..3 })
+                ?: fromPending
+                ?: ack.detailU32.toInt().takeIf { it in 0..3 }
             if (hipIdx != null && ack.isOk && ack.resultI16.size >= 4) {
-                val kpPct = ack.resultI16[0]
-                val ffPct = ack.resultI16[1]
-                val coulNm = ack.resultI16[2] / 100f
-                val maxNm = ack.resultI16[3] / 100f
-                val line = "kp=%d%% · ff=%d%% · coul=%.2fNm · max=%.2fNm".format(
-                    java.util.Locale.ROOT, kpPct, ffPct, coulNm, maxNm
+                val entry = HipCompEntry(
+                    hipIdx = hipIdx,
+                    kpScalePct = ack.resultI16[0],
+                    ffScalePct = ack.resultI16[1],
+                    coulombCNm = ack.resultI16[2],
+                    maxTauCNm = ack.resultI16[3],
+                    configVersion = ack.detailU32,
+                    syncedFromFirmware = true
                 )
+                val line = entry.formatSummary()
                 _uiState.update { prev ->
-                    prev.copy(hipCompReadouts = prev.hipCompReadouts + (hipIdx to line))
+                    prev.copy(
+                        hipCompReadouts = prev.hipCompReadouts + (hipIdx to line),
+                        hipCompEntries = prev.hipCompEntries + (hipIdx to entry),
+                        lastAckBanner = if (isSilentProbe) prev.lastAckBanner else "[0x1F ${BridgeProtocol.HIP_NAMES[hipIdx].substringBefore(' ')}] $line",
+                        lastAckSuccess = if (isSilentProbe) prev.lastAckSuccess else true,
+                        lastAckTimestamp = if (isSilentProbe) prev.lastAckTimestamp else nowHms(),
+                        ackBannerVisible = if (isSilentProbe) prev.ackBannerVisible else true
+                    )
                 }
-            } else if (!ack.isOk) {
+            } else if (!ack.isOk && !isSilentProbe) {
                 val msg = "[0x1F 四髋补偿] 拒绝: ${BridgeProtocol.ackStatusMessage(ack.status, ack.detailU32)}"
                 _uiState.update {
                     it.copy(
+                        lastAckBanner = msg,
+                        lastAckSuccess = false,
+                        lastAckTimestamp = nowHms(),
+                        ackBannerVisible = true
+                    )
+                }
+            }
+            return
+        }
+        if (ack.cmdId == BridgeProtocol.ACT_SET_WHEEL_TUNE_CFG) {
+            if (ack.isOk && ack.resultI16.size >= 4) {
+                val statusMsg = ack.statusMessage
+                _uiState.update { prev ->
+                    prev.copy(
+                        wheelTuneCfg = WheelTuneConfigState(
+                            supported = true,
+                            wheelGainPct = ack.resultI16[0],
+                            dqwObsScalePct = ack.resultI16[1],
+                            firAlphaPct = ack.resultI16[2],
+                            pitchBiasCdeg = ack.resultI16[3],
+                            modifiedFromDefault = (ack.reservedU32 and 1L) != 0L,
+                            configVersion = ack.detailU32,
+                            statusMessage = statusMsg
+                        ),
+                        lastAckBanner = if (isSilentProbe) prev.lastAckBanner else "[0x1B 轮控] $statusMsg",
+                        lastAckSuccess = if (isSilentProbe) prev.lastAckSuccess else true,
+                        lastAckTimestamp = if (isSilentProbe) prev.lastAckTimestamp else nowHms(),
+                        ackBannerVisible = if (isSilentProbe) prev.ackBannerVisible else true
+                    )
+                }
+            } else if (ack.status == BridgeProtocol.ACK_ERR_UNSUPPORTED) {
+                _uiState.update { prev ->
+                    prev.copy(
+                        wheelTuneCfg = prev.wheelTuneCfg.copy(
+                            supported = false,
+                            statusMessage = BridgeProtocol.WHEEL_TUNE_UNSUPPORTED_FALLBACK
+                        ),
+                        lastAckBanner = if (isSilentProbe) prev.lastAckBanner else "[0x1B 轮控] ${BridgeProtocol.WHEEL_TUNE_UNSUPPORTED_FALLBACK}",
+                        lastAckSuccess = if (isSilentProbe) prev.lastAckSuccess else true,
+                        lastAckTimestamp = if (isSilentProbe) prev.lastAckTimestamp else nowHms(),
+                        ackBannerVisible = if (isSilentProbe) prev.ackBannerVisible else true
+                    )
+                }
+            } else if (!isSilentProbe) {
+                val msg = "[0x1B 轮控] 拒绝: ${ack.statusMessage}"
+                _uiState.update { prev ->
+                    prev.copy(
                         lastAckBanner = msg,
                         lastAckSuccess = false,
                         lastAckTimestamp = nowHms(),
@@ -856,10 +996,10 @@ class BalanceViewModel(application: Application) : AndroidViewModel(application)
                             configVersion = ack.detailU32,
                             statusMessage = statusMsg
                         ),
-                        lastAckBanner = "[0x1A Stage-0] $statusMsg",
-                        lastAckSuccess = true,
-                        lastAckTimestamp = nowHms(),
-                        ackBannerVisible = true
+                        lastAckBanner = if (isSilentProbe) prev.lastAckBanner else "[0x1A Stage-0] $statusMsg",
+                        lastAckSuccess = if (isSilentProbe) prev.lastAckSuccess else true,
+                        lastAckTimestamp = if (isSilentProbe) prev.lastAckTimestamp else nowHms(),
+                        ackBannerVisible = if (isSilentProbe) prev.ackBannerVisible else true
                     )
                 }
             } else if (ack.status == BridgeProtocol.ACK_ERR_UNSUPPORTED) {
@@ -871,13 +1011,13 @@ class BalanceViewModel(application: Application) : AndroidViewModel(application)
                             enabledOverride = null,
                             statusMessage = BridgeProtocol.PRECROUCH_UNSUPPORTED_FALLBACK
                         ),
-                        lastAckBanner = "[0x1A Stage-0] ${BridgeProtocol.PRECROUCH_UNSUPPORTED_FALLBACK}",
-                        lastAckSuccess = true,
-                        lastAckTimestamp = nowHms(),
-                        ackBannerVisible = true
+                        lastAckBanner = if (isSilentProbe) prev.lastAckBanner else "[0x1A Stage-0] ${BridgeProtocol.PRECROUCH_UNSUPPORTED_FALLBACK}",
+                        lastAckSuccess = if (isSilentProbe) prev.lastAckSuccess else true,
+                        lastAckTimestamp = if (isSilentProbe) prev.lastAckTimestamp else nowHms(),
+                        ackBannerVisible = if (isSilentProbe) prev.ackBannerVisible else true
                     )
                 }
-            } else {
+            } else if (!isSilentProbe) {
                 val msg = "[0x1A Stage-0] 拒绝: ${ack.statusMessage}"
                 _uiState.update { prev ->
                     prev.copy(
@@ -994,6 +1134,18 @@ class BalanceViewModel(application: Application) : AndroidViewModel(application)
             startAckOutcome(ack).ifEmpty { "[$cmdLabel] 失败: $statusMsg" }
         }
 
+        // Graceful silence when pre-Run19A firmware rejects connect-time 0x18(0xFF) read-only probe
+        if (isSilentProbe && !ack.isOk && ack.cmdId == BridgeProtocol.ACT_SET_SAFE_PROFILE) {
+            return
+        }
+        if (isSilentProbe && ack.isOk && ack.cmdId == BridgeProtocol.ACT_SET_SAFE_PROFILE && ack.resultI16.size >= 4) {
+            val idx = ack.resultI16[0]
+            if (idx in 0..5) {
+                val prof = GroundSafeProfile.entries[idx]
+                _navState.update { it.copy(launchDurationSec = (prof.durationMs / 1000).coerceIn(6, 10)) }
+            }
+        }
+
         _uiState.update { prev ->
             val newBench = if (ack.isOk && ack.cmdId == BridgeProtocol.ACT_RUN_BENCHMARK) {
                 BenchmarkResultUi(
@@ -1016,8 +1168,8 @@ class BalanceViewModel(application: Application) : AndroidViewModel(application)
             } else {
                 prev.selectedStandupMode
             }
-            val syncedProfile = if (ack.isOk && ack.cmdId == BridgeProtocol.ACT_SET_SAFE_PROFILE) {
-                GroundSafeProfile.entries.getOrNull(ack.resultI16[0]) ?: prev.selectedGroundProfile
+            val syncedProfile = if (ack.isOk && ack.cmdId == BridgeProtocol.ACT_SET_SAFE_PROFILE && ack.resultI16.isNotEmpty() && ack.resultI16[0] in 0..5) {
+                GroundSafeProfile.entries[ack.resultI16[0]]
             } else {
                 prev.selectedGroundProfile
             }
@@ -1051,6 +1203,19 @@ class BalanceViewModel(application: Application) : AndroidViewModel(application)
             } else {
                 prev.confirmedProfileRunTiltCdeg
             }
+            val nextLiveProfiles = if (ack.isOk && ack.cmdId == BridgeProtocol.ACT_SET_SAFE_PROFILE && ack.resultI16.size >= 4 && ack.resultI16[0] in 0..5) {
+                val live = LiveProfileLimits.from0x18Ack(
+                    profileIdx = ack.resultI16[0],
+                    standupModeId = ack.resultI16[1],
+                    hipCNm = ack.resultI16[2],
+                    wheelCNm = ack.resultI16[3],
+                    packedTiltReserved = ack.reservedU32,
+                    configVersion = ack.detailU32
+                )
+                prev.liveProfileLimits + (live.profileIdx to live)
+            } else {
+                prev.liveProfileLimits
+            }
             val nextProfileAck = if (ack.cmdId == BridgeProtocol.ACT_SET_SAFE_PROFILE) {
                 statusMsg
             } else {
@@ -1077,16 +1242,16 @@ class BalanceViewModel(application: Application) : AndroidViewModel(application)
             } else {
                 prev.picoCapabilities
             }
-            val nextPreCrouch = if (ack.isOk && ack.cmdId == BridgeProtocol.ACT_SET_SAFE_PROFILE && prev.preCrouchCfg.supported == true) {
+            val nextPreCrouch = if (ack.isOk && ack.cmdId == BridgeProtocol.ACT_SET_SAFE_PROFILE && !isSilentProbe && prev.preCrouchCfg.supported == true) {
                 prev.preCrouchCfg.copy(enabledOverride = syncedProfile.stage0Enabled)
             } else {
                 prev.preCrouchCfg
             }
             prev.copy(
-                lastAckBanner = banner,
-                lastAckSuccess = ack.isOk,
-                lastAckTimestamp = nowHms(),
-                ackBannerVisible = true,
+                lastAckBanner = if (isSilentProbe) prev.lastAckBanner else banner,
+                lastAckSuccess = if (isSilentProbe) prev.lastAckSuccess else ack.isOk,
+                lastAckTimestamp = if (isSilentProbe) prev.lastAckTimestamp else nowHms(),
+                ackBannerVisible = if (isSilentProbe) prev.ackBannerVisible else true,
                 benchmarkResult = newBench,
                 floorZero = floorZero ?: prev.floorZero,
                 selectedStandupMode = syncedStandup,
@@ -1097,6 +1262,7 @@ class BalanceViewModel(application: Application) : AndroidViewModel(application)
                 confirmedProfileWheelCapCNm = confirmedWheelCap,
                 confirmedProfileStartTiltCdeg = confirmedStartTilt,
                 confirmedProfileRunTiltCdeg = confirmedRunTilt,
+                liveProfileLimits = nextLiveProfiles,
                 activeSafeProfileAck = nextProfileAck,
                 buzzerMuted = nextBuzzerMuted,
                 buzzerTier = nextBuzzerTier,
@@ -1204,6 +1370,8 @@ class BalanceViewModel(application: Application) : AndroidViewModel(application)
     @Synchronized private fun disconnectAllInternal() {
         clearPreflightState()
         connectionGeneration++
+        connectSyncJob?.cancel()
+        silentProbeSeqs.clear()
         setVirtualPadOpen(false)
         clearDispatchQueue()
         pendingFloorZeroSeq?.let { finishFloorZeroUnknown(it, "link closed") }
@@ -1224,6 +1392,7 @@ class BalanceViewModel(application: Application) : AndroidViewModel(application)
                 confirmedProfileWheelCapCNm = null,
                 confirmedProfileStartTiltCdeg = null,
                 confirmedProfileRunTiltCdeg = null,
+                liveProfileLimits = emptyMap(),
                 lastTelemetryRxMs = null,
                 picoVersionLabel = "",
                 picoCapabilities = 0L,
@@ -1234,7 +1403,9 @@ class BalanceViewModel(application: Application) : AndroidViewModel(application)
                 p2AdvisoryPassed = null,
                 p2AdvisoryStatus = "",
                 hipCompReadouts = emptyMap(),
+                hipCompEntries = emptyMap(),
                 preCrouchCfg = PreCrouchConfigState(),
+                wheelTuneCfg = WheelTuneConfigState(),
                 launchOutcomeMessage = "",
                 launchOutcomeIsError = false,
                 wpmPower = if (wasDemoWpm) WpmPowerTelemetry(host = it.wpmHostInput) else it.wpmPower,
@@ -1865,6 +2036,63 @@ class BalanceViewModel(application: Application) : AndroidViewModel(application)
         publishUiProjection(forceDisplay = true)
         val wire = BridgeProtocol.encodeSetSafeProfile(cmdSeq.getAndIncrement(), profileIdx)
         dispatchRawCommand(wire)
+    }
+
+    fun queryActiveSafeProfile() =
+        dispatchRawCommand(BridgeProtocol.encodeQueryActiveSafeProfile(cmdSeq.getAndIncrement()))
+
+    fun queryWheelTuneConfig() =
+        dispatchRawCommand(
+            BridgeProtocol.encodeWheelTuneCfg(
+                seq = cmdSeq.getAndIncrement(),
+                op = BridgeProtocol.WHEEL_TUNE_OP_QUERY
+            )
+        )
+
+    fun resetWheelTuneConfig() =
+        dispatchRawCommand(
+            BridgeProtocol.encodeWheelTuneCfg(
+                seq = cmdSeq.getAndIncrement(),
+                op = BridgeProtocol.WHEEL_TUNE_OP_RESET
+            )
+        )
+
+    fun applyWheelTuneConfig(
+        wheelGainPct: Int = BridgeProtocol.WHEEL_TUNE_GAIN_UNCHANGED,
+        dqwObsScalePct: Int = BridgeProtocol.WHEEL_TUNE_DQW_UNCHANGED,
+        firAlphaPct: Int = BridgeProtocol.WHEEL_TUNE_FIR_UNCHANGED,
+        pitchBiasCdeg: Int = BridgeProtocol.WHEEL_TUNE_PITCH_UNCHANGED
+    ) {
+        val safeGain = if (wheelGainPct == BridgeProtocol.WHEEL_TUNE_GAIN_UNCHANGED) {
+            BridgeProtocol.WHEEL_TUNE_GAIN_UNCHANGED
+        } else {
+            wheelGainPct.coerceIn(BridgeProtocol.WHEEL_TUNE_GAIN_MIN, BridgeProtocol.WHEEL_TUNE_GAIN_MAX)
+        }
+        val safeDqw = if (dqwObsScalePct == BridgeProtocol.WHEEL_TUNE_DQW_UNCHANGED || dqwObsScalePct == 0) {
+            BridgeProtocol.WHEEL_TUNE_DQW_UNCHANGED
+        } else {
+            dqwObsScalePct.coerceIn(BridgeProtocol.WHEEL_TUNE_DQW_MIN, BridgeProtocol.WHEEL_TUNE_DQW_MAX)
+        }
+        val safeFir = if (firAlphaPct == BridgeProtocol.WHEEL_TUNE_FIR_UNCHANGED) {
+            BridgeProtocol.WHEEL_TUNE_FIR_UNCHANGED
+        } else {
+            firAlphaPct.coerceIn(BridgeProtocol.WHEEL_TUNE_FIR_MIN, BridgeProtocol.WHEEL_TUNE_FIR_MAX)
+        }
+        val safeBias = if (pitchBiasCdeg == BridgeProtocol.WHEEL_TUNE_PITCH_UNCHANGED) {
+            BridgeProtocol.WHEEL_TUNE_PITCH_UNCHANGED
+        } else {
+            pitchBiasCdeg.coerceIn(BridgeProtocol.WHEEL_TUNE_PITCH_MIN_CDEG, BridgeProtocol.WHEEL_TUNE_PITCH_MAX_CDEG)
+        }
+        dispatchRawCommand(
+            BridgeProtocol.encodeWheelTuneCfg(
+                seq = cmdSeq.getAndIncrement(),
+                op = BridgeProtocol.WHEEL_TUNE_OP_APPLY,
+                wheelGainPct = safeGain,
+                dqwObsScalePct = safeDqw,
+                firAlphaPct = safeFir,
+                pitchBiasCdeg = safeBias
+            )
+        )
     }
 
     fun queryPreCrouchConfig() =

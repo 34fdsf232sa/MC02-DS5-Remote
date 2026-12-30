@@ -86,9 +86,11 @@ import com.mc02.balance.ui.theme.Mc02TextStyles
 import com.mc02.balance.ui.theme.Mc02Theme
 import com.mc02.balance.viewmodel.BalanceUiState
 import com.mc02.balance.viewmodel.BalanceViewModel
+import com.mc02.balance.viewmodel.HipCompEntry
 import com.mc02.balance.viewmodel.NavUiState
 import com.mc02.balance.viewmodel.RlSubSheet
 import com.mc02.balance.viewmodel.classifyStage0Pose
+import com.mc02.balance.viewmodel.resolveEffectiveProfileLimits
 import java.util.Locale
 import kotlin.math.abs
 import kotlin.math.max
@@ -113,6 +115,7 @@ fun RlConsoleScreen(
 
     var teleopExpanded by rememberSaveable { mutableStateOf(false) }
     var stage0OptsExpanded by rememberSaveable { mutableStateOf(false) }
+    var wheelTuneExpanded by rememberSaveable { mutableStateOf(false) }
     var torqueSliderPct by remember { mutableFloatStateOf(t.torqueScalePct.toFloat()) }
     var vxLimit by remember { mutableFloatStateOf(state.teleopMaxVx) }
     var wzLimit by remember { mutableFloatStateOf(state.teleopMaxWz) }
@@ -121,6 +124,10 @@ fun RlConsoleScreen(
     var preMaxTauNm by remember { mutableFloatStateOf(state.preCrouchCfg.maxTauCNm / 100f) }
     var preFfPct by remember { mutableFloatStateOf(state.preCrouchCfg.ffScalePct.toFloat()) }
     var preTimeoutMs by remember { mutableFloatStateOf(state.preCrouchCfg.timeoutMs.toFloat()) }
+    var wtGainPct by remember { mutableFloatStateOf(state.wheelTuneCfg.wheelGainPct.toFloat()) }
+    var wtDqwPct by remember { mutableFloatStateOf(state.wheelTuneCfg.dqwObsScalePct.toFloat()) }
+    var wtFirPct by remember { mutableFloatStateOf(state.wheelTuneCfg.firAlphaPct.toFloat()) }
+    var wtPitchDeg by remember { mutableFloatStateOf(state.wheelTuneCfg.pitchBiasCdeg / 100f) }
 
     LaunchedEffect(t.torqueScalePct) {
         torqueSliderPct = t.torqueScalePct.toFloat()
@@ -136,6 +143,17 @@ fun RlConsoleScreen(
         preFfPct = state.preCrouchCfg.ffScalePct.toFloat()
         preTimeoutMs = state.preCrouchCfg.timeoutMs.toFloat()
     }
+    LaunchedEffect(
+        state.wheelTuneCfg.wheelGainPct,
+        state.wheelTuneCfg.dqwObsScalePct,
+        state.wheelTuneCfg.firAlphaPct,
+        state.wheelTuneCfg.pitchBiasCdeg
+    ) {
+        wtGainPct = state.wheelTuneCfg.wheelGainPct.toFloat()
+        wtDqwPct = state.wheelTuneCfg.dqwObsScalePct.toFloat()
+        wtFirPct = state.wheelTuneCfg.firAlphaPct.toFloat()
+        wtPitchDeg = state.wheelTuneCfg.pitchBiasCdeg / 100f
+    }
 
     val torqueUiPct = torqueSliderPct.roundToInt()
     val torqueUnsynced = abs(torqueUiPct - t.torqueScalePct) > 1
@@ -144,17 +162,9 @@ fun RlConsoleScreen(
         abs(dzLimit - state.teleopMaxDz) > 0.001f
 
     val activeMode = state.activeStandupMode
-    val cliProfileLabel = state.mc02CliStatus?.profile?.ifBlank { "USB待查" } ?: "USB待查"
-    val routeReadOnlyLabel = when (activeMode) {
-        StandupMode.RL_UNIFIED_HEADLESS -> "P2 · RL一体"
-        StandupMode.LQR_HEADLESS -> "P5 · LQR→RL"
-        else -> activeMode.label
-    }
-    val deviatedFromP2 = fresh && (
-        activeMode != StandupMode.RL_UNIFIED_HEADLESS ||
-            t.torqueScalePct != 100 ||
-            state.mc02CliStatus?.profile?.equals("custom", ignoreCase = true) == true
-        )
+    val activeProfile = state.selectedGroundProfile
+    val liveProfileLimits = state.liveProfileLimits[activeProfile.index]
+    val effectiveLimits = resolveEffectiveProfileLimits(activeProfile, liveProfileLimits)
 
     val maxTiltDeg = max(abs(t.rollDeg), abs(t.pitchDeg))
     val onlineCount = listOf(
@@ -226,15 +236,18 @@ fun RlConsoleScreen(
         val hairlinePx = with(LocalDensity.current) { hairline.toPx() }
 
         // Block 2A: Pin 2 Dithered OLED Policy Card + Stage-0 3-state pose + P0..P5 [0x18] + 6/8/10s + timed launch [0x0D]
-        val activeProfile = state.selectedGroundProfile
         val stage0Effective = state.preCrouchCfg.isEffectiveEnabled(activeProfile)
-        val poseEval = remember(activeProfile, state.linkConnected, fresh, t, state.preCrouchCfg.enabledOverride) {
+        val poseEval = remember(
+            activeProfile, state.linkConnected, fresh, t,
+            state.preCrouchCfg.enabledOverride, liveProfileLimits
+        ) {
             classifyStage0Pose(
                 profile = activeProfile,
                 linkConnected = state.linkConnected,
                 fresh = fresh,
                 t = t,
-                stage0EnabledOverride = state.preCrouchCfg.enabledOverride
+                stage0EnabledOverride = state.preCrouchCfg.enabledOverride,
+                liveLimits = liveProfileLimits
             )
         }
         val runSec = nav.launchDurationSec
@@ -247,10 +260,16 @@ fun RlConsoleScreen(
         ) {
             HardwareOledCard(
                 dotTitle = "POLICY",
-                leftMeta = "PROFILE: ${activeProfile.code.uppercase()} ${activeProfile.shortLabel}",
-                rightMeta = "HIP %.1f / W %.2f NM".format(Locale.ROOT, activeProfile.hipCapNm, activeProfile.wheelCapNm),
+                leftMeta = activeProfile.fullTitle,
+                rightMeta = "H%.1f/W%.2f NM · %.0f°/%.0f°".format(
+                    Locale.ROOT,
+                    effectiveLimits.hipCapNm,
+                    effectiveLimits.wheelCapNm,
+                    effectiveLimits.startTiltDeg,
+                    effectiveLimits.runTiltDeg
+                ),
                 accentColor = if (state.confirmedProfileIdx == activeProfile.index) p.spot else p.amber,
-                badgeText = if (stage0Effective) "STAGE-0" else activeProfile.routeShortLabel,
+                badgeText = if (effectiveLimits.syncedFromFirmware) "LIVE" else if (stage0Effective) "STAGE-0" else activeProfile.routeShortLabel,
                 showDitherBackdrop = true
             ) {
                 SegmentedMatrixBar(
@@ -274,6 +293,7 @@ fun RlConsoleScreen(
                 ProfileSelectorMatrix(
                     selected = activeProfile,
                     confirmedIdx = state.confirmedProfileIdx,
+                    liveLimits = liveProfileLimits,
                     enabled = !state.linkConnected || state.isDisarmedForFloorZero,
                     onSelect = { viewModel.setSafeProfile(it.index) }
                 )
@@ -294,8 +314,8 @@ fun RlConsoleScreen(
                 }
 
                 HoldToConfirmKey(
-                    text = "启动 ${activeProfile.code.uppercase()} 定时起身 (${runSec}s)",
-                    sublabel = "长按 1.2s · 0x0D · ${if (stage0Effective) "平地自动进蹲 -> RL" else "严格限位直起"}",
+                    text = "启动 ${activeProfile.code.uppercase()} ${activeProfile.shortLabel} (${runSec}s)",
+                    sublabel = "静置 ≥2s 后长按 1.2s · 0x0D · ${if (stage0Effective) "平地自动进蹲 -> RL" else "严格限位直起"}",
                     durationMs = 1200,
                     fillColor = p.spot,
                     fillInkColor = p.spotInk,
@@ -447,6 +467,141 @@ fun RlConsoleScreen(
                 }
                 Text(
                     text = "平地入口：|q|<1.30 rad · 髋差 (-1.28,+1.06) · 倾角 ≤35°；关闭或 P1 切回严格 |q|<0.80 rad",
+                    color = p.ink3,
+                    style = Mc02TextStyles.microLabel
+                )
+            }
+        }
+
+        // Block 2A++: Live Wheel & Rock-Damping Tuning [0x1B] (Run 18+ / Run 19A, graceful fallback)
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .background(p.surface)
+                .padding(horizontal = 16.dp, vertical = 12.dp),
+            verticalArrangement = Arrangement.spacedBy(10.dp)
+        ) {
+            val wt = state.wheelTuneCfg
+            val wtSummary = when (wt.supported) {
+                true -> "G%d%% · DQW%d%% · FIR%d%% · %+.2f°".format(
+                    Locale.ROOT, wt.wheelGainPct, wt.dqwObsScalePct, wt.firAlphaPct, wt.pitchBiasCdeg / 100f
+                )
+                false -> "固件内置"
+                null -> "Run 18 默认 · 可查 0x1B"
+            }
+            AccordionToggleHeader(
+                title = "轮控与抗晃在线调参 [0x1B]",
+                expanded = wheelTuneExpanded,
+                trailing = wtSummary,
+                borderColor = if (wt.modifiedFromDefault) p.amber else null,
+                onToggle = { wheelTuneExpanded = !wheelTuneExpanded }
+            )
+            if (wheelTuneExpanded) {
+                Text(
+                    text = wt.statusMessage,
+                    color = if (wt.supported == true) p.spotText else p.ink2,
+                    style = Mc02TextStyles.codeTag
+                )
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    SecondaryKey(
+                        text = "查询 [0x1B]",
+                        enabled = state.linkConnected,
+                        onClick = viewModel::queryWheelTuneConfig,
+                        minHeight = 40.dp,
+                        modifier = Modifier.weight(1f)
+                    )
+                    SecondaryKey(
+                        text = "恢复默认 [op=1]",
+                        accent = p.amber,
+                        enabled = state.linkConnected && state.isDisarmedForFloorZero && wt.supported != false,
+                        onClick = viewModel::resetWheelTuneConfig,
+                        minHeight = 40.dp,
+                        modifier = Modifier.weight(1f)
+                    )
+                }
+                if (wt.supported != false) {
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .background(p.surfaceRaised)
+                            .border(hairline, p.matrixLine)
+                    ) {
+                        TeleopLimitStrip(
+                            paramCode = "WHEEL_GAIN",
+                            label = "轮速前馈增益补偿",
+                            rangeTag = "0 —— 50 % (Run 18: 15%)",
+                            formattedValue = "${wtGainPct.roundToInt()} %",
+                            value = wtGainPct,
+                            appliedValue = wt.wheelGainPct.toFloat(),
+                            range = 0f..50f,
+                            scaleLabels = listOf("0%", "15%", "25%", "35%", "50%"),
+                            labelColor = p.ink,
+                            faderAccent = p.spot,
+                            onChange = { wtGainPct = it }
+                        )
+                        HorizontalDivider(thickness = hairline, color = p.matrixLine)
+                        TeleopLimitStrip(
+                            paramCode = "DQW_OBS",
+                            label = "轮速观测阻尼缩放",
+                            rangeTag = "50 —— 100 % (Run 19A: 85..90%)",
+                            formattedValue = "${wtDqwPct.roundToInt()} %",
+                            value = wtDqwPct,
+                            appliedValue = wt.dqwObsScalePct.toFloat(),
+                            range = 50f..100f,
+                            scaleLabels = listOf("50%", "70%", "85%", "90%", "100%"),
+                            labelColor = p.ink,
+                            faderAccent = p.spot,
+                            onChange = { wtDqwPct = it }
+                        )
+                        HorizontalDivider(thickness = hairline, color = p.matrixLine)
+                        TeleopLimitStrip(
+                            paramCode = "FIR_ALPHA",
+                            label = "2-Tap 轮控 FIR 权重",
+                            rangeTag = "50 —— 100 % (Run 18: 65%)",
+                            formattedValue = "${wtFirPct.roundToInt()} %",
+                            value = wtFirPct,
+                            appliedValue = wt.firAlphaPct.toFloat(),
+                            range = 50f..100f,
+                            scaleLabels = listOf("50%", "65%", "80%", "100%"),
+                            labelColor = p.ink,
+                            faderAccent = p.spot,
+                            onChange = { wtFirPct = it }
+                        )
+                        HorizontalDivider(thickness = hairline, color = p.matrixLine)
+                        TeleopLimitStrip(
+                            paramCode = "PITCH_BIAS",
+                            label = "控制俯仰零偏",
+                            rangeTag = "-3.00 —— +3.00° (Run 18: +0.50°)",
+                            formattedValue = "%+.2f°".format(Locale.ROOT, wtPitchDeg),
+                            value = wtPitchDeg,
+                            appliedValue = wt.pitchBiasCdeg / 100f,
+                            range = -3.0f..3.0f,
+                            scaleLabels = listOf("-3°", "-1.5°", "0°", "+1.5°", "+3°"),
+                            labelColor = p.ink,
+                            faderAccent = p.spot,
+                            onChange = { wtPitchDeg = it }
+                        )
+                    }
+                    PrimaryKey(
+                        text = "下发轮控调参 [0x1B op=2]",
+                        ledColor = p.spot,
+                        enabled = state.linkConnected && state.isDisarmedForFloorZero,
+                        onClick = {
+                            viewModel.applyWheelTuneConfig(
+                                wheelGainPct = wtGainPct.roundToInt(),
+                                dqwObsScalePct = wtDqwPct.roundToInt(),
+                                firAlphaPct = wtFirPct.roundToInt(),
+                                pitchBiasCdeg = (wtPitchDeg * 100f).roundToInt()
+                            )
+                        },
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                }
+                Text(
+                    text = "0x1B 失能态下发，保留当前安全档位护栏；老固件自动优雅降级",
                     color = p.ink3,
                     style = Mc02TextStyles.microLabel
                 )
@@ -632,6 +787,7 @@ fun RlConsoleScreen(
                     }
                 )
                 TimedRunPanel(
+                    activeProfile = activeProfile,
                     onStartTimedRun = { durationMs -> viewModel.startTetheredTimedRun(durationMs) }
                 )
                 BenchOverrideAccordion(
@@ -887,18 +1043,18 @@ private fun VerticalCalibrationPanel(
                     text = if (freshHips) {
                         String.format(
                             Locale.ROOT,
-                            "下一步：推回双轮收腿至 [0.45, 0.86] · 当前 L %.2f / R %.2f",
+                            "平地 Stage-0 可直接起立（|q|<1.30）；手动蹲姿窗口 [0.45, 0.84] · 当前 L %.2f / R %.2f",
                             foldL, foldR
                         )
                     } else {
-                        "下一步：推回双轮收腿至折叠窗口 [0.45, 0.86]，再进入起身预检"
+                        "标定完成后 P0/P2–P5 可直接由平地 Stage-0 自动进蹲起立，仅 P1 需手动收腿"
                     },
-                    color = if (foldReady) p.mintInk else p.amberInk,
+                    color = if (foldReady) p.mintInk else p.spotText,
                     style = Mc02TextStyles.bodyUi
                 )
                 PrimaryKey(
-                    text = if (foldReady) "收腿到位 · 打开起身准备引导 [0x17]" else "收腿后打开起身准备引导 [0x17]",
-                    ledColor = if (foldReady) p.mint else p.amber,
+                    text = "打开起身准备与核验引导",
+                    ledColor = p.spot,
                     onClick = onOpenStandupGuide,
                     modifier = Modifier.fillMaxWidth()
                 )
@@ -909,28 +1065,29 @@ private fun VerticalCalibrationPanel(
 
 @Composable
 private fun TimedRunPanel(
+    activeProfile: com.mc02.balance.protocol.GroundSafeProfile,
     onStartTimedRun: (Int) -> Unit
 ) {
     val p = Mc02Theme.palette
-    var selectedTimedSec by rememberSaveable { mutableIntStateOf(6) }
-    val isTethered = selectedTimedSec <= 4
+    var selectedTimedSec by rememberSaveable { mutableIntStateOf((activeProfile.durationMs / 1000).coerceIn(6, 10)) }
+    val isShortBench = selectedTimedSec <= 4
 
     Panel(
         index = 2,
-        title = "定时试运行",
+        title = "平地 / 点动定时起立",
         tag = "0x0D TIMED RUN",
-        subtitle = "标定后需推回双轮，建议优先通过首页起身引导确认 0x17 预检。"
+        subtitle = "当前档位：${activeProfile.fullTitle}。上力前保持底盘静置 ≥2 秒让 Mahony 收敛陀螺零偏。"
     ) {
-        Text("运行时长 [0x0D]", color = p.ink3, style = Mc02TextStyles.microLabel)
+        Text("运行时长预设 [0x0D]", color = p.ink3, style = Mc02TextStyles.microLabel)
         Row(
             modifier = Modifier.fillMaxWidth(),
             horizontalArrangement = Arrangement.spacedBy(6.dp)
         ) {
             listOf(
-                2 to "2s 吊架",
-                4 to "4s 吊架",
-                6 to "6s 地面",
-                8 to "8s 地面"
+                2 to "2s 吊架点动",
+                6 to "6s 短时起立",
+                8 to "8s 标准起立",
+                10 to "10s 长时起立"
             ).forEach { (sec, label) ->
                 SegmentedKeyChip(
                     label = label,
@@ -942,11 +1099,11 @@ private fun TimedRunPanel(
             }
         }
         HoldToConfirmKey(
-            text = "启动 ${selectedTimedSec}s 定时运行",
-            sublabel = "长按 1.2s · ${selectedTimedSec * 1000}ms · 0x0D",
+            text = "启动 ${activeProfile.code.uppercase()} ${activeProfile.shortLabel} (${selectedTimedSec}s)",
+            sublabel = "静置 ≥2s 后长按 1.2s · ${selectedTimedSec * 1000}ms · 0x0D",
             durationMs = 1200,
-            fillColor = if (isTethered) p.knockout else p.amber,
-            fillInkColor = if (isTethered) p.onKnockout else Color.Black,
+            fillColor = if (isShortBench) p.knockout else p.spot,
+            fillInkColor = if (isShortBench) p.onKnockout else p.spotInk,
             onConfirm = { onStartTimedRun(selectedTimedSec * 1000) },
             modifier = Modifier.fillMaxWidth()
         )
@@ -973,10 +1130,10 @@ private fun BenchOverrideAccordion(
         index = 3,
         title = "高危台架覆盖",
         tag = "BENCH 0x0F // 0x0A",
-        subtitle = "仅限吊架台架排障；修改会清除车端 P2 安全档位护栏。"
+        subtitle = "仅限吊架台架排障；修改会清除当前安全档位护栏。"
     ) {
         AccordionToggleHeader(
-            title = "高危台架覆盖 · 会清除 P2 护栏",
+            title = "高危台架覆盖 · 会清除当前档位护栏",
             expanded = expanded,
             trailing = "BENCH ONLY",
             borderColor = if (expanded) p.amber else null,
@@ -985,7 +1142,7 @@ private fun BenchOverrideAccordion(
         if (expanded) {
             InterlockStrip(
                 title = "0x0A 台架缩放会重置车端为 custom",
-                detail = "在 289eb3a 固件上，0x0F 会保留当前安全档位上限；0x0A 修改力矩增益后将重置档位为 custom 并使 0x17 P2 预检失效，仅限吊架台架排障，恢复请点击 P2 [0x18] 或重启。"
+                detail = "0x0F 会保留当前安全档位上限；0x0A 修改力矩增益后将重置档位为 custom，仅限吊架台架排障，恢复请重新下发 P0..P5 [0x18] 或重启。"
             )
             if (t.isArmed) {
                 Text(
@@ -1001,7 +1158,7 @@ private fun BenchOverrideAccordion(
                 horizontalArrangement = Arrangement.spacedBy(6.dp)
             ) {
                 SegmentedKeyChip(
-                    label = "RL 一体 (P2)",
+                    label = "RL 一体 (P0/P2–P4)",
                     selected = activeMode == StandupMode.RL_UNIFIED_HEADLESS,
                     onClick = {
                         if (activeMode != StandupMode.RL_UNIFIED_HEADLESS) {
@@ -1280,31 +1437,56 @@ private fun HipAndCanDiagnosticsPanel(
             )
         }
 
-        // Compact read-only 0x1F hip compensation status (verifies RF {180,115,370,2800} without USB CLI)
+        // Live 0x1F hip compensation query + disarmed per-hip editor (Run 18+ RF={180,130,240,3000}, UI hard cap <= 30.0 Nm)
+        var selectedCompHip by rememberSaveable { mutableIntStateOf(2) } // Default RF (idx=2)
+        var editHipCompExpanded by rememberSaveable { mutableStateOf(false) }
+        val activeCompEntry = state.hipCompEntries[selectedCompHip] ?: HipCompEntry.defaultFor(selectedCompHip)
+        var compKp by remember(selectedCompHip) { mutableFloatStateOf(activeCompEntry.kpScalePct.toFloat()) }
+        var compFf by remember(selectedCompHip) { mutableFloatStateOf(activeCompEntry.ffScalePct.toFloat()) }
+        var compCoulNm by remember(selectedCompHip) { mutableFloatStateOf(activeCompEntry.coulombCNm / 100f) }
+        var compMaxNm by remember(selectedCompHip) {
+            mutableFloatStateOf((activeCompEntry.maxTauCNm.coerceAtMost(BridgeProtocol.HIP_COMP_MAX_TAU_UI_CAP_CNM)) / 100f)
+        }
+        LaunchedEffect(activeCompEntry) {
+            compKp = activeCompEntry.kpScalePct.toFloat()
+            compFf = activeCompEntry.ffScalePct.toFloat()
+            compCoulNm = activeCompEntry.coulombCNm / 100f
+            compMaxNm = (activeCompEntry.maxTauCNm.coerceAtMost(BridgeProtocol.HIP_COMP_MAX_TAU_UI_CAP_CNM)) / 100f
+        }
+
         Column(
             modifier = Modifier
                 .fillMaxWidth()
                 .background(p.surfaceRaised)
                 .border(hairline, p.matrixLine)
                 .padding(horizontal = 10.dp, vertical = 8.dp),
-            verticalArrangement = Arrangement.spacedBy(6.dp)
+            verticalArrangement = Arrangement.spacedBy(8.dp)
         ) {
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.SpaceBetween,
                 verticalAlignment = Alignment.CenterVertically
             ) {
-                Text("四髋补偿只读查询 [0x1F]", color = p.ink2, style = Mc02TextStyles.microLabel)
-                SecondaryKey(
-                    text = "读取 0x1F",
-                    enabled = state.isDisarmedForFloorZero,
-                    onClick = viewModel::queryAllHipComp,
-                    minHeight = 32.dp
-                )
+                Text("四髋补偿查询与调参 [0x1F]", color = p.ink2, style = Mc02TextStyles.microLabel)
+                Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                    SecondaryKey(
+                        text = "读取 0x1F",
+                        enabled = state.linkConnected,
+                        onClick = viewModel::queryAllHipComp,
+                        minHeight = 32.dp
+                    )
+                    SecondaryKey(
+                        text = if (editHipCompExpanded) "收起" else "调参",
+                        accent = p.spot,
+                        enabled = state.linkConnected,
+                        onClick = { editHipCompExpanded = !editHipCompExpanded },
+                        minHeight = 32.dp
+                    )
+                }
             }
             if (state.hipCompReadouts.isEmpty()) {
                 Text(
-                    text = "Wave 2 默认：RF={180%, 115%, 3.70Nm, 28.0Nm} · LF/LR/RR={100%, 100%, 0, 18.0Nm}",
+                    text = "Run 18 默认：RF={180%, 130%, 2.40Nm, 30.0Nm} · LF/LR/RR={100%, 100%, 0, 18.0Nm}",
                     color = p.ink3,
                     style = Mc02TextStyles.codeTag
                 )
@@ -1314,10 +1496,94 @@ private fun HipAndCanDiagnosticsPanel(
                     val line = state.hipCompReadouts[i] ?: "待应答"
                     Text(
                         text = "$label · $line",
-                        color = if (i == 2) p.amberInk else p.ink,
+                        color = if (i == 2) p.spotText else p.ink,
                         style = Mc02TextStyles.codeTag
                     )
                 }
+            }
+            if (editHipCompExpanded) {
+                HorizontalDivider(thickness = hairline, color = p.matrixLine)
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    listOf(0 to "LF", 1 to "LR", 2 to "RF", 3 to "RR").forEach { (idx, lbl) ->
+                        SegmentedKeyChip(
+                            label = lbl,
+                            selected = selectedCompHip == idx,
+                            onClick = { selectedCompHip = idx },
+                            minHeight = 34.dp,
+                            modifier = Modifier.weight(1f)
+                        )
+                    }
+                }
+                TeleopLimitStrip(
+                    paramCode = "KP_PCT",
+                    label = "比例刚度缩放",
+                    rangeTag = "50 —— 300 %",
+                    formattedValue = "${compKp.roundToInt()} %",
+                    value = compKp,
+                    appliedValue = activeCompEntry.kpScalePct.toFloat(),
+                    range = 50f..300f,
+                    scaleLabels = listOf("50", "100", "180", "240", "300"),
+                    labelColor = p.ink,
+                    faderAccent = p.spot,
+                    onChange = { compKp = it }
+                )
+                TeleopLimitStrip(
+                    paramCode = "FF_PCT",
+                    label = "前馈缩放",
+                    rangeTag = "50 —— 300 %",
+                    formattedValue = "${compFf.roundToInt()} %",
+                    value = compFf,
+                    appliedValue = activeCompEntry.ffScalePct.toFloat(),
+                    range = 50f..300f,
+                    scaleLabels = listOf("50", "100", "130", "200", "300"),
+                    labelColor = p.ink,
+                    faderAccent = p.spot,
+                    onChange = { compFf = it }
+                )
+                TeleopLimitStrip(
+                    paramCode = "COULOMB",
+                    label = "库仑静摩擦补偿",
+                    rangeTag = "0.00 —— 6.00 Nm",
+                    formattedValue = "%.2f Nm".format(Locale.ROOT, compCoulNm),
+                    value = compCoulNm,
+                    appliedValue = activeCompEntry.coulombCNm / 100f,
+                    range = 0f..6.0f,
+                    scaleLabels = listOf("0", "1.5", "2.4", "4.0", "6.0"),
+                    labelColor = p.ink,
+                    faderAccent = p.spot,
+                    onChange = { compCoulNm = it }
+                )
+                TeleopLimitStrip(
+                    paramCode = "MAX_TAU",
+                    label = "单髋输出硬上限 (UI ≤30.0 Nm)",
+                    rangeTag = "0.0 —— 30.0 Nm",
+                    formattedValue = "%.1f Nm".format(Locale.ROOT, compMaxNm),
+                    value = compMaxNm,
+                    appliedValue = (activeCompEntry.maxTauCNm.coerceAtMost(BridgeProtocol.HIP_COMP_MAX_TAU_UI_CAP_CNM)) / 100f,
+                    range = 0f..30.0f,
+                    scaleLabels = listOf("0", "10", "18", "24", "30"),
+                    labelColor = p.ink,
+                    faderAccent = p.amber,
+                    onChange = { compMaxNm = it }
+                )
+                PrimaryKey(
+                    text = "下发 ${BridgeProtocol.HIP_NAMES[selectedCompHip].substringBefore(' ')} 补偿 [0x1F · 失能限定]",
+                    ledColor = p.spot,
+                    enabled = state.isDisarmedForFloorZero,
+                    onClick = {
+                        viewModel.applyHipComp(
+                            hipIndex = selectedCompHip,
+                            kpScalePct = compKp.roundToInt(),
+                            ffScalePct = compFf.roundToInt(),
+                            coulombCNm = (compCoulNm * 100f).roundToInt(),
+                            maxTauCNm = (compMaxNm * 100f).roundToInt().coerceAtMost(BridgeProtocol.HIP_COMP_MAX_TAU_UI_CAP_CNM)
+                        )
+                    },
+                    modifier = Modifier.fillMaxWidth()
+                )
             }
         }
 

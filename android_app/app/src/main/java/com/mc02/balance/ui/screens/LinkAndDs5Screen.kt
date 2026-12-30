@@ -1650,13 +1650,17 @@ private fun CompactCalibrationShortcutRow(
 ) {
     val p = Mc02Theme.palette
     val profile = state.selectedGroundProfile
-    val poseEval = remember(profile, state.linkConnected, state.hasFreshTelemetry, state.telemetry, state.preCrouchCfg.enabledOverride) {
+    val poseEval = remember(
+        profile, state.linkConnected, state.hasFreshTelemetry, state.telemetry,
+        state.preCrouchCfg.enabledOverride, state.liveProfileLimits[profile.index]
+    ) {
         classifyStage0Pose(
             profile = profile,
             linkConnected = state.linkConnected,
             fresh = state.hasFreshTelemetry,
             t = state.telemetry,
-            stage0EnabledOverride = state.preCrouchCfg.enabledOverride
+            stage0EnabledOverride = state.preCrouchCfg.enabledOverride,
+            liveLimits = state.liveProfileLimits[profile.index]
         )
     }
     val (chipFill, chipInk) = when (poseEval.poseClass) {

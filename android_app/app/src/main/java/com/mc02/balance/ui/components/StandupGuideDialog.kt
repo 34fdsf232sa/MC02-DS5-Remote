@@ -55,10 +55,12 @@ import com.mc02.balance.ui.theme.Mc02Theme
 import com.mc02.balance.viewmodel.BalanceUiState
 import com.mc02.balance.viewmodel.BalanceViewModel
 import com.mc02.balance.viewmodel.GuideCalTab
+import com.mc02.balance.viewmodel.LiveProfileLimits
 import com.mc02.balance.viewmodel.NavUiState
 import com.mc02.balance.viewmodel.Stage0PoseClass
 import com.mc02.balance.viewmodel.Stage0PoseEvaluation
 import com.mc02.balance.viewmodel.evaluateProfileLaunchReadiness
+import com.mc02.balance.viewmodel.resolveEffectiveProfileLimits
 import kotlinx.coroutines.delay
 import java.util.Locale
 
@@ -124,13 +126,15 @@ fun StandupGuideDialog(
         state.leftLegPose.valid &&
         state.rightLegPose.valid
 
-    val readiness = remember(profile, state.linkConnected, state.hasFreshTelemetry, t, state.preCrouchCfg.enabledOverride) {
+    val liveLimits = state.liveProfileLimits[profile.index]
+    val readiness = remember(profile, state.linkConnected, state.hasFreshTelemetry, t, state.preCrouchCfg.enabledOverride, liveLimits) {
         evaluateProfileLaunchReadiness(
             profile = profile,
             linkConnected = state.linkConnected,
             fresh = state.hasFreshTelemetry,
             t = t,
-            stage0EnabledOverride = state.preCrouchCfg.enabledOverride
+            stage0EnabledOverride = state.preCrouchCfg.enabledOverride,
+            liveLimits = liveLimits
         )
     }
 
@@ -429,6 +433,7 @@ fun StandupGuideDialog(
                         ProfileSelectorMatrix(
                             selected = profile,
                             confirmedIdx = state.confirmedProfileIdx,
+                            liveLimits = liveLimits,
                             enabled = !state.linkConnected || state.isDisarmedForFloorZero,
                             onSelect = { viewModel.setSafeProfile(it.index) }
                         )
@@ -583,14 +588,20 @@ fun StandupGuideDialog(
                                     fontWeight = FontWeight.Bold
                                 )
                             )
+                            val eff = readiness.effectiveLimits
                             Text(
                                 text = if (stage0Effective) {
-                                    "当前 ${profile.code.uppercase()} ${profile.shortLabel}（${profile.routeShortLabel} · H%.1f/W%.2f Nm · 平地自动进蹲 |q|<1.30 / 差角>-1.28 / ≤35°）。长按 1.2s 直接下发，由车端作最终护栏核验。".format(
-                                        Locale.ROOT, profile.hipCapNm, profile.wheelCapNm
+                                    "当前 ${profile.fullTitle}（${profile.routeShortLabel} · H%.1f/W%.2f Nm · 交接/运行 %.0f°/%.0f°%s · 平地自动进蹲 |q|<1.30 / 差角>-1.28 / ≤35°）。上力前请静置 ≥2s，长按 1.2s 直接下发。".format(
+                                        Locale.ROOT,
+                                        eff.hipCapNm,
+                                        eff.wheelCapNm,
+                                        eff.startTiltDeg,
+                                        eff.runTiltDeg,
+                                        if (eff.syncedFromFirmware) "·实测同步" else ""
                                     )
                                 } else {
-                                    "当前 ${profile.code.uppercase()} ${profile.shortLabel}（Stage-0 关闭 · 严格限位 |q|<0.80 / 差角>-1.16 / ≤%.0f°）。长按 1.2s 直接下发。".format(
-                                        Locale.ROOT, profile.startTiltDeg
+                                    "当前 ${profile.fullTitle}（Stage-0 关闭 · 严格限位 |q|<0.80 / 差角>-1.16 / ≤%.0f°）。上力前请静置 ≥2s，长按 1.2s 直接下发。".format(
+                                        Locale.ROOT, eff.startTiltDeg
                                     )
                                 },
                                 color = p.ink2,
@@ -607,6 +618,7 @@ fun StandupGuideDialog(
                         ProfileSelectorMatrix(
                             selected = profile,
                             confirmedIdx = state.confirmedProfileIdx,
+                            liveLimits = liveLimits,
                             enabled = !state.linkConnected || state.isDisarmedForFloorZero,
                             onSelect = { viewModel.setSafeProfile(it.index) }
                         )
@@ -673,8 +685,8 @@ fun StandupGuideDialog(
 
                         Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
                             HoldToConfirmKey(
-                                text = "起身运行 ${runSec} 秒 · ${profile.code.uppercase()}",
-                                sublabel = "长按 1.2s · 0x0D · ${if (stage0Effective) "平地自动进蹲 -> RL" else "严格限位直起"}",
+                                text = "启动 ${profile.code.uppercase()} ${profile.shortLabel} (${runSec}s)",
+                                sublabel = "静置 ≥2s 后长按 1.2s · 0x0D · ${if (stage0Effective) "平地自动进蹲 -> RL" else "严格限位直起"}",
                                 durationMs = 1200,
                                 fillColor = p.spot,
                                 fillInkColor = p.spotInk,
@@ -684,8 +696,8 @@ fun StandupGuideDialog(
                             )
 
                             HoldToConfirmKey(
-                                text = "遥控解锁 · ${profile.code.uppercase()}",
-                                sublabel = "长按 1.2s · 0x0C · 解锁后按住 L1 激活",
+                                text = "遥控解锁 · ${profile.code.uppercase()} ${profile.shortLabel}",
+                                sublabel = "静置 ≥2s 后长按 1.2s · 0x0C · 解锁后按住 L1 激活",
                                 durationMs = 1200,
                                 fillColor = p.knockout,
                                 fillInkColor = p.onKnockout,
@@ -794,9 +806,11 @@ fun ProfileSelectorMatrix(
     confirmedIdx: Int?,
     enabled: Boolean,
     onSelect: (GroundSafeProfile) -> Unit,
+    liveLimits: LiveProfileLimits? = null,
     modifier: Modifier = Modifier
 ) {
     val p = Mc02Theme.palette
+    val eff = resolveEffectiveProfileLimits(selected, liveLimits)
     val rows = listOf(
         GroundSafeProfile.entries.subList(0, 3),
         GroundSafeProfile.entries.subList(3, 6)
@@ -831,30 +845,34 @@ fun ProfileSelectorMatrix(
                 }
             }
         }
+        val syncTag = if (eff.syncedFromFirmware) " · 车端实时 v${eff.configVersion ?: "--"}" else ""
         val capLine = if (selected.stage0Enabled) {
-            "%s · %s · H%.1f/W%.2f Nm · 平地 Stage-0 (|q|<1.30/差角>-1.28/≤35°) · 交接%.0f°/%.0f°".format(
+            "%s · %s · H%.1f/W%.2f Nm · 交接%.0f°/运行%.0f° · 超时%.1fs%s".format(
                 Locale.ROOT,
-                selected.nameTag,
+                selected.fullTitle,
                 selected.routeShortLabel,
-                selected.hipCapNm,
-                selected.wheelCapNm,
-                selected.startTiltDeg,
-                selected.runTiltDeg
+                eff.hipCapNm,
+                eff.wheelCapNm,
+                eff.startTiltDeg,
+                eff.runTiltDeg,
+                selected.timeoutSec,
+                syncTag
             )
         } else {
-            "%s · %s · %d%% · H%.1f/W%.1f Nm · 无 Stage-0 (|q|<0.80/差角>-1.16/≤%.0f°)".format(
+            "%s · %s · %d%% · H%.1f/W%.1f Nm · 无 Stage-0 (|q|<0.80/≤%.0f°)%s".format(
                 Locale.ROOT,
-                selected.nameTag,
+                selected.fullTitle,
                 selected.routeShortLabel,
                 selected.torqueScalePct,
-                selected.hipCapNm,
-                selected.wheelCapNm,
-                selected.startTiltDeg
+                eff.hipCapNm,
+                eff.wheelCapNm,
+                eff.startTiltDeg,
+                syncTag
             )
         }
         Text(
             text = capLine,
-            color = p.ink3,
+            color = if (eff.syncedFromFirmware) p.spotText else p.ink3,
             style = Mc02TextStyles.codeTag
         )
     }

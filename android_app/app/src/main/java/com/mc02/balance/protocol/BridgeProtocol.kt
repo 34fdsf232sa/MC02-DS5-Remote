@@ -84,8 +84,10 @@ object BridgeProtocol {
     const val ACT_STAND_PREFLIGHT = 0x17
     const val STAND_PREFLIGHT_V1_P2 = 0x5102
     const val ACT_SET_SAFE_PROFILE = 0x18
+    const val SAFE_PROFILE_QUERY_ACTIVE = 0xFF
     const val ACT_SET_BUZZER_CFG = 0x19
     const val ACT_SET_PRECROUCH_CFG = 0x1A
+    const val ACT_SET_WHEEL_TUNE_CFG = 0x1B
     const val ACT_BENCH_SWEEP = 0x1E
     const val ACT_SET_HIP_COMP = 0x1F
 
@@ -94,25 +96,58 @@ object BridgeProtocol {
     const val BUZZER_OP_MUTE = 2
     const val BUZZER_OP_TEST = 3
 
-    // 0x1A Stage-0 Auto-PreCrouch runtime options
+    // 0x1A Stage-0 Auto-PreCrouch runtime options (Run 18+ defaults)
     const val PRECROUCH_OP_QUERY = 0
     const val PRECROUCH_OP_DISABLE = 1
     const val PRECROUCH_OP_ENABLE = 2
     const val PRECROUCH_RAMP_MS_MIN = 500
     const val PRECROUCH_RAMP_MS_MAX = 2500
-    const val PRECROUCH_RAMP_MS_DEFAULT = 1000
+    const val PRECROUCH_RAMP_MS_DEFAULT = 1200
     const val PRECROUCH_MAX_TAU_CNM_MIN = 600
     const val PRECROUCH_MAX_TAU_CNM_MAX = 1800
-    const val PRECROUCH_MAX_TAU_CNM_DEFAULT = 1200
+    const val PRECROUCH_MAX_TAU_CNM_DEFAULT = 1400
     const val PRECROUCH_FF_PCT_MIN = 0
     const val PRECROUCH_FF_PCT_MAX = 100
-    const val PRECROUCH_FF_PCT_DEFAULT = 35
+    const val PRECROUCH_FF_PCT_DEFAULT = 45
     const val PRECROUCH_TIMEOUT_MS_MIN = 1500
     const val PRECROUCH_TIMEOUT_MS_MAX = 4000
-    const val PRECROUCH_TIMEOUT_MS_DEFAULT = 2500
+    const val PRECROUCH_TIMEOUT_MS_DEFAULT = 3000
     const val PRECROUCH_UNSUPPORTED_FALLBACK = "固件默认随档位自动启用（P0/P2–P5 开启，P1 关闭）"
 
-    // Wave 2 Stage-0 flat-floor entry limits (proven in Run 1 20261229-124228; no rear prop required)
+    // 0x1B Live wheel / rock-damping tuning (Run 18+ / Run 19A exact MC02 clamps)
+    const val WHEEL_TUNE_OP_QUERY = 0
+    const val WHEEL_TUNE_OP_RESET = 1
+    const val WHEEL_TUNE_OP_APPLY = 2
+    const val WHEEL_TUNE_GAIN_MIN = 0
+    const val WHEEL_TUNE_GAIN_MAX = 50
+    const val WHEEL_TUNE_GAIN_DEFAULT = 15
+    const val WHEEL_TUNE_GAIN_UNCHANGED = -1
+    const val WHEEL_TUNE_DQW_MIN = 50
+    const val WHEEL_TUNE_DQW_MAX = 100
+    const val WHEEL_TUNE_DQW_DEFAULT = 100
+    const val WHEEL_TUNE_DQW_UNCHANGED = -1
+    const val WHEEL_TUNE_FIR_MIN = 50
+    const val WHEEL_TUNE_FIR_MAX = 100
+    const val WHEEL_TUNE_FIR_DEFAULT = 65
+    const val WHEEL_TUNE_FIR_UNCHANGED = -1
+    const val WHEEL_TUNE_PITCH_MIN_CDEG = -300
+    const val WHEEL_TUNE_PITCH_MAX_CDEG = 300
+    const val WHEEL_TUNE_PITCH_DEFAULT_CDEG = 50
+    const val WHEEL_TUNE_PITCH_UNCHANGED = -32768
+    const val WHEEL_TUNE_UNSUPPORTED_FALLBACK = "固件使用内置轮控参数（暂未启用 0x1B 在线调参）"
+
+    // 0x1F Hip compensation bounds & Run 18+ defaults (UI hard cap <= 3000 cNm = 30.0 Nm)
+    const val HIP_COMP_KP_MIN = 50
+    const val HIP_COMP_KP_MAX = 300
+    const val HIP_COMP_FF_MIN = 50
+    const val HIP_COMP_FF_MAX = 300
+    const val HIP_COMP_COULOMB_MIN_CNM = 0
+    const val HIP_COMP_COULOMB_MAX_CNM = 600
+    const val HIP_COMP_MAX_TAU_UI_CAP_CNM = 3000
+    val HIP_COMP_DEFAULT_RF = intArrayOf(180, 130, 240, 3000)
+    val HIP_COMP_DEFAULT_OTHER = intArrayOf(100, 100, 0, 1800)
+
+    // Wave 2 Stage-0 flat-floor entry limits (proven in Run 1 / Run 18; no rear prop required)
     const val STAGE0_ENTRY_MIN_UP_Z = 0.819f
     const val STAGE0_ENTRY_MAX_TILT_DEG = 35.0f
     const val STAGE0_ENTRY_MAX_ABS_HIP_RAD = 1.30f
@@ -127,16 +162,16 @@ object BridgeProtocol {
     // Recommended pre-launch battery threshold (Run 1 sagged 22.70 V -> 19.26 V at 295.5 W / 15.34 A)
     const val PRELAUNCH_RECOMMENDED_BATTERY_V = 23.0f
 
-    // Firmware & CAN bus isolation sync metadata (MC02-Infantry feat/rl-v6.3-deploy Wave 2)
-    const val FIRMWARE_SYNC_TAG = "v6.3 Wave 2 · Stage-0 · v3b best"
+    // Firmware & CAN bus isolation sync metadata (MC02-Infantry feat/rl-v6.3-deploy Run 18+)
+    const val FIRMWARE_SYNC_TAG = "v6.3 Wave 2 · Run 18+ · 自适应"
     const val BUS_FDCAN1_SUMMARY = "FDCAN1 · 4×Mi Hips (ID2..5 / 0x006)"
     const val BUS_FDCAN2_SUMMARY = "FDCAN2 · 2×M3508 (0x202/0x204) + M2006 ID5 (0x205/0x1FF)"
 
     val WAVE2_OPERATING_NOTICES: List<Pair<String, String>> = listOf(
-        "01 平地自动进蹲（Run 1 已实车验证）" to "P0/P2/P3/P4/P5 默认启用 Stage-0 自动进蹲姿：平地/小腿垂直姿无需垫尾、无需手扶折腿，满足 |q|<1.30 rad、前后髋差 (-1.28,+1.06) rad、倾角 ≤35° (up_z≥0.819) 即可直接起立，固件自动收拢至安全窗口后无缝交接 RL；请置于高摩擦防滑橡胶垫（μ≥0.8），切勿在光滑瓷砖起立。",
-        "02 电池电压与零位标定" to "起立前建议检查电池电压 ≥23.0 V（Run 1 实测 22.70 V 峰值 295.5 W / 15.34 A 下压降至 19.26 V）；0x14 小腿垂直标定已自动落盘 Flash Sector 7 掉电保留，换场地或姿态异常时执行 0x03 IMU 静置校准并核对方向符号。",
-        "03 档位递进与时长预设" to "首次上垫建议按 P0（零力矩自检）→ P2/P3（标准起立）→ P4（全功率）递进，可选 6s / 8s / 10s 定时运行；P5 为 LQR→RL 备选路线；P1 探针档（或通过 0x1A 关闭 Stage-0）保持严格 |q|<0.80 rad、髋差 (-1.16,+1.06) 与倾角 ≤15°。",
-        "04 RF 补偿与温升护栏" to "固件内置 RF 解耦补偿（180/115/370/2800）与 LF↔RF 双侧同步（MOS≥58°C 或转子≥68°C 停同步，MOS≥65°C 或转子≥75°C 硬停机）；连续测试留意温度，勿下压 LF 限幅，在线健康髋严禁发 0x15 清错。",
+        "01 平地自主起身（P4 主力 · Run 18 已 8s 全稳验证）" to "P0/P2–P5 默认启用 Stage-0 自动进蹲姿（平地/小腿垂直姿无需垫尾或手扶折腿，入口 |q|<1.30 rad、前后差 (-1.28,+1.06) rad、倾角 ≤35°）；P4/P5 交接与运行倾角门限为 40°/50°（连车自动同步车端实测值），请置于防滑橡胶垫（μ≥0.8），切勿在光滑瓷砖直接起立。",
+        "02 上力前静置 ≥2 秒与电压检查" to "每次上力/定时起立前请保持底盘静置 ≥2 秒，让失能态 Mahony（kp=1.50/ki=0.02）充分收敛陀螺零偏后再切入运行态；同时确认电池电压 ≥23.0 V（Run 1 峰值 295.5 W 下 22.70 V 压降至 19.26 V）；0x14 标定已自动落盘 Sector 7 Flash。",
+        "03 档位递进与时长预设" to "推荐递进：P0 零力干跑自检 (6s) → P2 保守低矩试站 (6s) / P3 标准平地起身 (8s) → P4 全力平地自主起身 (8s·主力)；P5 为 LQR->RL 备用起身 (8s)；P1 弱力通信探测无 Stage-0（保持严格 |q|<0.80 / (-1.16,+1.06) / ≤15°）。",
+        "04 四髋补偿 (0x1F) 与轮控调参 (0x1B)" to "Run 18 默认 RF 补偿 {180%, 130%, 2.40Nm, 30.0Nm}（App 失能可调，UI 硬上限 ≤30.0 Nm）及 0x1B 在线轮控抗晃调参，连车自动同步当前固件生效值；在线健康髋严禁发 0x15 清错。",
         "05 急停优先" to "任意阶段红色急停（0x01）或松开 L1 立即卸力；故障锁存后先卸力复位再启动。"
     )
 
@@ -350,6 +385,10 @@ object BridgeProtocol {
         return encodeAction(seq, ACT_SET_SAFE_PROFILE, profileIdx)
     }
 
+    /** Non-mutating read-only active profile query (0x18 arg_u8=0xFF, allowed anytime). */
+    fun encodeQueryActiveSafeProfile(seq: Int): ByteArray =
+        encodeAction(seq, ACT_SET_SAFE_PROFILE, SAFE_PROFILE_QUERY_ACTIVE)
+
     fun encodeBuzzerCfg(seq: Int, op: Int, toneId: Int = 0): ByteArray {
         require(op in BUZZER_OP_QUERY..BUZZER_OP_TEST) { "Buzzer op must be 0..3" }
         if (op == BUZZER_OP_TEST) {
@@ -411,6 +450,68 @@ object BridgeProtocol {
     fun encodeQueryHipComp(seq: Int, hipIndex: Int): ByteArray {
         require(hipIndex in 0..3) { "Hip index must be 0..3" }
         return encodeAction(seq, ACT_SET_HIP_COMP, hipIndex)
+    }
+
+    fun encodeSetHipComp(
+        seq: Int,
+        hipIndex: Int,
+        kpScalePct: Int,
+        ffScalePct: Int,
+        coulombCNm: Int,
+        maxTauCNm: Int
+    ): ByteArray {
+        require(hipIndex in 0..3) { "Hip index must be 0..3" }
+        require(kpScalePct in HIP_COMP_KP_MIN..HIP_COMP_KP_MAX) { "kp_scale_pct must be $HIP_COMP_KP_MIN..$HIP_COMP_KP_MAX" }
+        require(ffScalePct in HIP_COMP_FF_MIN..HIP_COMP_FF_MAX) { "ff_scale_pct must be $HIP_COMP_FF_MIN..$HIP_COMP_FF_MAX" }
+        require(coulombCNm in HIP_COMP_COULOMB_MIN_CNM..HIP_COMP_COULOMB_MAX_CNM) {
+            "coulomb_cNm must be $HIP_COMP_COULOMB_MIN_CNM..$HIP_COMP_COULOMB_MAX_CNM"
+        }
+        require(maxTauCNm in 0..HIP_COMP_MAX_TAU_UI_CAP_CNM) {
+            "max_tau_cNm UI hard cap is 0..$HIP_COMP_MAX_TAU_UI_CAP_CNM"
+        }
+        return encodeAppCommand(
+            seq = seq,
+            cmdId = ACT_SET_HIP_COMP,
+            argU8 = hipIndex,
+            argI16 = intArrayOf(kpScalePct, ffScalePct, coulombCNm, maxTauCNm),
+            argF32 = FloatArray(3)
+        )
+    }
+
+    fun encodeWheelTuneCfg(
+        seq: Int,
+        op: Int,
+        wheelGainPct: Int = 0,
+        dqwObsScalePct: Int = 0,
+        firAlphaPct: Int = 0,
+        pitchBiasCdeg: Int = 0
+    ): ByteArray {
+        require(op in WHEEL_TUNE_OP_QUERY..WHEEL_TUNE_OP_APPLY) { "Wheel tune op must be 0..2" }
+        if (op == WHEEL_TUNE_OP_QUERY || op == WHEEL_TUNE_OP_RESET) {
+            require(wheelGainPct == 0 && dqwObsScalePct == 0 && firAlphaPct == 0 && pitchBiasCdeg == 0) {
+                "Wheel tune arg_i16 must all be 0 for op=$op"
+            }
+        } else {
+            require(wheelGainPct == WHEEL_TUNE_GAIN_UNCHANGED || wheelGainPct in WHEEL_TUNE_GAIN_MIN..WHEEL_TUNE_GAIN_MAX) {
+                "wheel_gain_pct must be -1 or $WHEEL_TUNE_GAIN_MIN..$WHEEL_TUNE_GAIN_MAX"
+            }
+            require(dqwObsScalePct == WHEEL_TUNE_DQW_UNCHANGED || dqwObsScalePct == 0 || dqwObsScalePct in WHEEL_TUNE_DQW_MIN..WHEEL_TUNE_DQW_MAX) {
+                "dqw_obs_scale_pct must be -1, 0, or $WHEEL_TUNE_DQW_MIN..$WHEEL_TUNE_DQW_MAX"
+            }
+            require(firAlphaPct == WHEEL_TUNE_FIR_UNCHANGED || firAlphaPct in WHEEL_TUNE_FIR_MIN..WHEEL_TUNE_FIR_MAX) {
+                "fir_alpha_pct must be -1 or $WHEEL_TUNE_FIR_MIN..$WHEEL_TUNE_FIR_MAX"
+            }
+            require(pitchBiasCdeg == WHEEL_TUNE_PITCH_UNCHANGED || pitchBiasCdeg in WHEEL_TUNE_PITCH_MIN_CDEG..WHEEL_TUNE_PITCH_MAX_CDEG) {
+                "pitch_bias_cdeg must be -32768 or $WHEEL_TUNE_PITCH_MIN_CDEG..$WHEEL_TUNE_PITCH_MAX_CDEG"
+            }
+        }
+        return encodeAppCommand(
+            seq = seq,
+            cmdId = ACT_SET_WHEEL_TUNE_CFG,
+            argU8 = op,
+            argI16 = intArrayOf(wheelGainPct, dqwObsScalePct, firAlphaPct, pitchBiasCdeg),
+            argF32 = FloatArray(3)
+        )
     }
 
     fun formatPicoCapabilities(caps: Long): String {
@@ -605,6 +706,12 @@ object BridgeProtocol {
                 ACK_ERR_INVALID_ARG -> "Stage-0 参数越界（ramp 500..2500ms, tau 600..1800cNm, ff 0..100%, timeout 1500..4000ms）"
                 else -> ackStatusMessage(status, detailU32)
             }
+            ACT_SET_WHEEL_TUNE_CFG -> when (status) {
+                ACK_ERR_UNSUPPORTED -> WHEEL_TUNE_UNSUPPORTED_FALLBACK
+                ACK_ERR_ARMED -> "底盘未完全失能或忙，请先锁定后再修改 0x1B 轮控调参"
+                ACK_ERR_INVALID_ARG -> "0x1B 参数越界（gain 0..50%, dqw 50..100%, fir 50..100%, bias ±3.00°）"
+                else -> ackStatusMessage(status, detailU32)
+            }
             else -> ackStatusMessage(status, detailU32)
         }
         return when (cmdId) {
@@ -635,9 +742,9 @@ object BridgeProtocol {
                 val wheelNm = resultI16[3] / 100f
                 val startDeg = (reservedU32 and 0xFFFFL) / 100f
                 val runDeg = ((reservedU32 ushr 16) and 0xFFFFL) / 100f
-                val pCode = GroundSafeProfile.entries.getOrNull(idx)?.code ?: "p$idx"
-                "已切至 $pCode (mode=$modeId, cfg=v$detailU32) · H%.2f/W%.2fNm · %.2f°/%.2f°".format(
-                    java.util.Locale.ROOT, hipNm, wheelNm, startDeg, runDeg
+                val pCode = if (idx < 0) "custom" else (GroundSafeProfile.entries.getOrNull(idx)?.code ?: "p$idx")
+                "当前档位 %s (mode=%d, cfg=v%d) · H%.2f/W%.2fNm · %.1f°/%.1f°".format(
+                    java.util.Locale.ROOT, pCode.uppercase(), modeId, detailU32, hipNm, wheelNm, startDeg, runDeg
                 )
             } else {
                 "安全档位已更新 (cfg=v$detailU32)"
@@ -668,6 +775,24 @@ object BridgeProtocol {
                 )
             } else {
                 "Stage-0 配置已更新 (cfg=v$detailU32)"
+            }
+            ACT_SET_WHEEL_TUNE_CFG -> if (resultI16.size >= 4) {
+                val mod = (reservedU32 and 1L) != 0L
+                val gainPct = resultI16[0]
+                val dqwPct = resultI16[1]
+                val firPct = resultI16[2]
+                val biasDeg = resultI16[3] / 100f
+                "0x1B 轮控 (cfg=v%d%s) · gain=%d%% · dqw=%d%% · fir=%d%% · bias=%+.2f°".format(
+                    java.util.Locale.ROOT,
+                    detailU32,
+                    if (mod) "·已修改" else "·默认",
+                    gainPct,
+                    dqwPct,
+                    firPct,
+                    biasDeg
+                )
+            } else {
+                "0x1B 轮控调参已更新 (cfg=v$detailU32)"
             }
             ACT_PICO_GET_VERSION -> if (resultI16.size >= 4) {
                 val hashHex = detailU32.toString(16).uppercase().padStart(8, '0')
@@ -707,7 +832,7 @@ object BridgeProtocol {
         ACT_SET_TORQUE_SCALE -> "更新力矩安全总增益"
         ACT_SET_TELEOP_LIMITS -> "更新遥控速度/高度限幅"
         ACT_ARM_TELEOP -> "切换遥控解锁状态"
-        ACT_TIMED_RUN -> "吊架定时平衡试运行"
+        ACT_TIMED_RUN -> "定时平地起立运行 [0x0D]"
         ACT_RUN_BENCHMARK -> "Cortex-M7 推理基准测试"
         ACT_SET_STANDUP_MODE -> "切换起身模式 / 云台保持"
         ACT_TRIGGER_RECOVERY -> "触发 360° 倒地自扶正"
@@ -726,6 +851,7 @@ object BridgeProtocol {
         ACT_SET_SAFE_PROFILE -> "切换安全档位 [0x18]"
         ACT_SET_BUZZER_CFG -> "蜂鸣器故障提示音配置 [0x19]"
         ACT_SET_PRECROUCH_CFG -> "Stage-0 自动进蹲姿配置 [0x1A]"
+        ACT_SET_WHEEL_TUNE_CFG -> "轮控与抗晃在线调参 [0x1B]"
         ACT_BENCH_SWEEP -> "台架单髋扫频 [0x1E]"
         ACT_SET_HIP_COMP -> "四髋解耦补偿 [0x1F]"
         ACT_PICO_GET_VERSION -> "查询 Pico 2 W 版本 [0x25]"
@@ -1050,23 +1176,26 @@ enum class GroundSafeProfile(
     val code: String,
     val nameTag: String,
     val shortLabel: String,
+    val fullTitle: String,
     val standupMode: StandupMode,
     val torqueScalePct: Int,
     val durationMs: Int,
+    val timeoutSec: Float,
     val hipCapNm: Float,
     val wheelCapNm: Float,
     val startTiltDeg: Float,
     val runTiltDeg: Float,
     val startMinUpZ: Float,
+    val runMinUpZ: Float,
     val stage0Enabled: Boolean,
     val summary: String
 ) {
-    P0_DRY6(0, "p0", "dry6", "零矩", StandupMode.RL_UNIFIED_HEADLESS, 0, 6000, 0.0f, 0.0f, 15.0f, 30.0f, 0.966f, true, "6s 零力矩自检（输出恒 0）"),
-    P1_PROBE6(1, "p1", "probe6", "探针", StandupMode.RL_UNIFIED_HEADLESS, 35, 6000, 10.0f, 1.5f, 15.0f, 30.0f, 0.966f, false, "6s 35% 低增益探针（无 Stage-0）"),
-    P2_STAND6_SAFE(2, "p2", "stand6_safe", "安全", StandupMode.RL_UNIFIED_HEADLESS, 100, 6000, 12.5f, 3.0f, 20.0f, 36.9f, 0.940f, true, "6s 温和自起立（Stage-0 自动预蹲）"),
-    P3_STAND8_STD(3, "p3", "stand8_std", "标准", StandupMode.RL_UNIFIED_HEADLESS, 100, 8000, 15.5f, 3.8f, 25.0f, 40.0f, 0.906f, true, "8s 标准自起立（推荐上垫主力）"),
-    P4_STAND8_FULL(4, "p4", "stand8_full", "全功", StandupMode.RL_UNIFIED_HEADLESS, 100, 8000, 18.0f, 4.1633f, 30.0f, 45.0f, 0.866f, true, "8s 全额定力矩行走上限"),
-    P5_LQR8_SAFE(5, "p5", "lqr8_safe", "LQR", StandupMode.LQR_HEADLESS, 100, 8000, 15.0f, 3.5f, 20.0f, 40.0f, 0.940f, true, "8s LQR→RL 备选融合路线");
+    P0_DRY6(0, "p0", "dry6", "零力干跑", "P0 零力干跑自检 (6s)", StandupMode.RL_UNIFIED_HEADLESS, 0, 6000, 2.5f, 0.0f, 0.0f, 15.0f, 30.0f, 0.966f, 0.866f, true, "0.00x 零力干跑自检（输出恒 0，Stage-0 ON）"),
+    P1_PROBE6(1, "p1", "probe6", "弱力探测", "P1 弱力通信探测 (6s/无Stage-0)", StandupMode.RL_UNIFIED_HEADLESS, 35, 6000, 2.5f, 10.0f, 1.5f, 15.0f, 30.0f, 0.966f, 0.866f, false, "0.35x 弱力通信探测（无 Stage-0，严格 ≤15°）"),
+    P2_STAND6_SAFE(2, "p2", "stand6_safe", "保守试站", "P2 保守低矩试站 (6s)", StandupMode.RL_UNIFIED_HEADLESS, 100, 6000, 3.0f, 12.5f, 3.0f, 20.0f, 36.9f, 0.940f, 0.800f, true, "1.00x 保守低矩试站（Stage-0 ON，20°/36.9°）"),
+    P3_STAND8_STD(3, "p3", "stand8_std", "标准起身", "P3 标准平地起身 (8s)", StandupMode.RL_UNIFIED_HEADLESS, 100, 8000, 3.5f, 15.5f, 3.8f, 25.0f, 40.0f, 0.906f, 0.766f, true, "1.00x 标准平地起身（Stage-0 ON，25°/40°）"),
+    P4_STAND8_FULL(4, "p4", "stand8_full", "全力主力", "P4 全力平地自主起身 (8s·主力)", StandupMode.RL_UNIFIED_HEADLESS, 100, 8000, 4.0f, 18.0f, 4.1633f, 40.0f, 50.0f, 0.766f, 0.643f, true, "1.00x 全力平地自主起身（主力，40°/50°，Run 18 8s 全稳验证）"),
+    P5_LQR8_SAFE(5, "p5", "lqr8_safe", "LQR备用", "P5 LQR->RL 备用起身 (8s)", StandupMode.LQR_HEADLESS, 100, 8000, 4.0f, 15.0f, 3.5f, 40.0f, 50.0f, 0.766f, 0.643f, true, "1.00x LQR->RL 备用起身（Stage-0 ON，40°/50°）");
 
     val launchEntryMinUpZ: Float
         get() = if (stage0Enabled) BridgeProtocol.STAGE0_ENTRY_MIN_UP_Z else startMinUpZ

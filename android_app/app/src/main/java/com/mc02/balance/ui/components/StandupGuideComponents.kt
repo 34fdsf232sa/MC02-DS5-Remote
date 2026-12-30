@@ -104,16 +104,16 @@ private const val GUIDE_HIP_GAUGE_MAX_RAD = 0.60f
 
 private val FALLBACK_CLIP_METAS = listOf(
     GuideClipMeta(id = "calibrate", label = "垂直标定", badge = "CAL", durationMs = 0f),
-    GuideClipMeta(id = "manual", label = "手动摆放", badge = "MAN", durationMs = 0f),
-    GuideClipMeta(id = "stand", label = "仿真起身", badge = "SIM", durationMs = 0f),
-    GuideClipMeta(id = "stand_p5", label = "P5 交接", badge = "P5", durationMs = 0f)
+    GuideClipMeta(id = "manual", label = "蹲姿示意", badge = "POSE", durationMs = 0f),
+    GuideClipMeta(id = "stand", label = "RL 起身示意", badge = "RL", durationMs = 0f),
+    GuideClipMeta(id = "stand_p5", label = "P5 交接示意", badge = "P5", durationMs = 0f)
 )
 
 private fun clipDisplayLabel(clip: String): String = when (clip) {
     "calibrate" -> "垂直标定"
-    "manual" -> "手动摆放"
-    "stand_p5" -> "P5 交接"
-    else -> "仿真起身"
+    "manual" -> "蹲姿示意"
+    "stand_p5" -> "P5 交接示意"
+    else -> "RL 起身示意"
 }
 
 /**
