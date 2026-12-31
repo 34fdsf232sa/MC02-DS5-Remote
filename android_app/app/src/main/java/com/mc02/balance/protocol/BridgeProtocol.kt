@@ -157,6 +157,37 @@ object BridgeProtocol {
     const val TELEOP_ESTOP_LATCH_HINT =
         "紧急停机 [0x01] 会锁存车端急停标志 (floor_estop_) 并拦截 DS5 L1；解除后请先点「解除急停 [0x0C=0]」清除锁存，再重新进入遥控。"
 
+    // DS5 battery scale audit (Bluepad32 uni_hid_parser_ds5.c: ctl->battery = (status & 0x0F) * 25 + 1):
+    // raw=0 means disconnected/unavailable (never alert on 0); raw=1 is DualSense Level 0 (<10% empty);
+    // raw=26 is Level 1 (10%..19%); threshold 38 covers <=15% on 0..255 scale.
+    const val DS5_LOW_BATTERY_RAW_THRESHOLD = 38
+    const val DS5_BT_DROPPED_BANNER = "DS5 手柄蓝牙断连！底盘执行 0.8s 受控刹停后停机，请检查手柄电量与连接"
+    const val DS5_BT_DROPPED_MARKER = "DS5_BT_DROPPED"
+
+    fun isDs5LowBattery(ds5Online: Boolean, rawBattery: Int): Boolean =
+        ds5Online && rawBattery in 1..DS5_LOW_BATTERY_RAW_THRESHOLD
+
+    fun resolveEffectiveDs5BatteryRaw(telemetry: TelemetryFrame, bridge: BridgeStatusFrame): Int = when {
+        bridge.isBtConnected && bridge.ds5Battery > 0 -> bridge.ds5Battery
+        telemetry.isDs5Online && telemetry.ds5Battery > 0 -> telemetry.ds5Battery
+        else -> 0
+    }
+
+    fun formatDs5BatteryLabel(rawBattery: Int): String = when {
+        rawBattery <= 0 -> "--"
+        rawBattery == 1 -> "<10% (raw=1)"
+        else -> {
+            val pct = ((rawBattery.coerceIn(0, 255) * 100f) / 255f).roundToInt()
+            "$pct% (raw=$rawBattery)"
+        }
+    }
+
+    fun formatDs5LowBatteryBanner(rawBattery: Int): String =
+        "DS5 手柄电量极低 (${formatDs5BatteryLabel(rawBattery)})！请立即充电，避免行驶中蓝牙断连"
+
+    fun formatDs5LowBatteryArmHint(rawBattery: Int): String =
+        "⚠ DS5 手柄电量极低 (${formatDs5BatteryLabel(rawBattery)})！高速遥控极易蓝牙断连，强烈建议先充电再上力"
+
     // Xiaomi 9:1 planetary hip single-turn rotor wrap constants (1 rotor rev = 2*pi/9 rad = 40.0 deg = 698.1317 mrad)
     const val HIP_ROTOR_GEAR_RATIO = 9.0
     const val ONE_ROTOR_TURN_RAD = (2.0 * kotlin.math.PI / 9.0).toFloat()
@@ -222,8 +253,8 @@ object BridgeProtocol {
     // Recommended pre-launch battery threshold (Run 1 sagged 22.70 V -> 19.26 V at 295.5 W / 15.34 A)
     const val PRELAUNCH_RECOMMENDED_BATTERY_V = 23.0f
 
-    // Firmware & CAN bus isolation sync metadata (MC02-Infantry v4.1 continuous cruise)
-    const val FIRMWARE_SYNC_TAG = "v6.3 v4.1 · P4 · 零PID连续巡航"
+    // Firmware & CAN bus isolation sync metadata (MC02-Infantry v5 0.8s BT-drop controlled braking)
+    const val FIRMWARE_SYNC_TAG = "v6.3 v5 · P4 · 0.8s 断连刹停"
     const val BUS_FDCAN1_SUMMARY = "FDCAN1 · 4×Mi Hips (ID2..5 / 0x006)"
     const val BUS_FDCAN2_SUMMARY = "FDCAN2 · 2×M3508 (0x202/0x204) + M2006 ID5 (0x205/0x1FF)"
 
@@ -232,7 +263,8 @@ object BridgeProtocol {
         "02 上电未动车单髋跳圈（±40° / ±698 mrad 一键恢复）" to "小米 9:1 髋关节为单圈转子编码器，24V 重启后偶发边界跳圈（±2π/9 ≈ ±0.698 rad）导致超限；确认未动车且物理姿态左右对称时，直接使用界面 0x02→0x07 一键恢复并落盘 Sector 7 Flash，无需重新起立标定。",
         "03 上力前静置 ≥2 秒与电压检查" to "每次上力/遥控起立前请保持底盘静置 ≥2 秒，让失能态 Mahony（kp=1.50/ki=0.02）充分收敛陀螺零偏后再切入运行态；同时确认电池电压 ≥23.0 V（置于防滑橡胶垫 μ≥0.8，切勿在光滑瓷砖直接起立）。",
         "04 v4.1 限幅与参数默认（0x0B / 0x1B / 0x1F）" to "0x0B 推荐默认 vx=0.70 m/s、wz=1.20 rad/s、dz=0.05 m（安全硬上限 1.20 m/s / 2.50 rad/s / 0.05 m）；v4.1 默认 0x1B {gain=0%, dqw=100%, fir=100%, bias=0.00°}（连车自动同步实车值）；RF 补偿 UI 硬上限 ≤30.0 Nm，在线健康髋严禁发 0x15 清错。",
-        "05 急停锁存解除与历史故障放行" to "紧急停机（0x01）会立即卸力并锁存车端急停标志（拦截 DS5 L1），恢复前请点击「解除急停 [0x0C=0]」清除锁存后再进遥控；失能态仅残留历史超限 (fault=5)、起身超时 (fault=7) 或启动反馈缺失 (fault=13) 且实测传感器全绿时可直接进遥控（车端 0x0C=1 自动清零历史故障）。"
+        "05 急停锁存解除与历史故障放行" to "紧急停机（0x01）会立即卸力并锁存车端急停标志（拦截 DS5 L1），恢复前请点击「解除急停 [0x0C=0]」清除锁存后再进遥控；失能态仅残留历史超限 (fault=5)、起身超时 (fault=7) 或启动反馈缺失 (fault=13) 且实测传感器全绿时可直接进遥控（车端 0x0C=1 自动清零历史故障）。",
+        "06 DS5 电量监控与 0.8s 断连受控刹停" to "Pico 2 W 透传 Bluepad32 DualSense 真实电量 ((nibble×25)+1)：raw=0 代表离线/未知，raw=1 代表 Level 0 (<10% 严重亏电)；≤15% (raw 1..38) 时顶部常驻不可关闭红字警报。行驶中 (armed=1 或 rl_mode=2) 若手柄蓝牙 1→0 断连，立即弹出红字告警并写入 DS5_BT_DROPPED 日志与 CSV event_marker，底盘执行 0.8s 受控刹停。"
     )
 
     const val ZERO_FLOOR_OP_CHECK = 0

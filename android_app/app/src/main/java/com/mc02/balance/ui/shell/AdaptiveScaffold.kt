@@ -51,6 +51,7 @@ fun Mc02AdaptiveScaffold(
     onEmergencyStop: () -> Unit,
     onOpenVirtualPad: () -> Unit,
     onDismissAck: () -> Unit,
+    onDismissDs5DropAlert: () -> Unit = {},
     content: @Composable (Mc02WidthClass) -> Unit
 ) {
     val p = Mc02Theme.palette
@@ -83,6 +84,7 @@ fun Mc02AdaptiveScaffold(
                             state = topBarState,
                             onEmergencyStop = onEmergencyStop,
                             onDismissAck = onDismissAck,
+                            onDismissDs5DropAlert = onDismissDs5DropAlert,
                             onOpenVirtualPad = onOpenVirtualPad,
                             compact = false
                         )
@@ -118,6 +120,7 @@ fun Mc02AdaptiveScaffold(
                         state = topBarState,
                         onEmergencyStop = onEmergencyStop,
                         onDismissAck = onDismissAck,
+                        onDismissDs5DropAlert = onDismissDs5DropAlert,
                         onOpenVirtualPad = onOpenVirtualPad,
                         compact = true
                     )

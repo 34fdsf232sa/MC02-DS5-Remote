@@ -10,6 +10,7 @@ import com.mc02.balance.transport.LinkMode
 import com.mc02.balance.transport.TransportListener
 import com.mc02.balance.viewmodel.BalanceUiState
 import com.mc02.balance.viewmodel.DisplayThrottleGate
+import com.mc02.balance.viewmodel.Ds5LinkDropDetector
 import com.mc02.balance.viewmodel.GuideCalTab
 import com.mc02.balance.viewmodel.LiveProfileLimits
 import com.mc02.balance.viewmodel.NavUiState
@@ -905,5 +906,66 @@ class Wave2NavAndLaunchGateTest {
         assertTrue(
             estopBlocked.launchReadiness.items.any { it.detail.contains("解除急停 [0x0C=0]") }
         )
+    }
+
+    @Test
+    fun ds5LowBatteryAuditAndMidDriveDisconnectDetector() {
+        // 1. Audited Bluepad32 scale: raw=0 unavailable (never alert), raw=1 (<10% Level 0), raw=26 (Level 1), raw=38 (15%)
+        assertFalse(BridgeProtocol.isDs5LowBattery(ds5Online = false, rawBattery = 1))
+        assertFalse(BridgeProtocol.isDs5LowBattery(ds5Online = true, rawBattery = 0))
+        assertTrue(BridgeProtocol.isDs5LowBattery(ds5Online = true, rawBattery = 1))
+        assertTrue(BridgeProtocol.isDs5LowBattery(ds5Online = true, rawBattery = 26))
+        assertTrue(BridgeProtocol.isDs5LowBattery(ds5Online = true, rawBattery = 38))
+        assertFalse(BridgeProtocol.isDs5LowBattery(ds5Online = true, rawBattery = 39))
+        assertFalse(BridgeProtocol.isDs5LowBattery(ds5Online = true, rawBattery = 51))
+        assertFalse(BridgeProtocol.isDs5LowBattery(ds5Online = true, rawBattery = 251))
+
+        val label1 = BridgeProtocol.formatDs5BatteryLabel(1)
+        assertTrue(label1.contains("<10%") && label1.contains("raw=1"))
+        assertEquals("--", BridgeProtocol.formatDs5BatteryLabel(0))
+        assertTrue(BridgeProtocol.formatDs5LowBatteryBanner(1).contains("<10% (raw=1)"))
+
+        // 2. Teleop readiness attaches non-blocking low-battery warning hint only when online and raw in 1..38
+        val onlineBase = healthyTelemetry().let {
+            it.copy(
+                statusFlags = it.statusFlags or BridgeProtocol.TLM_STATUS_DS5_ONLINE,
+                ds5Battery = 1
+            )
+        }
+        val lowReadiness = evaluateTeleopOneTapReadiness(
+            GroundSafeProfile.P4_STAND8_FULL, true, true, onlineBase
+        )
+        assertTrue(lowReadiness.canEnterTeleop)
+        assertNotNull(lowReadiness.ds5LowBatteryPrompt)
+        assertTrue(lowReadiness.ds5LowBatteryPrompt!!.contains("<10% (raw=1)"))
+
+        val unavailReadiness = evaluateTeleopOneTapReadiness(
+            GroundSafeProfile.P4_STAND8_FULL, true, true, onlineBase.copy(ds5Battery = 0)
+        )
+        assertNull(unavailReadiness.ds5LowBatteryPrompt)
+
+        val healthyReadiness = evaluateTeleopOneTapReadiness(
+            GroundSafeProfile.P4_STAND8_FULL, true, true, onlineBase.copy(ds5Battery = 200)
+        )
+        assertNull(healthyReadiness.ds5LowBatteryPrompt)
+
+        // 3. Deduplicated mid-drive 1 -> 0 DS5 BT drop detector across 0x82 and 0x84
+        val detector = Ds5LinkDropDetector()
+        assertFalse(detector.observe(nowOnline = true, batteryRaw = 1, isArmed = true, rlMode = 2))
+        assertEquals(1, detector.lastBatteryRaw)
+        assertTrue(detector.observe(nowOnline = false, batteryRaw = 0, isArmed = true, rlMode = 2))
+        assertTrue(detector.alertActive)
+        // Second 0 frame (e.g., matching 0x84 or 0x82) must NOT emit duplicate alert
+        assertFalse(detector.observe(nowOnline = false, batteryRaw = 0, isArmed = true, rlMode = 2))
+
+        // Reset + rlMode==2 (even if armed flag cleared) still fires once
+        detector.dismissAlert()
+        assertFalse(detector.observe(nowOnline = true, batteryRaw = 26, isArmed = false, rlMode = 0))
+        assertTrue(detector.observe(nowOnline = false, batteryRaw = 0, isArmed = false, rlMode = 2))
+
+        // Disarmed idle 1 -> 0 must NOT trigger mid-drive alert
+        detector.reset()
+        assertFalse(detector.observe(nowOnline = true, batteryRaw = 200, isArmed = false, rlMode = 0))
+        assertFalse(detector.observe(nowOnline = false, batteryRaw = 0, isArmed = false, rlMode = 0))
     }
 }

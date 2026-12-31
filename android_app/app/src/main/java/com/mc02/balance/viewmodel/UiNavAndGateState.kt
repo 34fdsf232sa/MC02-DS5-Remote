@@ -241,25 +241,78 @@ data class SafetyTopBarUiState(
     val lastAckSuccess: Boolean = true,
     val lastAckTimestamp: String = "",
     val lastAckBanner: String = "",
-    val heartbeatPulseTick: Int = 0
+    val heartbeatPulseTick: Int = 0,
+    val ds5LowBattery: Boolean = false,
+    val ds5BatteryRaw: Int = 0,
+    val ds5BtDroppedAlert: Boolean = false
 )
 
-fun BalanceUiState.toTopBarUiState(heartbeatPulseTick: Int): SafetyTopBarUiState = SafetyTopBarUiState(
-    linkMode = linkMode,
-    linkConnected = linkConnected,
-    isTelemetryStale = isTelemetryStale,
-    telemetryHz = telemetryHz,
-    rlMode = telemetry.rlMode,
-    rlFault = telemetry.rlFault,
-    isArmed = telemetry.isArmed,
-    activeStandupPhase = activeStandupPhase,
-    activeProfileCode = selectedGroundProfile.code.uppercase(),
-    ackBannerVisible = ackBannerVisible,
-    lastAckSuccess = lastAckSuccess,
-    lastAckTimestamp = lastAckTimestamp,
-    lastAckBanner = lastAckBanner,
-    heartbeatPulseTick = heartbeatPulseTick
-)
+fun BalanceUiState.toTopBarUiState(heartbeatPulseTick: Int): SafetyTopBarUiState {
+    val ds5Online = hasFreshTelemetry && (telemetry.isDs5Online || bridgeStatus.isBtConnected)
+    val batRaw = if (hasFreshTelemetry) {
+        BridgeProtocol.resolveEffectiveDs5BatteryRaw(telemetry, bridgeStatus)
+    } else {
+        0
+    }
+    return SafetyTopBarUiState(
+        linkMode = linkMode,
+        linkConnected = linkConnected,
+        isTelemetryStale = isTelemetryStale,
+        telemetryHz = telemetryHz,
+        rlMode = telemetry.rlMode,
+        rlFault = telemetry.rlFault,
+        isArmed = telemetry.isArmed,
+        activeStandupPhase = activeStandupPhase,
+        activeProfileCode = selectedGroundProfile.code.uppercase(),
+        ackBannerVisible = ackBannerVisible,
+        lastAckSuccess = lastAckSuccess,
+        lastAckTimestamp = lastAckTimestamp,
+        lastAckBanner = lastAckBanner,
+        heartbeatPulseTick = heartbeatPulseTick,
+        ds5LowBattery = BridgeProtocol.isDs5LowBattery(ds5Online, batRaw),
+        ds5BatteryRaw = batRaw,
+        ds5BtDroppedAlert = ds5BtDroppedAlert
+    )
+}
+
+/**
+ * Pure, deduplicated mid-drive DS5 Bluetooth disconnect detector shared across 0x82 and 0x84 streams.
+ * Fires once per 1 -> 0 transition while armed == true or rlMode == 2.
+ */
+class Ds5LinkDropDetector {
+    var lastOnline: Boolean = false
+        private set
+    var alertActive: Boolean = false
+        private set
+    var lastBatteryRaw: Int = 0
+        private set
+
+    fun reset() {
+        lastOnline = false
+        alertActive = false
+        lastBatteryRaw = 0
+    }
+
+    fun dismissAlert() {
+        alertActive = false
+    }
+
+    fun observe(nowOnline: Boolean, batteryRaw: Int, isArmed: Boolean, rlMode: Int): Boolean {
+        if (nowOnline) {
+            lastOnline = true
+            if (batteryRaw > 0) lastBatteryRaw = batteryRaw
+            return false
+        }
+        if (lastOnline) {
+            lastOnline = false
+            if ((isArmed || rlMode == 2) && !alertActive) {
+                alertActive = true
+                return true
+            }
+        }
+        return false
+    }
+}
 
 /**
  * Deterministic ~8 Hz display throttle for broad UI screens.
@@ -341,7 +394,8 @@ data class TeleopOneTapReadiness(
     val ds5Prompt: String?,
     val historicalFaultHint: String?,
     val blockingReason: String?,
-    val launchReadiness: ProfileLaunchReadiness
+    val launchReadiness: ProfileLaunchReadiness,
+    val ds5LowBatteryPrompt: String? = null
 )
 
 /**
@@ -360,7 +414,8 @@ fun evaluateTeleopOneTapReadiness(
     bridgeBtConnected: Boolean = false,
     stage0EnabledOverride: Boolean? = null,
     liveLimits: LiveProfileLimits? = null,
-    wrapDetection: HipWrapDetection? = null
+    wrapDetection: HipWrapDetection? = null,
+    bridgeBatteryRaw: Int = 0
 ): TeleopOneTapReadiness {
     val launch = evaluateProfileLaunchReadiness(
         profile = profile,
@@ -374,6 +429,16 @@ fun evaluateTeleopOneTapReadiness(
     val armed = online && t.isArmed
     val hwEnabled = online && t.isHwEnabled
     val ds5Online = online && (t.isDs5Online || bridgeBtConnected)
+    val effBatRaw = when {
+        bridgeBtConnected && bridgeBatteryRaw > 0 -> bridgeBatteryRaw
+        t.isDs5Online && t.ds5Battery > 0 -> t.ds5Battery
+        else -> 0
+    }
+    val ds5LowBatteryPrompt = if (online && BridgeProtocol.isDs5LowBattery(ds5Online, effBatRaw)) {
+        BridgeProtocol.formatDs5LowBatteryArmHint(effBatRaw)
+    } else {
+        null
+    }
     val liveBanner = when {
         !armed -> null
         hwEnabled -> BridgeProtocol.TELEOP_ACTIVE_BANNER
@@ -399,7 +464,8 @@ fun evaluateTeleopOneTapReadiness(
         ds5Prompt = ds5Prompt,
         historicalFaultHint = launch.historicalFaultHint,
         blockingReason = blockingReason,
-        launchReadiness = launch
+        launchReadiness = launch,
+        ds5LowBatteryPrompt = ds5LowBatteryPrompt
     )
 }
 

@@ -746,18 +746,31 @@ private fun Ds5HudPanel(
                             active = bs.isBtConnected
                         )
                     }
+                    val ds5LowBat = BridgeProtocol.isDs5LowBattery(bs.isBtConnected, bs.ds5Battery)
                     Row(
                         horizontalArrangement = Arrangement.spacedBy(6.dp),
                         verticalAlignment = Alignment.CenterVertically
                     ) {
                         StatusBlock(
-                            text = if (bs.isBtConnected) "BAT ${bs.batteryPercent}%" else "OFFLINE",
-                            fillColor = if (bs.isBtConnected) p.mint else p.amber,
-                            textColor = Color.Black
+                            text = when {
+                                !bs.isBtConnected -> "OFFLINE"
+                                ds5LowBat -> "LOW ${BridgeProtocol.formatDs5BatteryLabel(bs.ds5Battery)}"
+                                else -> "BAT ${bs.batteryPercent}%"
+                            },
+                            fillColor = when {
+                                !bs.isBtConnected -> p.amber
+                                ds5LowBat -> p.danger
+                                else -> p.mint
+                            },
+                            textColor = if (ds5LowBat) Color.White else Color.Black
                         )
                         Text(
-                            text = if (bs.isBtConnected) "BT 在线" else "未配对",
-                            color = p.ink2,
+                            text = when {
+                                !bs.isBtConnected -> "未配对"
+                                ds5LowBat -> "电量极低 · 请充电"
+                                else -> "BT 在线"
+                            },
+                            color = if (ds5LowBat) p.danger else p.ink2,
                             style = Mc02TextStyles.metricCompact
                         )
                     }

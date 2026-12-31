@@ -109,7 +109,8 @@ private fun Mc02CompanionApp(viewModel: BalanceViewModel, themeMode: Mc02ThemeMo
         onSelectTab = viewModel::selectTab,
         onEmergencyStop = viewModel::triggerEmergencyStop,
         onOpenVirtualPad = { viewModel.setVirtualPadOpen(true) },
-        onDismissAck = viewModel::dismissAckBanner
+        onDismissAck = viewModel::dismissAckBanner,
+        onDismissDs5DropAlert = viewModel::dismissDs5BtDropAlert
     ) {
         when (safeTab) {
             0 -> {

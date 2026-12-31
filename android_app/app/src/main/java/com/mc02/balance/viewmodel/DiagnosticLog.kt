@@ -104,6 +104,19 @@ class DiagnosticLog(dir: File) {
         recorder.addMarker(clean)
     }
 
+    @Synchronized fun recordDs5BtDropped(
+        source: String,
+        armed: Boolean,
+        rlMode: Int,
+        lastBatteryRaw: Int,
+        picoFlags: Int
+    ) {
+        if (closed) return
+        val line = "DS5_BT_DROPPED source=$source armed=${if (armed) 1 else 0} rl_mode=$rlMode last_bat=$lastBatteryRaw pico_flags=0x${picoFlags.toString(16).uppercase(Locale.US)}"
+        event(line)
+        recorder.addMarker(BridgeProtocol.DS5_BT_DROPPED_MARKER)
+    }
+
     fun setAutoRecord(enabled: Boolean) = recorder.setAutoRecord(enabled)
 
     fun setRecordSim(enabled: Boolean) = recorder.setRecordSim(enabled)

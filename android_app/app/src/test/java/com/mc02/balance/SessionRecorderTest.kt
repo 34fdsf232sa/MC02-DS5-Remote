@@ -469,4 +469,27 @@ class SessionRecorderTest {
             log.close()
         }
     }
+
+    @Test fun ds5BtDroppedWritesExplicitLogLineAndCsvEventMarker() {
+        val log = DiagnosticLog(tmp.root)
+        try {
+            log.connection("WIFI_UDP", true)
+            log.receive(TelemetryFrame(seq = 1, uptimeMs = 20L, statusFlags = BridgeProtocol.TLM_STATUS_ARMED or BridgeProtocol.TLM_STATUS_DS5_ONLINE, rlMode = 2, ds5Battery = 1))
+            log.recordDs5BtDropped(source = "0x84", armed = true, rlMode = 2, lastBatteryRaw = 1, picoFlags = 0x34)
+            log.receive(TelemetryFrame(seq = 2, uptimeMs = 40L, statusFlags = BridgeProtocol.TLM_STATUS_ARMED, rlMode = 2, ds5Battery = 0))
+            log.connection("WIFI_UDP", false)
+
+            val csvLines = export(log, true).readLines()
+            val cols = csvLines.first().split(',')
+            val markerIdx = cols.indexOf("event_marker")
+            assertTrue(markerIdx >= 0)
+            assertEquals("DS5_BT_DROPPED", csvLines[2].split(',')[markerIdx])
+
+            val rawLog = export(log, false).readText()
+            assertTrue(rawLog.contains("DS5_BT_DROPPED source=0x84 armed=1 rl_mode=2 last_bat=1 pico_flags=0x34"))
+            assertTrue(rawLog.contains("MARKER DS5_BT_DROPPED"))
+        } finally {
+            log.close()
+        }
+    }
 }

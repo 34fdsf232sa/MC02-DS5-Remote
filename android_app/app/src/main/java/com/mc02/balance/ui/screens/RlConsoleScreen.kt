@@ -179,7 +179,7 @@ fun RlConsoleScreen(
     }
     val teleopReadiness = remember(
         activeProfile, state.linkConnected, fresh, t, state.bridgeStatus.isBtConnected,
-        state.preCrouchCfg.enabledOverride, liveProfileLimits, wrapDetection
+        state.bridgeStatus.ds5Battery, state.preCrouchCfg.enabledOverride, liveProfileLimits, wrapDetection
     ) {
         evaluateTeleopOneTapReadiness(
             profile = activeProfile,
@@ -189,7 +189,8 @@ fun RlConsoleScreen(
             bridgeBtConnected = state.bridgeStatus.isBtConnected,
             stage0EnabledOverride = state.preCrouchCfg.enabledOverride,
             liveLimits = liveProfileLimits,
-            wrapDetection = wrapDetection
+            wrapDetection = wrapDetection,
+            bridgeBatteryRaw = state.bridgeStatus.ds5Battery
         )
     }
     val readiness = teleopReadiness.launchReadiness
@@ -260,6 +261,28 @@ fun RlConsoleScreen(
                         borderColor = if (!t.isArmed && !teleopReadiness.canEnterTeleop) p.matrixLine else null,
                         showDot = t.isArmed
                     )
+                }
+
+                if (state.ds5BtDroppedAlert) {
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .background(p.danger)
+                            .padding(horizontal = 12.dp, vertical = 9.dp),
+                        verticalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        Text(
+                            text = BridgeProtocol.DS5_BT_DROPPED_BANNER,
+                            color = Color.White,
+                            style = Mc02TextStyles.labelUi.copy(fontWeight = FontWeight.Bold)
+                        )
+                        SecondaryKey(
+                            text = "已知晓，关闭断连提醒",
+                            onClick = viewModel::dismissDs5BtDropAlert,
+                            minHeight = 34.dp,
+                            modifier = Modifier.fillMaxWidth()
+                        )
+                    }
                 }
 
                 if (t.isArmed) {
@@ -345,6 +368,23 @@ fun RlConsoleScreen(
                         }
                     }
 
+                    if (teleopReadiness.ds5LowBatteryPrompt != null) {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .background(p.surfaceRaised)
+                                .border(1.5.dp, p.danger)
+                                .padding(horizontal = 10.dp, vertical = 8.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Text(
+                                text = teleopReadiness.ds5LowBatteryPrompt,
+                                color = p.danger,
+                                style = Mc02TextStyles.codeTag.copy(fontWeight = FontWeight.Bold)
+                            )
+                        }
+                    }
+
                     PrimaryKey(
                         text = if (state.teleopEnterPending) "正在同步限幅并进入遥控..." else "一键进入遥控模式 [0x0C]",
                         ledColor = p.spot,
@@ -375,6 +415,28 @@ fun RlConsoleScreen(
                         color = if (state.teleopEnterIsError) p.danger else p.spotText,
                         style = Mc02TextStyles.codeTag
                     )
+                }
+
+                if (state.ds5BtDroppedAlert) {
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .background(p.danger)
+                            .padding(horizontal = 12.dp, vertical = 9.dp),
+                        verticalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        Text(
+                            text = BridgeProtocol.DS5_BT_DROPPED_BANNER,
+                            color = Color.White,
+                            style = Mc02TextStyles.labelUi.copy(fontWeight = FontWeight.Bold)
+                        )
+                        SecondaryKey(
+                            text = "已知晓，关闭断连提醒",
+                            onClick = viewModel::dismissDs5BtDropAlert,
+                            minHeight = 34.dp,
+                            modifier = Modifier.fillMaxWidth()
+                        )
+                    }
                 }
 
                 if (t.isArmed) {

@@ -734,7 +734,8 @@ fun StandupGuideDialog(
 
                         val teleopStep3 = remember(
                             profile, state.linkConnected, state.hasFreshTelemetry, t,
-                            state.bridgeStatus.isBtConnected, state.preCrouchCfg.enabledOverride, liveLimits, wrapDetection
+                            state.bridgeStatus.isBtConnected, state.bridgeStatus.ds5Battery,
+                            state.preCrouchCfg.enabledOverride, liveLimits, wrapDetection
                         ) {
                             evaluateTeleopOneTapReadiness(
                                 profile = profile,
@@ -744,7 +745,14 @@ fun StandupGuideDialog(
                                 bridgeBtConnected = state.bridgeStatus.isBtConnected,
                                 stage0EnabledOverride = state.preCrouchCfg.enabledOverride,
                                 liveLimits = liveLimits,
-                                wrapDetection = wrapDetection
+                                wrapDetection = wrapDetection,
+                                bridgeBatteryRaw = state.bridgeStatus.ds5Battery
+                            )
+                        }
+                        if (teleopStep3.ds5LowBatteryPrompt != null) {
+                            GuideAlertLine(
+                                message = teleopStep3.ds5LowBatteryPrompt,
+                                isError = true
                             )
                         }
                         if (teleopStep3.ds5Prompt != null) {

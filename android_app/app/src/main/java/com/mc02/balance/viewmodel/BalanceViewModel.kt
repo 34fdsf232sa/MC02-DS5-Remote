@@ -156,6 +156,7 @@ data class BalanceUiState(
     val teleopEnterMessage: String = "",
     val teleopEnterIsError: Boolean = false,
     val estopLatchedHint: Boolean = false,
+    val ds5BtDroppedAlert: Boolean = false,
     val selectedStandupMode: StandupMode = StandupMode.RL_UNIFIED_HEADLESS,
     val gimbalHoldEnabled: Boolean = true,
     val selectedChassisMode: ChassisMode = ChassisMode.FOLLOW,
@@ -245,6 +246,13 @@ class BalanceViewModel(application: Application) : AndroidViewModel(application)
     private var pendingTeleopEnterTxn: TeleopEnterTxnState? = null
     private var teleopEnterTimeout: Job? = null
     private var teleopRetryJob: Job? = null
+    private val ds5DropDetector = Ds5LinkDropDetector()
+
+    @Synchronized fun dismissDs5BtDropAlert() {
+        ds5DropDetector.dismissAlert()
+        _uiState.update { it.copy(ds5BtDroppedAlert = false) }
+        publishUiProjection(forceDisplay = true)
+    }
 
     private val displayThrottle = DisplayThrottleGate(125L)
     private var heartbeatPulseTick: Int = 0
@@ -608,10 +616,13 @@ class BalanceViewModel(application: Application) : AndroidViewModel(application)
             }
         }
         _uiState.update {
+            val clearDrop = state.telemetry.isDs5Online || state.bridgeStatus.isBtConnected
+            if (clearDrop) ds5DropDetector.dismissAlert()
             it.copy(
                 teleopMaxVx = safeVx,
                 teleopMaxWz = safeWz,
                 teleopMaxDz = safeDz,
+                ds5BtDroppedAlert = if (clearDrop) false else it.ds5BtDroppedAlert,
                 teleopEnterPending = true,
                 teleopEnterIsError = false,
                 teleopEnterMessage = "步骤 1/2：正在同步安全限幅 [0x0B] (VX %.2f / WZ %.2f / DZ %.2f)...".format(
@@ -816,13 +827,15 @@ class BalanceViewModel(application: Application) : AndroidViewModel(application)
         teleopRetryJob = null
         teleopEnterTimeout?.cancel()
         pendingTeleopEnterTxn = null
+        ds5DropDetector.reset()
         _uiState.update { it.copy(
             measuredZeroPending = false,
             measuredZeroSucceeded = if (it.measuredZeroPending) false else it.measuredZeroSucceeded,
             measuredZeroMessage = if (it.measuredZeroPending) "连接已变化，标定应答归属失效，写入结果未知" else it.measuredZeroMessage,
             imuCalPending = false,
             teleopEnterPending = false,
-            estopLatchedHint = false
+            estopLatchedHint = false,
+            ds5BtDroppedAlert = false
         ) }
         if (!connected && _uiState.value.linkConnected) {
             setVirtualPadOpen(false)
@@ -911,13 +924,31 @@ class BalanceViewModel(application: Application) : AndroidViewModel(application)
                 }
 
                 val prevSnap = _uiState.value
+                val dropped = ds5DropDetector.observe(
+                    nowOnline = frame.isDs5Online,
+                    batteryRaw = frame.ds5Battery,
+                    isArmed = frame.isArmed,
+                    rlMode = frame.rlMode
+                )
+                if (dropped) {
+                    diagnostics.recordDs5BtDropped(
+                        source = "0x82",
+                        armed = frame.isArmed,
+                        rlMode = frame.rlMode,
+                        lastBatteryRaw = ds5DropDetector.lastBatteryRaw,
+                        picoFlags = prevSnap.bridgeStatus.bridgeFlags
+                    )
+                }
                 val discreteChange = !prevSnap.linkConnected ||
                     prevSnap.isTelemetryStale ||
                     prevSnap.telemetry.isArmed != frame.isArmed ||
                     prevSnap.telemetry.isHwEnabled != frame.isHwEnabled ||
                     prevSnap.telemetry.rlMode != frame.rlMode ||
                     prevSnap.telemetry.rlFault != frame.rlFault ||
-                    prevSnap.telemetry.torqueScalePct != frame.torqueScalePct
+                    prevSnap.telemetry.torqueScalePct != frame.torqueScalePct ||
+                    prevSnap.telemetry.isDs5Online != frame.isDs5Online ||
+                    prevSnap.telemetry.ds5Battery != frame.ds5Battery ||
+                    dropped
 
                 _uiState.update { prev ->
                     val nextEstopLatched = when {
@@ -933,6 +964,7 @@ class BalanceViewModel(application: Application) : AndroidViewModel(application)
                         isTelemetryStale = false,
                         telemetry = frame,
                         estopLatchedHint = nextEstopLatched,
+                        ds5BtDroppedAlert = prev.ds5BtDroppedAlert || dropped,
                         floorZero = if (prev.floorZero.checkPassed &&
                             (frame.isArmed || frame.isHwEnabled || frame.isDs5Deadman)
                         ) FloorZeroState() else prev.floorZero,
@@ -1015,14 +1047,33 @@ class BalanceViewModel(application: Application) : AndroidViewModel(application)
             }
 
             is BridgeStatusFrame -> {
-                val prevBt = _uiState.value.bridgeStatus.isBtConnected
+                val snap = _uiState.value
+                val prevBt = snap.bridgeStatus.isBtConnected
+                val prevBat = snap.bridgeStatus.ds5Battery
+                val fresh = snap.hasFreshTelemetry
+                val dropped = ds5DropDetector.observe(
+                    nowOnline = frame.isBtConnected,
+                    batteryRaw = frame.ds5Battery,
+                    isArmed = fresh && snap.telemetry.isArmed,
+                    rlMode = if (fresh) snap.telemetry.rlMode else 0
+                )
+                if (dropped) {
+                    diagnostics.recordDs5BtDropped(
+                        source = "0x84",
+                        armed = snap.telemetry.isArmed,
+                        rlMode = snap.telemetry.rlMode,
+                        lastBatteryRaw = ds5DropDetector.lastBatteryRaw,
+                        picoFlags = frame.bridgeFlags
+                    )
+                }
                 _uiState.update { prev ->
                     prev.copy(
                         linkConnected = true,
-                        bridgeStatus = frame
+                        bridgeStatus = frame,
+                        ds5BtDroppedAlert = prev.ds5BtDroppedAlert || dropped
                     )
                 }
-                publishUiProjection(forceDisplay = prevBt != frame.isBtConnected)
+                publishUiProjection(forceDisplay = prevBt != frame.isBtConnected || prevBat != frame.ds5Battery || dropped)
             }
 
             is KeymapWirePayload -> {

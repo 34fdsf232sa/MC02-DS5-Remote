@@ -69,6 +69,7 @@ fun SafetyTopBar(
     onEmergencyStop: () -> Unit,
     onOpenVirtualPad: () -> Unit,
     onDismissAck: () -> Unit = {},
+    onDismissDs5DropAlert: () -> Unit = {},
     compact: Boolean = false
 ) {
     val p = Mc02Theme.palette
@@ -202,6 +203,23 @@ fun SafetyTopBar(
             isStale = state.isTelemetryStale
         )
 
+        if (state.ds5BtDroppedAlert) {
+            Ds5CriticalAlertStrip(
+                tag = "BT DROP",
+                message = BridgeProtocol.DS5_BT_DROPPED_BANNER,
+                onDismiss = onDismissDs5DropAlert
+            )
+        }
+
+        if (state.ds5LowBattery) {
+            // Non-dismissible red alert while DS5 is connected at critically low battery (<=15%, raw 1..38)
+            Ds5CriticalAlertStrip(
+                tag = "LOW BAT",
+                message = BridgeProtocol.formatDs5LowBatteryBanner(state.ds5BatteryRaw),
+                onDismiss = null
+            )
+        }
+
         if (state.rlFault != 0) {
             FaultStrip(
                 faultCode = state.rlFault,
@@ -303,6 +321,71 @@ fun EmergencyStopKey(
             maxLines = 1,
             softWrap = false
         )
+    }
+}
+
+@Composable
+private fun Ds5CriticalAlertStrip(
+    tag: String,
+    message: String,
+    onDismiss: (() -> Unit)?
+) {
+    val p = Mc02Theme.palette
+    val hairline = Mc02Dimens.hairlineDp()
+    val context = LocalContext.current
+    val view = LocalView.current
+    val haptics = LocalHapticFeedback.current
+    Column(modifier = Modifier.fillMaxWidth()) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .heightIn(min = 38.dp)
+                .background(p.danger)
+                .padding(start = 14.dp, end = if (onDismiss == null) 14.dp else 4.dp, top = 4.dp, bottom = 4.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
+            Box(
+                modifier = Modifier
+                    .size(6.dp)
+                    .background(Color.White)
+            )
+            Text(
+                text = tag,
+                color = Color.White,
+                style = Mc02TextStyles.metricCompact.copy(fontWeight = FontWeight.Black),
+                maxLines = 1,
+                softWrap = false
+            )
+            Text(
+                text = message,
+                color = Color.White,
+                style = Mc02TextStyles.bodyUi.copy(fontWeight = FontWeight.Bold, fontSize = 11.5.sp, lineHeight = 15.sp),
+                maxLines = 2,
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier.weight(1f)
+            )
+            if (onDismiss != null) {
+                Box(
+                    modifier = Modifier
+                        .size(40.dp, 34.dp)
+                        .clickable(role = Role.Button, onClick = {
+                            Mc02Haptics.tap(context, view, haptics)
+                            onDismiss()
+                        })
+                        .semantics { contentDescription = "关闭 DS5 断连告警" },
+                    contentAlignment = Alignment.Center
+                ) {
+                    Icon(
+                        imageVector = Icons.Filled.Close,
+                        contentDescription = "关闭 DS5 断连告警",
+                        tint = Color.White,
+                        modifier = Modifier.size(16.dp)
+                    )
+                }
+            }
+        }
+        HorizontalDivider(thickness = hairline, color = p.matrixLine)
     }
 }
 
