@@ -7,11 +7,12 @@ import base64
 import hashlib
 import json
 import mimetypes
+import re
 import struct
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Awaitable, Callable, Dict, Optional, Set, Tuple
-from urllib.parse import unquote
+from urllib.parse import quote, unquote
 
 _WS_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
 _MAX_HTTP_HEADER_BYTES = 65536
@@ -29,6 +30,23 @@ _MIME_OVERRIDES = {
     ".log": "text/plain; charset=utf-8",
     ".txt": "text/plain; charset=utf-8",
 }
+
+
+_ASCII_FALLBACK_RE = re.compile(r"[^A-Za-z0-9._-]+")
+_ASCII_UNDERSCORE_RE = re.compile(r"_+")
+
+
+def build_content_disposition(filename: str) -> str:
+    """Build pure-ASCII RFC 5987 Content-Disposition preserving UTF-8/Chinese filenames."""
+    p = Path(filename)
+    stem_ascii = _ASCII_FALLBACK_RE.sub("_", p.stem)
+    stem_ascii = _ASCII_UNDERSCORE_RE.sub("_", stem_ascii).strip("._")
+    if not stem_ascii:
+        stem_ascii = "recording"
+    ext_ascii = p.suffix.encode("ascii", errors="ignore").decode("ascii")
+    ascii_fallback = f"{stem_ascii}{ext_ascii}"
+    utf8_encoded = quote(filename, safe="!#$&+-.^_`|~")
+    return f'attachment; filename="{ascii_fallback}"; filename*=UTF-8\'\'{utf8_encoded}'
 
 
 def encode_ws_frame(payload: bytes, opcode: int = 0x1) -> bytes:
@@ -53,6 +71,7 @@ class HttpRequest:
     query: str
     headers: Dict[str, str]
     body: bytes
+    raw_path: str = ""
 
 
 @dataclass
@@ -280,7 +299,7 @@ class HttpWsServer:
                     pass
                 return
 
-        req = HttpRequest(method=method, path=path, query=query, headers=headers, body=body)
+        req = HttpRequest(method=method, path=path, query=query, headers=headers, body=body, raw_path=raw_path)
         resp = await self._route_http(req)
         await self._send_http_response(writer, resp, head_only=(method == "HEAD"))
 

@@ -8,17 +8,96 @@ import re
 import shutil
 import threading
 import time
+import unicodedata
 import uuid
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, Iterable, List, Optional, Tuple
 
 from .kinematics import ClosedChainLegPose
 from .protocol import AckFrame, BridgeStatusFrame, TelemetryExtFrame, TelemetryFrame
 
 LOW_STORAGE_BYTES = 200 * 1024 * 1024
 DEFAULT_SPLIT_BYTES = 100 * 1024 * 1024
+MAX_SESSION_NAME_LEN = 80
+_WINDOWS_RESERVED_NAMES = frozenset(
+    {"CON", "PRN", "AUX", "NUL", *(f"COM{i}" for i in range(1, 10)), *(f"LPT{i}" for i in range(1, 10))}
+)
+_CONTROL_CHARS_RE = re.compile(r"[\x00-\x1f\x7f-\x9f]")
+_ILLEGAL_FS_CHARS_RE = re.compile(r'[/\\:*?"<>|]')
+_TRAILING_EXT_RE = re.compile(r"\.(?:csv|log)$", re.IGNORECASE)
+_MULTI_UNDERSCORE_RE = re.compile(r"_+")
+_MULTI_SPACE_RE = re.compile(r"\s+")
+_SUBSTANTIVE_STRIP_RE = re.compile(r"[\s._]+")
+
+
+def sanitize_session_name(raw: Optional[str]) -> str:
+    """Sanitize a user-supplied session name while preserving Unicode/Chinese & spaces."""
+    if raw is None:
+        return ""
+    text = unicodedata.normalize("NFC", str(raw))
+    text = _CONTROL_CHARS_RE.sub("", text)
+    text = "".join(ch for ch in text if unicodedata.category(ch) != "Cf")
+    text = text.strip()
+    text = _TRAILING_EXT_RE.sub("", text, count=1)
+    text = _ILLEGAL_FS_CHARS_RE.sub("_", text)
+    text = _MULTI_UNDERSCORE_RE.sub("_", text)
+    text = _MULTI_SPACE_RE.sub(" ", text)
+    text = text.strip(" .")
+    if _SUBSTANTIVE_STRIP_RE.sub("", text) == "":
+        return ""
+    return text
+
+
+def is_valid_session_id(session_id: str) -> bool:
+    """Strict validation for an existing session stem without rewriting traversal input."""
+    if not isinstance(session_id, str) or not session_id:
+        return False
+    if len(session_id) > MAX_SESSION_NAME_LEN:
+        return False
+    if _CONTROL_CHARS_RE.search(session_id):
+        return False
+    if any(unicodedata.category(ch) == "Cf" for ch in session_id):
+        return False
+    if _ILLEGAL_FS_CHARS_RE.search(session_id):
+        return False
+    if session_id in (".", ".."):
+        return False
+    if session_id.strip(" .") != session_id:
+        return False
+    if _SUBSTANTIVE_STRIP_RE.sub("", session_id) == "":
+        return False
+    if session_id.lower() == "diagnostics":
+        return False
+    if session_id.split(".", 1)[0].upper() in _WINDOWS_RESERVED_NAMES:
+        return False
+    return True
+
+
+def validate_session_name(
+    raw: Optional[str],
+    existing_ids: Iterable[str],
+    current_id: Optional[str] = None,
+) -> Tuple[bool, str, str]:
+    """Validate and sanitize a candidate session name. Returns (ok, sanitized, error)."""
+    cleaned = sanitize_session_name(raw)
+    if not cleaned or cleaned in (".", ".."):
+        return False, "", "會話名稱不可為空或僅含非法字元"
+    if len(cleaned) > MAX_SESSION_NAME_LEN:
+        return False, cleaned, f"會話名稱過長，最多 {MAX_SESSION_NAME_LEN} 個字元"
+    if cleaned.lower() == "diagnostics":
+        return False, cleaned, "不可使用保留名稱 diagnostics"
+    stem_head = cleaned.split(".", 1)[0].upper()
+    if stem_head in _WINDOWS_RESERVED_NAMES:
+        return False, cleaned, f"不可使用系統保留名稱: {stem_head}"
+    folded = cleaned.casefold()
+    for existing in existing_ids:
+        if current_id is not None and existing == current_id:
+            continue
+        if existing.casefold() == folded:
+            return False, cleaned, f"會話名稱已存在: {cleaned}"
+    return True, cleaned, ""
 
 _TELEMETRY_COLS: Tuple[str, ...] = (
     "time_s", "roll_deg", "pitch_deg", "yaw_deg", "gyro_y_rads",
@@ -143,9 +222,7 @@ class _ActiveSession:
 
 
 class SessionRecorder:
-    """Streaming 134-column CSV + event log writer with O(1) memory footprint."""
-
-    _SAFE_ID_RE = re.compile(r"^[A-Za-z0-9._-]+$")
+    """Streaming 148-column CSV + event log writer with O(1) memory footprint."""
 
     def __init__(self, root_dir: Path) -> None:
         self.root_dir = Path(root_dir)
@@ -544,28 +621,56 @@ class SessionRecorder:
                 self.error = f"強制刷盤失敗: {exc}"
                 return False
 
+    def _resolve_under_root(self, session_id: str, ext: str) -> Optional[Path]:
+        if ext not in ("csv", "log") or not is_valid_session_id(session_id):
+            return None
+        root = self.recordings_dir.resolve()
+        target = (self.recordings_dir / f"{session_id}.{ext}").resolve()
+        try:
+            target.relative_to(root)
+        except ValueError:
+            return None
+        if target.parent != root:
+            return None
+        return target
+
+    def _existing_stems_locked(self) -> List[str]:
+        if not self.recordings_dir.is_dir():
+            return []
+        return sorted(
+            {p.stem for p in self.recordings_dir.glob("*.log")}
+            | {p.stem for p in self.recordings_dir.glob("*.csv")}
+        )
+
     def list_sessions(self) -> List[Dict[str, object]]:
         with self._lock:
             active = self._session
-            out: List[Dict[str, object]] = []
+            items: List[Dict[str, object]] = []
             if not self.recordings_dir.is_dir():
-                return out
-            stems = sorted(
-                {p.stem for p in self.recordings_dir.glob("*.log")}
-                | {p.stem for p in self.recordings_dir.glob("*.csv")},
-                reverse=True,
-            )
+                return items
+            stems = self._existing_stems_locked()
             for sid in stems:
                 log_p = self.recordings_dir / f"{sid}.log"
                 csv_p = self.recordings_dir / f"{sid}.csv"
                 has_log = log_p.is_file()
                 has_csv = csv_p.is_file()
+                mtime = 0.0
                 try:
-                    log_bytes = log_p.stat().st_size if has_log else 0
+                    if has_log:
+                        st_l = log_p.stat()
+                        log_bytes = st_l.st_size
+                        mtime = max(mtime, float(st_l.st_mtime))
+                    else:
+                        log_bytes = 0
                 except OSError:
                     log_bytes = 0
                 try:
-                    csv_bytes = csv_p.stat().st_size if has_csv else 0
+                    if has_csv:
+                        st_c = csv_p.stat()
+                        csv_bytes = st_c.st_size
+                        mtime = max(mtime, float(st_c.st_mtime))
+                    else:
+                        csv_bytes = 0
                 except OSError:
                     csv_bytes = 0
                 if active is not None and active.session_id == sid:
@@ -574,7 +679,7 @@ class SessionRecorder:
                     rows = self._count_csv_rows(sid, csv_p, csv_bytes)
                 else:
                     rows = 0
-                out.append(
+                items.append(
                     {
                         "id": sid,
                         "active": active is not None and active.session_id == sid,
@@ -585,33 +690,87 @@ class SessionRecorder:
                         "has_csv": has_csv,
                         "has_log": has_log,
                         "rows": rows,
+                        "mtime_ms": int(mtime * 1000),
+                        "_mtime": mtime,
                     }
                 )
-            return out
+            items.sort(key=lambda x: str(x["id"]), reverse=True)
+            items.sort(key=lambda x: (not bool(x["active"]), -float(x["_mtime"])))
+            for item in items:
+                item.pop("_mtime", None)
+            return items
 
     def get_session_path(self, session_id: str, kind: str) -> Optional[Path]:
-        if not self._SAFE_ID_RE.match(session_id) or kind not in ("csv", "log"):
-            return None
-        target = (self.recordings_dir / f"{session_id}.{kind}").resolve()
-        root = self.recordings_dir.resolve()
-        try:
-            target.relative_to(root)
-        except ValueError:
-            return None
-        if not target.is_file():
+        target = self._resolve_under_root(session_id, kind)
+        if target is None or not target.is_file():
             return None
         return target
 
+    def rename_session(self, old_id: str, raw_new_name: str) -> Tuple[bool, str, Optional[str]]:
+        """Atomically rename paired .log/.csv files while preserving row cache and mtimes."""
+        with self._lock:
+            if not is_valid_session_id(old_id):
+                return False, "無效的會話名稱", None
+            if self._session is not None and self._session.session_id == old_id:
+                return False, "請先停止錄製再重新命名此會話", None
+
+            existing_exts: List[Tuple[str, Path]] = []
+            for ext in ("log", "csv"):
+                old_p = self._resolve_under_root(old_id, ext)
+                if old_p is not None and old_p.is_file():
+                    existing_exts.append((ext, old_p))
+            if not existing_exts:
+                return False, "找不到指定會話", None
+
+            existing_ids = self._existing_stems_locked()
+            ok, new_id, err = validate_session_name(raw_new_name, existing_ids, current_id=old_id)
+            if not ok:
+                return False, err, None
+
+            if new_id == old_id:
+                self.notice = f"會話名稱未變更: {old_id}"
+                return True, self.notice, old_id
+
+            target_paths: Dict[str, Path] = {}
+            for ext in ("log", "csv"):
+                dst_p = self._resolve_under_root(new_id, ext)
+                if dst_p is None:
+                    return False, "無效的目標會話名稱", None
+                if new_id.casefold() != old_id.casefold() and dst_p.exists():
+                    return False, f"目標檔案已存在: {dst_p.name}", None
+                target_paths[ext] = dst_p
+
+            pairs_to_rename = [(old_p, target_paths[ext]) for ext, old_p in existing_exts]
+            renamed: List[Tuple[Path, Path]] = []
+            try:
+                for old_p, dst_p in pairs_to_rename:
+                    old_p.rename(dst_p)
+                    renamed.append((old_p, dst_p))
+            except OSError as exc:
+                for orig_p, moved_p in reversed(renamed):
+                    try:
+                        moved_p.rename(orig_p)
+                    except OSError:
+                        pass
+                return False, f"重新命名失敗: {exc}（已自動回滾）", None
+
+            cached = self._cached_rows.pop(old_id, None)
+            if cached is not None:
+                self._cached_rows[new_id] = cached
+            self.error = ""
+            self.notice = f"已重新命名: {old_id} → {new_id}"
+            return True, self.notice, new_id
+
     def delete_session(self, session_id: str) -> Tuple[bool, str]:
-        if not self._SAFE_ID_RE.match(session_id):
+        if not is_valid_session_id(session_id):
             return False, "無效的會話名稱"
         with self._lock:
             if self._session is not None and self._session.session_id == session_id:
                 return False, "請先停止錄製再刪除此會話"
             deleted = False
             for ext in ("csv", "log"):
-                p = self.recordings_dir / f"{session_id}.{ext}"
-                if p.is_file():
+                p = self._resolve_under_root(session_id, ext)
+                if p is not None and p.is_file():
                     try:
                         p.unlink()
                         deleted = True

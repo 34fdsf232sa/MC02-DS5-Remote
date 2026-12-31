@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-VERSION = "4.3.1"
+VERSION = "4.3.2"
 PROTOCOL_TAG = "MC02-V4 // 0xA55A // v6.3"
 
 __all__ = ["VERSION", "PROTOCOL_TAG"]
