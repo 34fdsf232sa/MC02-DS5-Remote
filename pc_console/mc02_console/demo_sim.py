@@ -70,6 +70,8 @@ class DemoSimulator:
         self.teleop_max_vx: float = proto.TELEOP_DEFAULT_VX_MPS
         self.teleop_max_wz: float = proto.TELEOP_DEFAULT_WZ_RAD_S
         self.teleop_max_dz: float = proto.TELEOP_DEFAULT_DZ_M
+        self.simulate_start_feedback_race_count: int = 0
+        self._pending_start_feedback_fails: int = 0
         self._cli_tx_buf: str = ""
         self._t0 = time.monotonic()
         self._seq = 0
@@ -631,6 +633,8 @@ class DemoSimulator:
             self.teleop_max_vx = vx
             self.teleop_max_wz = wz
             self.teleop_max_dz = dz
+            if self.simulate_start_feedback_race_count > 0:
+                self._pending_start_feedback_fails = self.simulate_start_feedback_race_count
             self._on_wire(
                 proto.encode_ack(
                     proto.AckFrame(
@@ -642,6 +646,19 @@ class DemoSimulator:
                 )
             )
         elif cmd_id == proto.ACT_ARM_TELEOP:
+            if arg_u8 != 0 and self._pending_start_feedback_fails > 0:
+                self._pending_start_feedback_fails -= 1
+                self._on_wire(
+                    proto.encode_ack(
+                        proto.AckFrame(
+                            seq,
+                            cmd_id,
+                            proto.ACK_ERR_NOT_STATIONARY,
+                            (proto.RL_FAULT_START_FEEDBACK, 0, 0, 0),
+                        )
+                    )
+                )
+                return
             self.armed = arg_u8 != 0
             if not self.armed:
                 self.timed_run_end_s = 0.0

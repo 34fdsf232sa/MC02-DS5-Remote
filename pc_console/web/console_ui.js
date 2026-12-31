@@ -130,7 +130,7 @@
     let badgeTone = "";
 
     const histFaultOk = Boolean(
-      tlm && (tlm.rl_fault === 5 || tlm.rl_fault === 7)
+      tlm && (tlm.rl_fault === 5 || tlm.rl_fault === 7 || tlm.rl_fault === 13)
       && isHistoricalFaultNonBlocking(
         tlm,
         classifyStage0Readiness(
@@ -1134,6 +1134,12 @@
       knownOffsetsMrad: st.lastHipOffsetsMrad,
     });
     const clampedLim = clampTeleopLimits(st.uiMaxVx, st.uiMaxWz, st.uiMaxDz);
+    const estopHint = Boolean(
+      !teleopRes.armed && (
+        st.status?.estop_latched_hint
+        || (!teleopRes.hw_enabled && Number(tlm.rl_fault || 0) === 16)
+      )
+    );
     const teleopHeroBody = `
       <div class="teleop-hero">
         <div class="between" style="flex-wrap:wrap;gap:6px">
@@ -1144,8 +1150,12 @@
           </div>
           <span class="badge ${batBadgeCls}">${esc(batBadgeTxt)}</span>
         </div>
+        <div id="teleop-estop-callout" class="estop-callout" ${estopHint ? "" : "hidden"}>檢測到急停鎖存 (floor_estop_)：0x01 急停會鎖存並阻擋 DS5 L1 起身，請先點擊右側「解除急停 [0x0C=0]」清除鎖存。</div>
         <div id="teleop-live-banner" class="teleop-banner${teleopRes.hw_enabled ? " active" : ""}" ${teleopRes.armed ? "" : "hidden"}>${esc(teleopRes.banner_text || TELEOP_BANNER_STANDBY_MSG)}</div>
-        <button id="teleop-cta-btn" type="button" data-act="${teleopRes.armed ? "teleop-exit" : "teleop-enter"}" class="${teleopRes.armed ? "danger" : "primary"} teleop-hero-btn">${teleopRes.armed ? "退出遥控 / 急停 [0x0C=0]" : "一键进入遥控模式 [0x0C]"}</button>
+        <div class="teleop-cta-row">
+          <button id="teleop-cta-btn" type="button" data-act="${teleopRes.armed ? "teleop-exit" : "teleop-enter"}" class="${teleopRes.armed ? "danger" : "primary"} teleop-hero-btn">${teleopRes.armed ? "退出遥控 / 急停 [0x0C=0]" : "一键进入遥控模式 [0x0C]"}</button>
+          <button id="teleop-clear-estop-btn" type="button" data-act="teleop-exit" class="teleop-clear-btn${estopHint ? " caution-btn" : ""}" ${teleopRes.armed ? "hidden" : ""}>解除急停 [0x0C=0]</button>
+        </div>
         <small id="teleop-readiness-line" class="${teleopRes.ready || teleopRes.armed ? "passText" : "warnText"}">${esc(teleopRes.armed ? "已解鎖無線遙控（無限時長），可使用 DS5 Single-Tap L1 起身/急停或點擊上方紅色按鈕退出。" : (teleopRes.ready ? (teleopRes.fault_notice || "就緒：點擊主按鈕將先下發 0x0B 安全限幅，收到 ACK 後立即下發 0x0C=1 進入無限時長遙控待命。") : `未就緒: ${teleopRes.blockers.join(" | ")}`))}</small>
         <div class="well mono v63-echo" id="teleop-echo">${esc(st.lastTeleopEcho || "尚未執行一鍵進入遙控 [0x0B → 0x0C]")}</div>
         <div class="teleop-divider stack" style="gap:6px">
@@ -1252,10 +1262,11 @@
         <div class="well mono v63-echo" id="v63-hc-echo">${esc(hcEchoTxt)}</div>
       </div>
       <div class="well notice-list stack" style="gap:4px">
-        <strong>v4.3.0 v4.1 無限時長 DS5 遙控須知</strong>
-        <small>• <strong>一鍵進入遙控模式 [0x0C]</strong>：點擊上方置頂主按鈕自動依序執行 <code>0x0B → ACK → 0x0C=1</code>。待命態輕點 DS5 <code>L1</code> 起身並鎖定使能，再點 <code>L1</code> 或按 <code>○</code> 0ms 急停；<code>ds5_online=0</code> 僅提示非阻塞提醒「请打开 DS5 手柄」。</small>
+        <strong>v4.3.1 v4.1 無限時長 DS5 遙控須知</strong>
+        <small>• <strong>一鍵進入遙控模式 [0x0C]</strong>：點擊上方置頂主按鈕自動依序執行 <code>0x0B → ACK → 0x0C=1</code>（新韌體零延遲）；遇舊韌體 <code>StartWindow</code> 重填 <code>fault=13</code> 時自動等待 <code>350 ms</code> 單次重試。待命態輕點 DS5 <code>L1</code> 起身並鎖定使能，再點 <code>L1</code> 或按 <code>○</code> 0ms 急停；<code>ds5_online=0</code> 僅提示非阻塞提醒「请打开 DS5 手柄」。</small>
+        <small>• <strong>0x01 急停鎖存解除 [0x0C=0]</strong>：觸發 <code>0x01</code> 急停後韌體會鎖存 <code>floor_estop_</code> 並阻擋 DS5 <code>L1</code> 起身，點擊「解除急停 [0x0C=0]」即可一鍵清除鎖存。</small>
         <small>• <strong>v4.1 安全限幅與輪控預設</strong>：<code>0x0B</code> 推薦預設 <code>0.70 / 1.20 / 0.05</code>（硬上限 <code>vx ≤ 1.20 m/s / wz ≤ 2.50 rad/s / dz ≤ 0.05 m</code>，L2/R2 主動升降預設開啟）；<code>0x1B</code> v4.1 預設為 <code>[0, 100, 100, 0]</code>。</small>
-        <small>• <strong>歷史鎖存 fault==5 / fault==7 非阻塞</strong>：失能且 <code>rl_mode=0</code>、全 6 電機與 IMU 在線、<code>||gyro|| ≤ 0.40 rad/s</code> 且即時姿態綠燈時，舊 <code>rl_fault=5</code>（超限）與 <code>rl_fault=7</code>（起身超時）不再阻塞進入遙控或起立。</small>
+        <small>• <strong>歷史鎖存 fault==5 / 7 / 13 非阻塞</strong>：失能且 <code>rl_mode=0</code>、全 6 電機與 IMU 在線、<code>||gyro|| ≤ 0.40 rad/s</code>、無 9:1 跳圈且即時姿態綠燈時，舊 <code>rl_fault=5</code>（超限）、<code>7</code>（起身超時）與 <code>13</code>（啟動反饋缺失）不再阻塞進入遙控；<code>rl_mode=3</code> 與 <code>1/2/3/8/16</code> 仍嚴格攔截。</small>
         <small>• <strong>9:1 上電單髖跳圈自動恢復 (0x02 → 0x07)</strong>：未動車斷電重上電後，若單髖邊界跳變 <code>±2π/9 rad (±698 mrad = ±40°)</code>，可在失能靜止態一鍵執行 <code>0x02 → 0x07</code> 寫入 Sector 7 Flash（零上力、免重標定）。</small>
         <small>• <strong>≥2s 靜止再上力 &amp; 電池檢查</strong>：上力前靜置至少 2 秒讓 Mahony 收斂陀螺零偏；建議靜置電壓 <strong>≥ 23.0 V</strong>（實測 Run 1 峰值 <code>295.5 W / 15.34 A</code> 壓降至 <code>19.26 V</code>）。</small>
       </div>
@@ -1570,6 +1581,7 @@
   const HIP_WRAP_SAFETY_CONFIRM_MSG = "仅在未动车/物理姿态与对侧对称时使用";
   const HISTORICAL_FAULT5_CLEARED_MSG = "上次锁存故障: 超限 (已修正，可直接进遥控)";
   const HISTORICAL_FAULT7_CLEARED_MSG = "上次锁存故障: 起身超时 (已就绪，可直接进遥控)";
+  const HISTORICAL_FAULT13_CLEARED_MSG = "上次锁存故障: 启动反馈缺失 (已就绪，可直接进遥控)";
   const TELEOP_DEFAULTS = { max_vx: 0.70, max_wz: 1.20, max_dz: 0.05 };
   const TELEOP_HARD_CAPS = { max_vx: 1.20, max_wz: 2.50, max_dz: 0.05 };
   const TELEOP_STATIONARY_GYRO_MAX_RAD_S = 0.40;
@@ -1593,6 +1605,7 @@
   function historicalFaultClearedMessage(rlFault) {
     if (Number(rlFault) === 5) return HISTORICAL_FAULT5_CLEARED_MSG;
     if (Number(rlFault) === 7) return HISTORICAL_FAULT7_CLEARED_MSG;
+    if (Number(rlFault) === 13) return HISTORICAL_FAULT13_CLEARED_MSG;
     return "";
   }
 
@@ -1766,7 +1779,7 @@
   function isHistoricalFaultNonBlocking(tlm, stage0Res) {
     if (!tlm || !stage0Res || !stage0Res.ready) return false;
     const f = Number(tlm.rl_fault || 0);
-    if (f !== 5 && f !== 7) return false;
+    if (f !== 5 && f !== 7 && f !== 13) return false;
     if (!Array.isArray(tlm.gyro_rad_s) || tlm.gyro_rad_s.length !== 3) return false;
     const g = tlm.gyro_rad_s.map(Number);
     if (!g.every(Number.isFinite)) return false;
@@ -1793,6 +1806,7 @@
     result.historicalFaultCode = 0;
     result.historicalFault5Cleared = false;
     result.historicalFault7Cleared = false;
+    result.historicalFault13Cleared = false;
     result.faultBlocked = false;
     result.faultNotice = "";
     if (!tlm || (Number(tlm.rl_fault || 0) === 0 && Number(tlm.rl_mode || 0) !== 3)) {
@@ -1804,6 +1818,7 @@
       result.historicalFaultCode = fCode;
       result.historicalFault5Cleared = fCode === 5;
       result.historicalFault7Cleared = fCode === 7;
+      result.historicalFault13Cleared = fCode === 13;
       result.faultNotice = historicalFaultClearedMessage(fCode);
       return result;
     }
@@ -1817,7 +1832,7 @@
       msg = `rl_mode=3 故障鎖態 (${tlm.rl_fault_name || `fault=${fCode}`})`;
       if (!axes.includes("fault")) axes.push("fault");
       viols.push(msg);
-    } else if (fCode !== 5 && fCode !== 7 && fCode !== 0) {
+    } else if (fCode !== 5 && fCode !== 7 && fCode !== 13 && fCode !== 0) {
       msg = `鎖存故障 ${tlm.rl_fault_name || `fault=${fCode}`} 不可自動放行`;
       if (!axes.includes("fault")) axes.push("fault");
       viols.push(msg);
@@ -1831,7 +1846,7 @@
       if (!axes.includes("gyro")) axes.push("gyro");
       viols.push(msg);
     } else {
-      msg = `上次鎖存故障: ${fCode === 7 ? "起身超时" : "超限"} (當前姿態尚未恢復綠燈)`;
+      msg = `上次鎖存故障: ${fCode === 13 ? "启动反馈缺失" : (fCode === 7 ? "起身超时" : "超限")} (當前姿態尚未恢復綠燈)`;
     }
     result.state = "blocked";
     result.stateNum = 3;
@@ -1980,6 +1995,7 @@
         historicalFaultCode: 0,
         historicalFault5Cleared: false,
         historicalFault7Cleared: false,
+        historicalFault13Cleared: false,
         faultBlocked: false,
         faultNotice: "",
       };
@@ -2114,6 +2130,7 @@
     HIP_WRAP_SAFETY_CONFIRM_MSG,
     HISTORICAL_FAULT5_CLEARED_MSG,
     HISTORICAL_FAULT7_CLEARED_MSG,
+    HISTORICAL_FAULT13_CLEARED_MSG,
     TELEOP_DEFAULTS,
     TELEOP_HARD_CAPS,
     TELEOP_STATIONARY_GYRO_MAX_RAD_S,

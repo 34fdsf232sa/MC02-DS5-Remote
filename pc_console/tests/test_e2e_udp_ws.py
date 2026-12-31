@@ -879,11 +879,11 @@ class E2eUdpWsTest(unittest.TestCase):
                     _, port = await app.start()
                     st, _, body = await _http_get("127.0.0.1", port, "/")
                     self.assertEqual(st, 200)
-                    self.assertIn(b"v4.3.0", body)
+                    self.assertIn(b"v4.3.1", body)
 
                     ws = await _MiniWsClient.connect("127.0.0.1", port)
                     init_msg = await ws.recv_json()
-                    self.assertEqual(init_msg["status"]["version"], "4.3.0")
+                    self.assertEqual(init_msg["status"]["version"], "4.3.1")
                     self.assertEqual(init_msg["stage0_specs"]["launch_duration_presets_s"], [6, 8, 10])
                     self.assertEqual(init_msg["stage0_specs"]["hip_q_limit_rad"], 1.30)
 
@@ -1420,7 +1420,7 @@ class E2eUdpWsTest(unittest.TestCase):
                     _, port = await app.start()
                     ws = await _MiniWsClient.connect("127.0.0.1", port)
                     init_msg = await ws.recv_json()
-                    self.assertEqual(init_msg["status"]["version"], "4.3.0")
+                    self.assertEqual(init_msg["status"]["version"], "4.3.1")
                     self.assertEqual(init_msg["teleop_specs"]["hard_caps"]["max_vx"], 1.20)
                     self.assertEqual(init_msg["teleop_specs"]["hard_caps"]["max_wz"], 2.50)
 
@@ -1491,6 +1491,222 @@ class E2eUdpWsTest(unittest.TestCase):
                     self.assertEqual(len(csv_lines), 46)  # header + 45 rows
                     self.assertEqual(len(csv_lines[0].split(",")), 148)
                     app.recorder.stop()
+
+                    await ws.close()
+                finally:
+                    pico_task.cancel()
+                    try:
+                        await pico_task
+                    except asyncio.CancelledError:
+                        pass
+                    pico_sock.close()
+                    await app.stop()
+
+        asyncio.run(_run())
+
+    def test_v431_start_feedback_retry_estop_latch_and_demo_e2e(self):
+        from mc02_console.demo_sim import DemoSimulator
+
+        # 1. DemoSimulator StartWindow refill race hook (0x0B arms fault=13 on first 0x0C(1))
+        sim_frames = []
+        sim = DemoSimulator(on_wire_bytes=lambda b: sim_frames.extend(proto.StreamFrameParser().feed(b)))
+        sim.simulate_start_feedback_race_count = 1
+        sim.handle_upstream(proto.encode_set_teleop_limits(seq=1, max_vx=0.70, max_wz=1.20, max_dz=0.05)[0])
+        self.assertEqual(sim_frames[-1].status, proto.ACK_OK)
+        sim.handle_upstream(proto.encode_app_command(2, proto.ACT_ARM_TELEOP, 1, (0, 0, 0, 0), (0.0, 0.0, 0.0)))
+        self.assertEqual(sim_frames[-1].status, proto.ACK_ERR_NOT_STATIONARY)
+        self.assertEqual(sim_frames[-1].result_i16[0], proto.RL_FAULT_START_FEEDBACK)
+        self.assertTrue(proto.is_teleop_start_feedback_retryable(sim_frames[-1]))
+        sim.handle_upstream(proto.encode_app_command(3, proto.ACT_ARM_TELEOP, 1, (0, 0, 0, 0), (0.0, 0.0, 0.0)))
+        self.assertEqual(sim_frames[-1].status, proto.ACK_OK)
+        self.assertEqual(sim_frames[-1].result_i16[0], 1)
+
+        # 2. Mock MCU UDP/WS E2E covering 350ms retry (status=4 & 3), 1-retry cap, 0-delay OK, E-Stop abort & latch
+        async def _run():
+            pico_sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+            pico_sock.bind(("127.0.0.1", 0))
+            pico_sock.setblocking(False)
+            pico_port = pico_sock.getsockname()[1]
+
+            loop = asyncio.get_running_loop()
+            wire_cmds = []
+            scenario = {"fails_left": 0, "fail_status": proto.ACK_ERR_NOT_STATIONARY, "return_estop_on_arm": False}
+
+            async def mock_mcu():
+                while True:
+                    data, addr = await sock_recvfrom_compat(loop, pico_sock, 1024)
+                    if len(data) < 3 or data[0] != proto.SOF0 or data[1] != proto.SOF1:
+                        continue
+                    mtype = data[2]
+                    if mtype == proto.MSG_APP_HELLO:
+                        tlm = proto.encode_telemetry(
+                            proto.TelemetryFrame(
+                                seq=1,
+                                rl_mode=0,
+                                rl_fault=13,  # historical latched fault=13
+                                status_flags=(
+                                    proto.TLM_STATUS_IMU_ONLINE
+                                    | proto.TLM_STATUS_HIPS_ONLINE
+                                    | proto.TLM_STATUS_WHEELS_ONLINE
+                                    | proto.TLM_STATUS_DS5_ONLINE
+                                ),
+                                motor_online_mask=0x3F,
+                                q_hip_rad=(0.40, 0.20, 0.40, 0.20),
+                                p_hip_raw_rad=tuple(
+                                    proto.PRESET_HIP_OFFSETS_RAD[i] + proto.HIP_SIGNS[i] * (0.40 if i % 2 == 0 else 0.20)
+                                    for i in range(4)
+                                ),
+                                gyro_rad_s=(0.01, 0.0, 0.0),
+                                up_in_body=(0.0, 0.0, 0.98),
+                                loop_hz=500,
+                            )
+                        )
+                        pico_sock.sendto(tlm, addr)
+                    elif mtype == proto.MSG_APP_CMD_UP:
+                        cmd = proto.decode_app_command(data)
+                        cid, u8, seq = cmd["cmd_id"], cmd["arg_u8"], cmd["seq"]
+                        wire_cmds.append((cid, u8))
+                        if cid == proto.ACT_SET_TELEOP_LIMITS:
+                            ack = proto.AckFrame(seq, cid, proto.ACK_OK)
+                        elif cid == proto.ACT_ARM_TELEOP and u8 == 1:
+                            if scenario["return_estop_on_arm"]:
+                                ack = proto.AckFrame(seq, cid, proto.ACK_ERR_NOT_STATIONARY, (16, 0, 0, 0))
+                            elif scenario["fails_left"] > 0:
+                                scenario["fails_left"] -= 1
+                                ack = proto.AckFrame(seq, cid, scenario["fail_status"], (13, 0, 0, 0))
+                            else:
+                                ack = proto.AckFrame(seq, cid, proto.ACK_OK, (1, 0, 0, 0))
+                        elif cid == proto.ACT_ARM_TELEOP and u8 == 0:
+                            ack = proto.AckFrame(seq, cid, proto.ACK_OK, (0, 0, 0, 0))
+                        else:
+                            ack = proto.AckFrame(seq, cid, proto.ACK_OK)
+                        pico_sock.sendto(proto.encode_ack(ack), addr)
+
+            pico_task = asyncio.create_task(mock_mcu())
+            with tempfile.TemporaryDirectory() as tmp:
+                app = Mc02ConsoleApp(
+                    web_dir=PC_CONSOLE_DIR / "web",
+                    assets_dir=None,
+                    data_dir=Path(tmp),
+                    bind_host="127.0.0.1",
+                    http_port=0,
+                    initial_mode="udp",
+                    pico_host="127.0.0.1",
+                    pico_port=pico_port,
+                    auto_sync_on_connect=False,
+                )
+                try:
+                    _, port = await app.start()
+                    ws = await _MiniWsClient.connect("127.0.0.1", port)
+                    init_msg = await ws.recv_json()
+                    self.assertEqual(init_msg["status"]["version"], "4.3.1")
+                    self.assertFalse(init_msg["status"]["estop_latched_hint"])
+
+                    deadline = asyncio.get_running_loop().time() + 2.0
+                    while asyncio.get_running_loop().time() < deadline and app.last_tlm is None:
+                        await asyncio.sleep(0.02)
+
+                    # (a) status=4 fault=13 -> waits ~350 ms and retries ONCE -> succeeds
+                    wire_cmds.clear()
+                    scenario["fails_left"] = 1
+                    scenario["fail_status"] = proto.ACK_ERR_NOT_STATIONARY
+                    t0 = asyncio.get_running_loop().time()
+                    res_a = await app.enter_teleop_mode()
+                    dt_a = asyncio.get_running_loop().time() - t0
+                    self.assertTrue(res_a["ok"])
+                    self.assertTrue(res_a["retried"])
+                    self.assertGreaterEqual(dt_a, 0.28)
+                    self.assertEqual(wire_cmds, [(0x0B, 0), (0x0C, 1), (0x0C, 1)])
+
+                    # (b) status=3 (ACK_ERR_INVALID_ARG) fault=13 -> retries ONCE -> succeeds
+                    wire_cmds.clear()
+                    scenario["fails_left"] = 1
+                    scenario["fail_status"] = proto.ACK_ERR_INVALID_ARG
+                    res_b = await app.enter_teleop_mode()
+                    self.assertTrue(res_b["ok"])
+                    self.assertTrue(res_b["retried"])
+                    self.assertEqual(wire_cmds, [(0x0B, 0), (0x0C, 1), (0x0C, 1)])
+
+                    # (c) persistent fault=13 -> stops after 1 retry (no loop)
+                    wire_cmds.clear()
+                    scenario["fails_left"] = 5
+                    scenario["fail_status"] = proto.ACK_ERR_NOT_STATIONARY
+                    res_c = await app.enter_teleop_mode(start_feedback_retry_delay_s=0.05)
+                    self.assertFalse(res_c["ok"])
+                    self.assertTrue(res_c["retried"])
+                    self.assertEqual(res_c["stage"], "0x0C_rejected")
+                    self.assertEqual(wire_cmds, [(0x0B, 0), (0x0C, 1), (0x0C, 1)])
+
+                    # (d) normal 0x0C(1) OK -> 0 retry delay
+                    wire_cmds.clear()
+                    scenario["fails_left"] = 0
+                    t0 = asyncio.get_running_loop().time()
+                    res_d = await app.enter_teleop_mode()
+                    dt_d = asyncio.get_running_loop().time() - t0
+                    self.assertTrue(res_d["ok"])
+                    self.assertFalse(res_d["retried"])
+                    self.assertLess(dt_d, 0.20)
+                    self.assertEqual(wire_cmds, [(0x0B, 0), (0x0C, 1)])
+
+                    # (e) estop_latched_hint lifecycle: 0x01 -> True, 0x0C=0 OK -> False, ACK fault=16 -> True, hw_enabled -> False
+                    await app.trigger_estop()
+                    self.assertTrue(app.estop_latched_hint)
+                    ex_res = await app.exit_teleop_mode()
+                    self.assertTrue(ex_res["ok"])
+                    self.assertFalse(app.estop_latched_hint)
+
+                    scenario["return_estop_on_arm"] = True
+                    res_es = await app.enter_teleop_mode()
+                    self.assertFalse(res_es["ok"])
+                    self.assertTrue(app.estop_latched_hint)
+                    scenario["return_estop_on_arm"] = False
+
+                    tlm_hw = proto.TelemetryFrame(
+                        seq=99,
+                        rl_mode=2,
+                        rl_fault=0,
+                        status_flags=proto.TLM_STATUS_ARMED | proto.TLM_STATUS_HW_ENABLED | proto.TLM_STATUS_IMU_ONLINE,
+                        motor_online_mask=0x3F,
+                    )
+                    app._on_rx_bytes(proto.encode_telemetry(tlm_hw))
+                    self.assertFalse(app.estop_latched_hint)
+
+                    # Restore disarmed green telemetry for abort check
+                    tlm_ok = proto.TelemetryFrame(
+                        seq=100,
+                        rl_mode=0,
+                        rl_fault=13,
+                        status_flags=(
+                            proto.TLM_STATUS_IMU_ONLINE
+                            | proto.TLM_STATUS_HIPS_ONLINE
+                            | proto.TLM_STATUS_WHEELS_ONLINE
+                            | proto.TLM_STATUS_DS5_ONLINE
+                        ),
+                        motor_online_mask=0x3F,
+                        q_hip_rad=(0.40, 0.20, 0.40, 0.20),
+                        p_hip_raw_rad=tuple(
+                            proto.PRESET_HIP_OFFSETS_RAD[i] + proto.HIP_SIGNS[i] * (0.40 if i % 2 == 0 else 0.20)
+                            for i in range(4)
+                        ),
+                        gyro_rad_s=(0.01, 0.0, 0.0),
+                        up_in_body=(0.0, 0.0, 0.98),
+                    )
+                    app._on_rx_bytes(proto.encode_telemetry(tlm_ok))
+
+                    # (f) E-Stop during 350 ms retry wait aborts cleanly without sending retry 0x0C(1)
+                    wire_cmds.clear()
+                    scenario["fails_left"] = 1
+                    scenario["fail_status"] = proto.ACK_ERR_NOT_STATIONARY
+                    enter_task = asyncio.create_task(app.enter_teleop_mode(start_feedback_retry_delay_s=0.35))
+                    await asyncio.sleep(0.10)
+                    await app.trigger_estop()
+                    res_aborted = await enter_task
+                    self.assertFalse(res_aborted["ok"])
+                    self.assertFalse(res_aborted["retried"])
+                    self.assertEqual(res_aborted["stage"], "0x0C_retry_aborted")
+                    self.assertTrue(app.estop_latched_hint)
+                    self.assertEqual(sum(1 for c, u in wire_cmds if c == 0x0C and u == 1), 1)
+                    self.assertTrue(any(c == 0x01 for c, _ in wire_cmds))
 
                     await ws.close()
                 finally:

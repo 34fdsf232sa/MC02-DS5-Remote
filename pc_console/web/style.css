@@ -1750,6 +1750,33 @@ canvas {
   padding-top: 10px;
 }
 
+.estop-callout {
+  border: 1px solid var(--caution);
+  border-left: 4px solid var(--caution);
+  background: var(--cautionSurface);
+  padding: 8px 12px;
+  font: 600 12px/1.45 var(--mono);
+  color: var(--cautionInk);
+}
+
+.teleop-cta-row {
+  display: flex;
+  gap: 8px;
+  align-items: stretch;
+  flex-wrap: wrap;
+}
+
+.teleop-cta-row .teleop-hero-btn {
+  flex: 1 1 260px;
+}
+
+.teleop-clear-btn {
+  flex: 0 0 auto;
+  min-height: 54px;
+  padding: 0 16px;
+  font-weight: 700;
+}
+
 [hidden] {
   display: none !important;
 }
