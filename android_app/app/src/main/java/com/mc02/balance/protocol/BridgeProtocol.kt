@@ -153,6 +153,9 @@ object BridgeProtocol {
     const val TELEOP_STANDBY_BANNER = "遥控待命已就绪 (无限时长) · 轻点一下 DS5 L1 起身并锁定使能 · 再点 L1 或按 ○ 0ms 急停"
     const val TELEOP_ACTIVE_BANNER = "遥控行驶中 · 左摇杆前后 / 右摇杆转向 / L2·R2 主动升降 (±5cm) · 再点 L1 或 ○ 急停"
     const val TELEOP_DS5_OFFLINE_HINT = "请打开 DS5 手柄"
+    const val TELEOP_START_FEEDBACK_RETRY_DELAY_MS = 350L
+    const val TELEOP_ESTOP_LATCH_HINT =
+        "紧急停机 [0x01] 会锁存车端急停标志 (floor_estop_) 并拦截 DS5 L1；解除后请先点「解除急停 [0x0C=0]」清除锁存，再重新进入遥控。"
 
     // Xiaomi 9:1 planetary hip single-turn rotor wrap constants (1 rotor rev = 2*pi/9 rad = 40.0 deg = 698.1317 mrad)
     const val HIP_ROTOR_GEAR_RATIO = 9.0
@@ -164,6 +167,24 @@ object BridgeProtocol {
     val HIP_SIGNS = floatArrayOf(-1f, -1f, 1f, 1f)
     const val RL_FAULT_HIP_LIMIT = 5
     const val RL_FAULT_STANDUP_TIMEOUT = 7
+    const val RL_FAULT_START_FEEDBACK = 13
+    const val RL_FAULT_EMERGENCY_STOP = 16
+    val NONBLOCKING_HISTORICAL_FAULTS = setOf(
+        RL_FAULT_HIP_LIMIT,
+        RL_FAULT_STANDUP_TIMEOUT,
+        RL_FAULT_START_FEEDBACK
+    )
+
+    /**
+     * Returns true when a 0x0C(1) ACK was rejected due to StartWindow refill lag right after 0x0B
+     * (result_i16[0] == 13 kStartFeedback). Matches protocol.h ACK_ERR_NOT_STATIONARY (4) and
+     * defensively ACK_ERR_INVALID_ARG (3) while requiring result_i16[0] == 13 (zero false positives).
+     */
+    fun isTeleopStartFeedbackRetryable(ack: AckFrame): Boolean =
+        ack.cmdId == ACT_ARM_TELEOP &&
+            (ack.status == ACK_ERR_NOT_STATIONARY || ack.status == ACK_ERR_INVALID_ARG) &&
+            ack.resultI16.isNotEmpty() &&
+            ack.resultI16[0] == RL_FAULT_START_FEEDBACK
 
     /**
      * Computes exact zero_offset delta (in mrad) to shift q[hipIdx] by -removeTurnsM * (2*pi/9) rad:
@@ -211,7 +232,7 @@ object BridgeProtocol {
         "02 上电未动车单髋跳圈（±40° / ±698 mrad 一键恢复）" to "小米 9:1 髋关节为单圈转子编码器，24V 重启后偶发边界跳圈（±2π/9 ≈ ±0.698 rad）导致超限；确认未动车且物理姿态左右对称时，直接使用界面 0x02→0x07 一键恢复并落盘 Sector 7 Flash，无需重新起立标定。",
         "03 上力前静置 ≥2 秒与电压检查" to "每次上力/遥控起立前请保持底盘静置 ≥2 秒，让失能态 Mahony（kp=1.50/ki=0.02）充分收敛陀螺零偏后再切入运行态；同时确认电池电压 ≥23.0 V（置于防滑橡胶垫 μ≥0.8，切勿在光滑瓷砖直接起立）。",
         "04 v4.1 限幅与参数默认（0x0B / 0x1B / 0x1F）" to "0x0B 推荐默认 vx=0.70 m/s、wz=1.20 rad/s、dz=0.05 m（安全硬上限 1.20 m/s / 2.50 rad/s / 0.05 m）；v4.1 默认 0x1B {gain=0%, dqw=100%, fir=100%, bias=0.00°}（连车自动同步实车值）；RF 补偿 UI 硬上限 ≤30.0 Nm，在线健康髋严禁发 0x15 清错。",
-        "05 急停优先与历史锁存故障放行" to "任意阶段红色急停（0x01）或退出遥控（0x0C=0）立即卸力；失能态仅残留历史超限 (fault=5) 或起身超时 (fault=7) 且实测传感器全绿时可直接进遥控（车端 0x0C=1 自动清零历史故障）。"
+        "05 急停锁存解除与历史故障放行" to "紧急停机（0x01）会立即卸力并锁存车端急停标志（拦截 DS5 L1），恢复前请点击「解除急停 [0x0C=0]」清除锁存后再进遥控；失能态仅残留历史超限 (fault=5)、起身超时 (fault=7) 或启动反馈缺失 (fault=13) 且实测传感器全绿时可直接进遥控（车端 0x0C=1 自动清零历史故障）。"
     )
 
     const val ZERO_FLOOR_OP_CHECK = 0

@@ -176,7 +176,10 @@ class GuideRequestTracker {
 fun startAckOutcome(ack: AckFrame): String {
     if (ack.cmdId != BridgeProtocol.ACT_ARM_TELEOP && ack.cmdId != BridgeProtocol.ACT_TIMED_RUN) return ""
     if (ack.isOk) return "命令已应答，站稳状态仍待固件实时验证"
-    if (ack.status == 4) {
+    if (ack.status == BridgeProtocol.ACK_ERR_NOT_STATIONARY ||
+        (ack.status == BridgeProtocol.ACK_ERR_INVALID_ARG &&
+            ack.resultI16.getOrNull(0) == BridgeProtocol.RL_FAULT_START_FEEDBACK)
+    ) {
         val code = ack.resultI16.getOrNull(0) ?: 0
         return when (code) {
             4 -> "启动拒绝 · TILT_EXCEEDED，调整机身倾角"

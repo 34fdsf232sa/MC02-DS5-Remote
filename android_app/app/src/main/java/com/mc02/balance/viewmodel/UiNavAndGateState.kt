@@ -1,5 +1,6 @@
 package com.mc02.balance.viewmodel
 
+import com.mc02.balance.protocol.AckFrame
 import com.mc02.balance.protocol.BridgeProtocol
 import com.mc02.balance.protocol.GroundSafeProfile
 import com.mc02.balance.protocol.StandupPhase
@@ -298,6 +299,37 @@ data class ProfileLaunchReadiness(
     val historicalFaultClearedCode: Int? = null,
     val historicalFaultHint: String? = null
 )
+
+enum class TeleopArmAckAction {
+    IGNORE,
+    SUCCESS,
+    RETRY_AFTER_DELAY,
+    FAIL
+}
+
+/**
+ * Pure state machine for the 1-tap 0x0B -> 0x0C(1) unlimited DS5 teleop entry sequence.
+ * Retries 0x0C(1) ONCE after 350 ms if and only if the first 0x0C(1) fails with kStartFeedback (13)
+ * caused by 0x0B invalidating StartWindow on pre-fix MC02 firmware (0 ms added latency otherwise).
+ */
+data class TeleopEnterTxnState(
+    val limitsSeq: Int?,
+    val armSeq: Int?,
+    val retryUsed: Boolean = false,
+    val generation: Long
+) {
+    fun evaluateArmAck(ack: AckFrame, currentGeneration: Long): TeleopArmAckAction {
+        if (ack.cmdId != BridgeProtocol.ACT_ARM_TELEOP) return TeleopArmAckAction.IGNORE
+        if (armSeq == null || ack.seq != armSeq || generation != currentGeneration) return TeleopArmAckAction.IGNORE
+        if (ack.isOk && (ack.resultI16.isEmpty() || ack.resultI16[0] == 1)) {
+            return TeleopArmAckAction.SUCCESS
+        }
+        if (!retryUsed && BridgeProtocol.isTeleopStartFeedbackRetryable(ack)) {
+            return TeleopArmAckAction.RETRY_AFTER_DELAY
+        }
+        return TeleopArmAckAction.FAIL
+    }
+}
 
 data class TeleopOneTapReadiness(
     val canEnterTeleop: Boolean,
@@ -996,21 +1028,21 @@ fun evaluateProfileLaunchReadiness(
     )
 
     // MC02 clears latched historical last_fault_ on next clean arming (0x0C/0x0D).
-    // Do NOT hard-block launch/teleop solely on historical fault==5 (JointLimit) OR
-    // historical fault==7 (StandupTimeout) while disarmed & mode==0 once live
+    // Do NOT hard-block launch/teleop solely on historical fault in {5 (JointLimit),
+    // 7 (StandupTimeout), 13 (StartFeedback)} while disarmed & mode==0 once live
     // q_hip, pair_diff, up_z, gyro, and motorOnlineMask==0x3F are all green.
     val liveSensorsAllGreen = nodesOk && allSixMotorsOnline && hardAngleOk && pairDiffOk && tiltOk && gyroStationary
     val disarmedIdle = online && !t.isArmed && !t.isHwEnabled && !t.isDs5Deadman && t.rlMode == 0
     val historicalHipLimitCleared = disarmedIdle && t.rlFault == BridgeProtocol.RL_FAULT_HIP_LIMIT && liveSensorsAllGreen
-    val historicalTimeoutCleared = disarmedIdle && t.rlFault == BridgeProtocol.RL_FAULT_STANDUP_TIMEOUT && liveSensorsAllGreen
-    val historicalFaultClearedCode = when {
-        historicalHipLimitCleared -> BridgeProtocol.RL_FAULT_HIP_LIMIT
-        historicalTimeoutCleared -> BridgeProtocol.RL_FAULT_STANDUP_TIMEOUT
-        else -> null
+    val historicalFaultClearedCode = if (disarmedIdle && liveSensorsAllGreen && t.rlFault in BridgeProtocol.NONBLOCKING_HISTORICAL_FAULTS) {
+        t.rlFault
+    } else {
+        null
     }
     val historicalFaultHint = when (historicalFaultClearedCode) {
         BridgeProtocol.RL_FAULT_HIP_LIMIT -> "上次锁存故障: 超限 (已修正，可直接起立/进遥控)"
         BridgeProtocol.RL_FAULT_STANDUP_TIMEOUT -> "上次锁存故障: 起身超时 (已就绪，可直接进遥控)"
+        BridgeProtocol.RL_FAULT_START_FEEDBACK -> "上次锁存故障: 启动反馈缺失 (已就绪，可直接进遥控)"
         else -> null
     }
 
@@ -1023,6 +1055,7 @@ fun evaluateProfileLaunchReadiness(
         detail = when {
             !online -> "等待遥测"
             historicalFaultHint != null -> historicalFaultHint
+            t.rlFault == BridgeProtocol.RL_FAULT_EMERGENCY_STOP -> "急停锁存未清除 (fault=16)，请先点击「解除急停 [0x0C=0]」"
             t.rlFault != 0 -> "存在故障 ${BridgeProtocol.rlFaultName(t.rlFault)}，请先急停复位"
             t.isArmed || t.isHwEnabled || t.rlMode != 0 -> "请先锁定失能后再启动"
             t.isDs5Deadman -> "请先松开手柄 L1"
@@ -1042,6 +1075,7 @@ fun evaluateProfileLaunchReadiness(
         val histNote = when (historicalFaultClearedCode) {
             BridgeProtocol.RL_FAULT_HIP_LIMIT -> " · 上次超限已修正"
             BridgeProtocol.RL_FAULT_STANDUP_TIMEOUT -> " · 上次超时已就绪"
+            BridgeProtocol.RL_FAULT_START_FEEDBACK -> " · 上次启动反馈缺失已就绪"
             else -> ""
         }
         "${profile.fullTitle} 就绪 · $modeDesc$histNote · 可一键进遥控或测试起立"

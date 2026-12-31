@@ -768,6 +768,20 @@ fun StandupGuideDialog(
                                     modifier = Modifier.fillMaxWidth()
                                 )
                             } else {
+                                if (state.estopLatchedHint || t.rlFault == BridgeProtocol.RL_FAULT_EMERGENCY_STOP) {
+                                    GuideAlertLine(
+                                        message = "⚠ ${BridgeProtocol.TELEOP_ESTOP_LATCH_HINT}",
+                                        isError = false
+                                    )
+                                    SecondaryKey(
+                                        text = "解除急停 [0x0C=0]",
+                                        sublabel = "清除 floor_estop_ 锁存，恢复 DS5 L1 起身",
+                                        accent = p.amber,
+                                        enabled = state.linkConnected,
+                                        onClick = viewModel::clearEstopLatch,
+                                        modifier = Modifier.fillMaxWidth()
+                                    )
+                                }
                                 PrimaryKey(
                                     text = if (state.teleopEnterPending) "正在同步限幅并进入遥控..." else "一键进入遥控模式 [0x0C]",
                                     ledColor = p.spot,

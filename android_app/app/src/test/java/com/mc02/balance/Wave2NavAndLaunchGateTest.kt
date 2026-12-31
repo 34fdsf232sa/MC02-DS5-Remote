@@ -16,12 +16,15 @@ import com.mc02.balance.viewmodel.NavUiState
 import com.mc02.balance.viewmodel.PreCrouchConfigState
 import com.mc02.balance.viewmodel.RlSubSheet
 import com.mc02.balance.viewmodel.Stage0PoseClass
+import com.mc02.balance.viewmodel.TeleopArmAckAction
+import com.mc02.balance.viewmodel.TeleopEnterTxnState
 import com.mc02.balance.viewmodel.WheelTuneConfigState
 import com.mc02.balance.viewmodel.classifyStage0Pose
 import com.mc02.balance.viewmodel.detectHipPowerCycleWrap
 import com.mc02.balance.viewmodel.evaluateProfileLaunchReadiness
 import com.mc02.balance.viewmodel.evaluateTeleopOneTapReadiness
 import com.mc02.balance.viewmodel.previewManualHipTurnAdjust
+import com.mc02.balance.viewmodel.startAckOutcome
 import com.mc02.balance.viewmodel.toTopBarUiState
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
@@ -720,8 +723,8 @@ class Wave2NavAndLaunchGateTest {
         assertEquals("上次锁存故障: 起身超时 (已就绪，可直接进遥控)", timeoutCleared.historicalFaultHint)
         assertEquals(BridgeProtocol.TELEOP_DS5_OFFLINE_HINT, timeoutCleared.ds5Prompt) // Non-blocking DS5 prompt when ds5_online==0
 
-        // 3. Strict rejections: rl_mode==3, mask!=0x3F, fault in {1,2,3,8}, non-stationary gyro, and unrecovered wrap
-        for (fatalFault in intArrayOf(1, 2, 3, 8)) {
+        // 3. Strict rejections: rl_mode==3, mask!=0x3F, fault in {1,2,3,8,16}, non-stationary gyro, and unrecovered wrap
+        for (fatalFault in intArrayOf(1, 2, 3, 8, 16)) {
             assertFalse(
                 "Fatal fault=$fatalFault must strictly block teleop",
                 evaluateTeleopOneTapReadiness(
@@ -803,5 +806,104 @@ class Wave2NavAndLaunchGateTest {
         val exitAck = requireNotNull(replies.poll(2, TimeUnit.SECONDS))
         assertTrue(exitAck.isOk)
         assertEquals(0, exitAck.resultI16[0])
+    }
+
+    @Test
+    fun teleopStartFeedback0x0BTo0x0C_singleRetryOnFault13AndHistoricalFault13Relaxation() {
+        // 1. Retry predicate matches 0x0C + result_i16[0]==13 on NOT_STATIONARY (4) and defensively INVALID_ARG (3)
+        assertEquals(350L, BridgeProtocol.TELEOP_START_FEEDBACK_RETRY_DELAY_MS)
+        val fault13Status4 = AckFrame(
+            seq = 70, cmdId = BridgeProtocol.ACT_ARM_TELEOP,
+            status = BridgeProtocol.ACK_ERR_NOT_STATIONARY,
+            resultI16 = intArrayOf(BridgeProtocol.RL_FAULT_START_FEEDBACK, 0, 0, 0),
+            detailU32 = 0L
+        )
+        val fault13Status3 = fault13Status4.copy(status = BridgeProtocol.ACK_ERR_INVALID_ARG)
+        assertTrue(BridgeProtocol.isTeleopStartFeedbackRetryable(fault13Status4))
+        assertTrue(BridgeProtocol.isTeleopStartFeedbackRetryable(fault13Status3))
+        assertTrue(startAckOutcome(fault13Status4).contains("StartFeedback"))
+        assertTrue(startAckOutcome(fault13Status3).contains("StartFeedback"))
+
+        // Zero false positives: real invalid-arg (result[0]=0), other faults, offline, OK, or 0x0D never retry
+        assertFalse(BridgeProtocol.isTeleopStartFeedbackRetryable(fault13Status3.copy(resultI16 = intArrayOf(0, 0, 0, 0))))
+        assertFalse(BridgeProtocol.isTeleopStartFeedbackRetryable(fault13Status4.copy(resultI16 = intArrayOf(16, 0, 0, 0))))
+        assertFalse(BridgeProtocol.isTeleopStartFeedbackRetryable(fault13Status4.copy(status = BridgeProtocol.ACK_ERR_SENSOR_OFFLINE)))
+        assertFalse(BridgeProtocol.isTeleopStartFeedbackRetryable(fault13Status4.copy(status = BridgeProtocol.ACK_OK)))
+        assertFalse(BridgeProtocol.isTeleopStartFeedbackRetryable(fault13Status4.copy(cmdId = BridgeProtocol.ACT_TIMED_RUN)))
+
+        // 2. TeleopEnterTxnState state machine: 0 ms extra delay on OK, single 350 ms retry on fault=13, never loops
+        val txnFirst = TeleopEnterTxnState(limitsSeq = null, armSeq = 70, retryUsed = false, generation = 5L)
+        assertEquals(
+            TeleopArmAckAction.SUCCESS,
+            txnFirst.evaluateArmAck(
+                AckFrame(70, BridgeProtocol.ACT_ARM_TELEOP, BridgeProtocol.ACK_OK, intArrayOf(1, 0, 0, 0), 0L),
+                currentGeneration = 5L
+            )
+        )
+        assertEquals(TeleopArmAckAction.RETRY_AFTER_DELAY, txnFirst.evaluateArmAck(fault13Status4, currentGeneration = 5L))
+        assertEquals(TeleopArmAckAction.RETRY_AFTER_DELAY, txnFirst.evaluateArmAck(fault13Status3, currentGeneration = 5L))
+        assertEquals(TeleopArmAckAction.IGNORE, txnFirst.evaluateArmAck(fault13Status4, currentGeneration = 6L))
+        assertEquals(TeleopArmAckAction.IGNORE, txnFirst.evaluateArmAck(fault13Status4.copy(seq = 71), currentGeneration = 5L))
+        assertEquals(
+            TeleopArmAckAction.FAIL,
+            txnFirst.evaluateArmAck(
+                fault13Status4.copy(resultI16 = intArrayOf(BridgeProtocol.RL_FAULT_EMERGENCY_STOP, 0, 0, 0)),
+                currentGeneration = 5L
+            )
+        )
+
+        val txnRetry = txnFirst.copy(armSeq = 71, retryUsed = true)
+        assertEquals(
+            TeleopArmAckAction.SUCCESS,
+            txnRetry.evaluateArmAck(
+                AckFrame(71, BridgeProtocol.ACT_ARM_TELEOP, BridgeProtocol.ACK_OK, intArrayOf(1, 0, 0, 0), 0L),
+                currentGeneration = 5L
+            )
+        )
+        assertEquals(
+            TeleopArmAckAction.FAIL,
+            txnRetry.evaluateArmAck(fault13Status4.copy(seq = 71), currentGeneration = 5L)
+        )
+
+        // 3. Historical latched rl_fault==13 (StartFeedback) allowed when disarmed & mode==0 with all live checks green
+        val sfCleared = evaluateTeleopOneTapReadiness(
+            profile = GroundSafeProfile.P4_STAND8_FULL,
+            linkConnected = true,
+            fresh = true,
+            t = healthyTelemetry(rlMode = 0, rlFault = BridgeProtocol.RL_FAULT_START_FEEDBACK)
+        )
+        assertTrue("Historical fault==13 with green live sensors must allow 1-tap teleop", sfCleared.canEnterTeleop)
+        assertEquals(BridgeProtocol.RL_FAULT_START_FEEDBACK, sfCleared.launchReadiness.historicalFaultClearedCode)
+        assertEquals("上次锁存故障: 启动反馈缺失 (已就绪，可直接进遥控)", sfCleared.historicalFaultHint)
+
+        // Fault 13 must still block when rl_mode==3, offline node, moving gyro, or wrapped pose
+        assertFalse(
+            evaluateTeleopOneTapReadiness(
+                GroundSafeProfile.P4_STAND8_FULL, true, true,
+                healthyTelemetry(rlMode = 3, rlFault = BridgeProtocol.RL_FAULT_START_FEEDBACK)
+            ).canEnterTeleop
+        )
+        assertFalse(
+            evaluateTeleopOneTapReadiness(
+                GroundSafeProfile.P4_STAND8_FULL, true, true,
+                healthyTelemetry(rlMode = 0, rlFault = BridgeProtocol.RL_FAULT_START_FEEDBACK, motorOnlineMask = 0x3E)
+            ).canEnterTeleop
+        )
+        assertFalse(
+            evaluateTeleopOneTapReadiness(
+                GroundSafeProfile.P4_STAND8_FULL, true, true,
+                healthyTelemetry(rlMode = 0, rlFault = BridgeProtocol.RL_FAULT_START_FEEDBACK, gyroRadS = floatArrayOf(0.45f, 0f, 0f))
+            ).canEnterTeleop
+        )
+
+        // Fault 16 (EmergencyStop) strictly blocks and prompts 解除急停 [0x0C=0]
+        val estopBlocked = evaluateTeleopOneTapReadiness(
+            GroundSafeProfile.P4_STAND8_FULL, true, true,
+            healthyTelemetry(rlMode = 0, rlFault = BridgeProtocol.RL_FAULT_EMERGENCY_STOP)
+        )
+        assertFalse(estopBlocked.canEnterTeleop)
+        assertTrue(
+            estopBlocked.launchReadiness.items.any { it.detail.contains("解除急停 [0x0C=0]") }
+        )
     }
 }

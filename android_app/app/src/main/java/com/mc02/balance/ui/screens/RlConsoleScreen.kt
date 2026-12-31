@@ -318,6 +318,33 @@ fun RlConsoleScreen(
                         )
                     }
 
+                    val showEstopLatchCallout = state.estopLatchedHint ||
+                        t.rlFault == BridgeProtocol.RL_FAULT_EMERGENCY_STOP
+                    if (showEstopLatchCallout) {
+                        Column(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .background(p.surfaceRaised)
+                                .border(1.dp, p.amber)
+                                .padding(horizontal = 10.dp, vertical = 8.dp),
+                            verticalArrangement = Arrangement.spacedBy(6.dp)
+                        ) {
+                            Text(
+                                text = "⚠ ${BridgeProtocol.TELEOP_ESTOP_LATCH_HINT}",
+                                color = p.amberInk,
+                                style = Mc02TextStyles.codeTag
+                            )
+                            SecondaryKey(
+                                text = "解除急停 [0x0C=0]",
+                                sublabel = "清除 floor_estop_ 锁存，恢复 DS5 L1 起身",
+                                accent = p.amber,
+                                enabled = state.linkConnected,
+                                onClick = viewModel::clearEstopLatch,
+                                modifier = Modifier.fillMaxWidth()
+                            )
+                        }
+                    }
+
                     PrimaryKey(
                         text = if (state.teleopEnterPending) "正在同步限幅并进入遥控..." else "一键进入遥控模式 [0x0C]",
                         ledColor = p.spot,
@@ -350,12 +377,34 @@ fun RlConsoleScreen(
                     )
                 }
 
-                SecondaryKey(
-                    text = "打开起身准备与标定引导",
-                    sublabel = "0x14 垂直标定 · 0x03 IMU · 核验",
-                    onClick = viewModel::openStandupGuide,
-                    modifier = Modifier.fillMaxWidth()
-                )
+                if (t.isArmed) {
+                    SecondaryKey(
+                        text = "打开起身准备与标定引导",
+                        sublabel = "0x14 垂直标定 · 0x03 IMU · 核验",
+                        onClick = viewModel::openStandupGuide,
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                } else {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        SecondaryKey(
+                            text = "起身与标定引导",
+                            sublabel = "0x14 · 0x03 · 核验",
+                            onClick = viewModel::openStandupGuide,
+                            modifier = Modifier.weight(1.25f)
+                        )
+                        SecondaryKey(
+                            text = "解除急停 [0x0C=0]",
+                            sublabel = "清急停锁存 / 锁定",
+                            accent = if (state.estopLatchedHint || t.rlFault == BridgeProtocol.RL_FAULT_EMERGENCY_STOP) p.amber else null,
+                            enabled = state.linkConnected,
+                            onClick = viewModel::clearEstopLatch,
+                            modifier = Modifier.weight(1f)
+                        )
+                    }
+                }
             }
         }
 
