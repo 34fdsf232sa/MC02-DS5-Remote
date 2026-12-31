@@ -302,7 +302,7 @@ class ProtocolAndKeymapTest(unittest.TestCase):
         self.assertEqual(proto.ZERO_FLOOR_OP_CHECK, 0)
         self.assertEqual(proto.ZERO_FLOOR_OP_COMMIT, 1)
         self.assertEqual(proto.ZERO_FLOOR_OP_SHOW, 2)
-        self.assertEqual(proto.FIRMWARE_SYNC_TAG, "v6.3 v4.1 · P4 · 零PID连续巡航")
+        self.assertEqual(proto.FIRMWARE_SYNC_TAG, "v6.3 v5 · P4 · 0.8s 断连刹停")
         self.assertEqual(proto.ACK_DETAIL_HIP_ONLINE_HEALTHY, 0x1501)
         ack_1501 = proto.AckFrame(
             seq=80,
@@ -599,7 +599,7 @@ class ProtocolAndKeymapTest(unittest.TestCase):
     def test_v401_0x1a_precrouch_cfg_and_stage0_3state_gates(self):
         from mc02_console import VERSION
 
-        self.assertEqual(VERSION, "4.3.2")
+        self.assertEqual(VERSION, "4.3.3")
         self.assertEqual(proto.ACT_SET_PRECROUCH_CFG, 0x1A)
         self.assertEqual(proto.LAUNCH_DURATION_PRESETS_S, (6, 8, 10))
         self.assertEqual(proto.BATTERY_RECOMMENDED_MIN_V, 23.0)
@@ -947,7 +947,7 @@ class ProtocolAndKeymapTest(unittest.TestCase):
             ),
             (0, 100, 100, 0),
         )
-        self.assertEqual(proto.FIRMWARE_SYNC_TAG, "v6.3 v4.1 · P4 · 零PID连续巡航")
+        self.assertEqual(proto.FIRMWARE_SYNC_TAG, "v6.3 v5 · P4 · 0.8s 断连刹停")
 
         # 2. 0x02 & 0x07 encoding / validation / ACK parsing (incl. Sector 7 Flash status)
         raw02 = proto.encode_ping_sensors(seq=5)
@@ -1143,7 +1143,7 @@ class ProtocolAndKeymapTest(unittest.TestCase):
             ),
             (0, 100, 100, 0),
         )
-        self.assertEqual(proto.FIRMWARE_SYNC_TAG, "v6.3 v4.1 · P4 · 零PID连续巡航")
+        self.assertEqual(proto.FIRMWARE_SYNC_TAG, "v6.3 v5 · P4 · 0.8s 断连刹停")
 
         base_flags = (
             proto.TLM_STATUS_IMU_ONLINE
@@ -1271,6 +1271,71 @@ class ProtocolAndKeymapTest(unittest.TestCase):
             _mk(q_hip=(0.724, 1.156, 0.724, 1.854), rl_fault=13),
         ):
             self.assertFalse(proto.evaluate_teleop_readiness(bad_tlm)["ready"])
+
+    def test_v433_ds5_low_battery_thresholds_labels_and_v5_sync_tag(self):
+        self.assertEqual(proto.FIRMWARE_SYNC_TAG, "v6.3 v5 · P4 · 0.8s 断连刹停")
+        self.assertEqual(proto.DS5_LOW_BATTERY_RAW_THRESHOLD, 38)
+        self.assertEqual(proto.DS5_BT_DROPPED_MARKER, "DS5_BT_DROPPED")
+        self.assertIn("0.8s", proto.DS5_BT_DROPPED_BANNER)
+
+        # Low-battery thresholds: raw=0 never alerts; offline never alerts; 1..38 alert; >=39 safe
+        self.assertFalse(proto.is_ds5_low_battery(True, 0))
+        self.assertTrue(proto.is_ds5_low_battery(True, 1))
+        self.assertTrue(proto.is_ds5_low_battery(True, 26))
+        self.assertTrue(proto.is_ds5_low_battery(True, 38))
+        self.assertFalse(proto.is_ds5_low_battery(True, 39))
+        self.assertFalse(proto.is_ds5_low_battery(True, 51))
+        self.assertFalse(proto.is_ds5_low_battery(True, 251))
+        self.assertFalse(proto.is_ds5_low_battery(False, 1))
+        self.assertFalse(proto.is_ds5_low_battery(False, 26))
+
+        # Labels
+        self.assertEqual(proto.format_ds5_battery_label(0), "--")
+        lbl_1 = proto.format_ds5_battery_label(1)
+        self.assertEqual(lbl_1, "<10% (raw=1)")
+        self.assertIn("<10%", lbl_1)
+        self.assertIn("raw=1", lbl_1)
+        self.assertEqual(proto.format_ds5_battery_label(26), "10% (raw=26)")
+        self.assertEqual(proto.format_ds5_battery_label(38), "15% (raw=38)")
+        self.assertEqual(proto.format_ds5_battery_label(251), "98% (raw=251)")
+
+        # Non-blocking exposure in evaluate_teleop_readiness()
+        base_flags = (
+            proto.TLM_STATUS_IMU_ONLINE
+            | proto.TLM_STATUS_HIPS_ONLINE
+            | proto.TLM_STATUS_WHEELS_ONLINE
+            | proto.TLM_STATUS_DS5_ONLINE
+        )
+
+        def _mk_bat(bat_raw: int):
+            q_hip = (0.40, 0.20, 0.40, 0.20)
+            p_raw = tuple(proto.PRESET_HIP_OFFSETS_RAD[i] + proto.HIP_SIGNS[i] * q_hip[i] for i in range(4))
+            return proto.TelemetryFrame(
+                status_flags=base_flags,
+                motor_online_mask=0x3F,
+                rl_mode=0,
+                rl_fault=0,
+                ds5_battery=bat_raw,
+                q_hip_rad=q_hip,
+                p_hip_raw_rad=p_raw,
+                gyro_rad_s=(0.01, 0.0, 0.0),
+                up_in_body=(0.0, 0.0, 0.98),
+            )
+
+        r_low = proto.evaluate_teleop_readiness(_mk_bat(1))
+        self.assertTrue(r_low["ready"])
+        self.assertTrue(r_low["ds5_low_battery"])
+        self.assertEqual(r_low["ds5_battery_raw"], 1)
+        self.assertIn("<10% (raw=1)", r_low["ds5_low_battery_message"])
+        self.assertIn("<10% (raw=1)", r_low["ds5_low_battery_arm_hint"])
+
+        r_zero = proto.evaluate_teleop_readiness(_mk_bat(0))
+        self.assertFalse(r_zero["ds5_low_battery"])
+        self.assertEqual(r_zero["ds5_low_battery_message"], "")
+
+        r_ok = proto.evaluate_teleop_readiness(_mk_bat(51))
+        self.assertFalse(r_ok["ds5_low_battery"])
+        self.assertEqual(r_ok["ds5_low_battery_message"], "")
 
 
 if __name__ == "__main__":

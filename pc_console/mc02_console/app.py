@@ -157,6 +157,13 @@ class Mc02ConsoleApp:
         self._estop_generation: int = 0
         self._conn_generation: int = 0
         self._pending_disarm_seqs: set[int] = set()
+        self._ds5_last_online: Optional[bool] = None
+        self._ds5_bt_dropped_alert: bool = False
+        self._ds5_bt_dropped_detail: str = ""
+        self._ds5_last_battery_raw: int = 0
+        self._ds5_online_live: bool = False
+        self._ds5_battery_raw_live: int = 0
+        self._ds5_last_low_battery_broadcast: bool = False
         self.last_teleop_limits: Tuple[float, float, float] = (
             proto.TELEOP_DEFAULT_VX_MPS,
             proto.TELEOP_DEFAULT_WZ_RAD_S,
@@ -272,6 +279,13 @@ class Mc02ConsoleApp:
         self.estop_latched_hint = False
         self._conn_generation += 1
         self._pending_disarm_seqs.clear()
+        self._ds5_last_online = None
+        self._ds5_bt_dropped_alert = False
+        self._ds5_bt_dropped_detail = ""
+        self._ds5_last_battery_raw = 0
+        self._ds5_online_live = False
+        self._ds5_battery_raw_live = 0
+        self._ds5_last_low_battery_broadcast = False
         self._clear_ack_waiters()
         self._probe_requests.clear()
         self._pending_profile_queries.clear()
@@ -341,6 +355,13 @@ class Mc02ConsoleApp:
         self.estop_latched_hint = False
         self._conn_generation += 1
         self._pending_disarm_seqs.clear()
+        self._ds5_last_online = None
+        self._ds5_bt_dropped_alert = False
+        self._ds5_bt_dropped_detail = ""
+        self._ds5_last_battery_raw = 0
+        self._ds5_online_live = False
+        self._ds5_battery_raw_live = 0
+        self._ds5_last_low_battery_broadcast = False
         self._clear_ack_waiters()
         self._probe_requests.clear()
         self._pending_profile_queries.clear()
@@ -368,6 +389,72 @@ class Mc02ConsoleApp:
         self.recorder.record_event_line(f"LINK {self.link_mode} {message}")
         self._broadcast_status()
 
+    def _ds5_status_fields(self) -> Dict[str, Any]:
+        ds5_online = bool(self._ds5_online_live) and self.link_connected and not self.is_stale
+        bat_raw = int(self._ds5_battery_raw_live) if (self.link_connected and not self.is_stale) else 0
+        low_bat = proto.is_ds5_low_battery(ds5_online, bat_raw)
+        return {
+            "ds5_online": ds5_online,
+            "ds5_low_battery": low_bat,
+            "ds5_battery_raw": bat_raw,
+            "ds5_battery_pct": proto.ds5_battery_pct(bat_raw),
+            "ds5_battery_label": proto.format_ds5_battery_label(bat_raw),
+            "ds5_low_battery_message": proto.format_ds5_low_battery_message(bat_raw) if low_bat else "",
+            "ds5_low_battery_arm_hint": proto.format_ds5_low_battery_arm_hint(bat_raw) if low_bat else "",
+            "ds5_bt_dropped_alert": self._ds5_bt_dropped_alert,
+            "ds5_bt_dropped_banner": proto.DS5_BT_DROPPED_BANNER if self._ds5_bt_dropped_alert else "",
+            "ds5_bt_dropped_detail": self._ds5_bt_dropped_detail,
+        }
+
+    def _observe_ds5_link(
+        self,
+        *,
+        source: str,
+        ds5_online: bool,
+        battery_raw: int,
+        pico_flags: Optional[int] = None,
+    ) -> None:
+        bat_raw = max(0, min(255, int(battery_raw)))
+        prev_online = self._ds5_last_online
+        last_bat = self._ds5_last_battery_raw
+        online_now = bool(ds5_online)
+
+        self._ds5_online_live = online_now
+        self._ds5_battery_raw_live = bat_raw
+        if online_now and bat_raw > 0:
+            self._ds5_last_battery_raw = bat_raw
+        self._ds5_last_online = online_now
+
+        need_broadcast = False
+        if prev_online is True and not online_now:
+            armed = bool(self.last_tlm is not None and self.last_tlm.is_armed)
+            rl_mode = int(self.last_tlm.rl_mode) if self.last_tlm is not None else 0
+            pf = (
+                (int(pico_flags) & 0xFF)
+                if pico_flags is not None
+                else ((int(self.last_bridge.bridge_flags) & 0xFF) if self.last_bridge is not None else 0)
+            )
+            if (armed or rl_mode == 2) and not self._ds5_bt_dropped_alert:
+                self._ds5_bt_dropped_alert = True
+                detail = (
+                    f"{proto.DS5_BT_DROPPED_MARKER} source={source} armed={int(armed)} "
+                    f"rl_mode={rl_mode} last_bat={last_bat} pico_flags=0x{pf:02X}"
+                )
+                self._ds5_bt_dropped_detail = detail
+                self.recorder.record_event_line(detail)
+                self.recorder.add_marker(proto.DS5_BT_DROPPED_MARKER)
+                ev = self.cli.add_event("WARN", detail, level="FAULT")
+                self._cli_batch.append(ev.to_dict())
+                need_broadcast = True
+
+        low_now = proto.is_ds5_low_battery(online_now, bat_raw)
+        if low_now != self._ds5_last_low_battery_broadcast:
+            self._ds5_last_low_battery_broadcast = low_now
+            need_broadcast = True
+
+        if need_broadcast:
+            self._broadcast_status()
+
     def _on_rx_bytes(self, data: bytes) -> None:
         err_before = self.parser.crc_errors
         frames = self.parser.feed(data)
@@ -392,13 +479,18 @@ class Mc02ConsoleApp:
                 self.last_left_pose = kin.solve_left(frame.q_hip_rad[0], frame.q_hip_rad[1])
                 self.last_right_pose = kin.solve_right(frame.q_hip_rad[2], frame.q_hip_rad[3])
                 self.recorder.update_kinematics(self.last_left_pose, self.last_right_pose)
-                self.recorder.append_frame(frame)
                 self.rx_tlm_count += 1
                 self._rx_hz_window += 1
                 self._last_tlm_rx_mono = time.monotonic()
                 if not self.link_connected:
                     self.link_connected = True
                 self.is_stale = False
+                self._observe_ds5_link(
+                    source="0x82",
+                    ds5_online=frame.is_ds5_online,
+                    battery_raw=frame.ds5_battery,
+                )
+                self.recorder.append_frame(frame)
                 has_tlm_update = True
                 if self._auto_sync_on_connect and not self._sync_triggered_for_conn:
                     self._schedule_auto_sync(silent=True)
@@ -422,6 +514,14 @@ class Mc02ConsoleApp:
 
             elif isinstance(frame, proto.BridgeStatusFrame):
                 self.last_bridge = frame
+                if not self.link_connected:
+                    self.link_connected = True
+                self._observe_ds5_link(
+                    source="0x84",
+                    ds5_online=frame.is_bt_connected,
+                    battery_raw=frame.ds5_battery,
+                    pico_flags=frame.bridge_flags,
+                )
                 self.recorder.append_frame(frame)
                 self.server.broadcast_json({"type": "bridge", "data": frame.to_dict()}, droppable=True)
 
@@ -1103,6 +1203,11 @@ class Mc02ConsoleApp:
             profile_idx=profile_idx,
             live_profile=self.last_safe_profile,
             known_offsets_mrad=self.last_hip_offsets_mrad,
+            ds5_battery_raw=(
+                self._ds5_battery_raw_live
+                if self._ds5_online_live
+                else (self.last_tlm.ds5_battery if self.last_tlm is not None else 0)
+            ),
         )
         if not readiness["ready"]:
             return _finish(
@@ -1225,6 +1330,9 @@ class Mc02ConsoleApp:
                         "ack_0c": ack0c,
                     }
                 )
+            if bool(readiness.get("ds5_online")):
+                self._ds5_bt_dropped_alert = False
+                self._ds5_bt_dropped_detail = ""
             ds5_suffix = f" · {readiness['ds5_warning_message']}" if readiness["ds5_warning"] else ""
             retry_suffix = " (StartWindow 350ms 自動重試成功)" if retried else ""
             msg = (
@@ -1616,6 +1724,7 @@ class Mc02ConsoleApp:
             "last_hip_zero_ack": self.last_hip_zero_ack,
             "last_teleop_limits": list(self.last_teleop_limits),
             "estop_latched_hint": self.estop_latched_hint,
+            **self._ds5_status_fields(),
             "primary_default_profile_idx": proto.PRIMARY_DEFAULT_PROFILE_IDX,
             "teleop_specs": {
                 "defaults": {
@@ -1766,6 +1875,7 @@ class Mc02ConsoleApp:
             "last_hip_zero_ack": self.last_hip_zero_ack,
             "last_teleop_limits": list(self.last_teleop_limits),
             "estop_latched_hint": self.estop_latched_hint,
+            **self._ds5_status_fields(),
             "primary_default_profile_idx": proto.PRIMARY_DEFAULT_PROFILE_IDX,
             "stage0_specs": {
                 "default_enabled_profiles": sorted(proto.STAGE0_DEFAULT_ENABLED_PROFILES),
@@ -2181,6 +2291,11 @@ class Mc02ConsoleApp:
                 slim_log_only=msg.get("slim_log_only"),
                 split_100mb=msg.get("split_100mb"),
             )
+            self._broadcast_status()
+            return
+        if mtype == "dismiss_ds5_drop_alert":
+            self._ds5_bt_dropped_alert = False
+            self._ds5_bt_dropped_detail = ""
             self._broadcast_status()
             return
         if mtype == "recorder_delete":

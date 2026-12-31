@@ -3,7 +3,7 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>MC02 LabConsole v4.3.2 // ORBIT × DITHER</title>
+  <title>MC02 LabConsole v4.3.3 // ORBIT × DITHER</title>
   <link rel="stylesheet" href="/style.css">
 </head>
 <body>
@@ -53,6 +53,11 @@
       </div>
     </header>
 
+    <div id="ds5-lowbat-strip" class="ds5-top-banner" role="alert" hidden></div>
+    <div id="ds5-drop-strip" class="ds5-top-banner ds5-drop-banner" role="alert" hidden>
+      <span id="ds5-drop-strip-text"></span>
+      <button type="button" class="ds5-banner-dismiss" data-act="dismiss-ds5-drop">關閉提醒</button>
+    </div>
     <div id="fault-strip" role="alert" hidden></div>
     <button id="ack-strip" type="button" hidden></button>
 
@@ -64,7 +69,7 @@
         <div id="stage-ghost" aria-hidden="true">STANDBY</div>
         <main id="view"></main>
         <footer id="status-footer">
-          <span id="footer-left">MC02 PC CONSOLE v4.3.2 // ORBIT × DITHER // PROTOCOL 0xA55A</span>
+          <span id="footer-left">MC02 PC CONSOLE v4.3.3 // ORBIT × DITHER // PROTOCOL 0xA55A</span>
           <span id="footer-right">WS: CONNECTING // SPACE = E-STOP</span>
         </footer>
       </div>
