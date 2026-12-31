@@ -599,7 +599,7 @@ class ProtocolAndKeymapTest(unittest.TestCase):
     def test_v401_0x1a_precrouch_cfg_and_stage0_3state_gates(self):
         from mc02_console import VERSION
 
-        self.assertEqual(VERSION, "4.3.0")
+        self.assertEqual(VERSION, "4.3.1")
         self.assertEqual(proto.ACT_SET_PRECROUCH_CFG, 0x1A)
         self.assertEqual(proto.LAUNCH_DURATION_PRESETS_S, (6, 8, 10))
         self.assertEqual(proto.BATTERY_RECOMMENDED_MIN_V, 23.0)
@@ -1198,6 +1198,79 @@ class ProtocolAndKeymapTest(unittest.TestCase):
         self.assertTrue(r_act["armed"])
         self.assertTrue(r_act["hw_enabled"])
         self.assertEqual(r_act["banner_text"], proto.TELEOP_BANNER_ACTIVE_MSG)
+
+    def test_v431_start_feedback_retry_helper_and_fault13_nonblocking(self):
+        self.assertEqual(proto.RL_FAULT_START_FEEDBACK, 13)
+        self.assertEqual(proto.RL_FAULT_EMERGENCY_STOP, 16)
+        self.assertAlmostEqual(proto.TELEOP_START_FEEDBACK_RETRY_DELAY_S, 0.35, places=6)
+        self.assertEqual(proto.NONBLOCKING_HISTORICAL_FAULTS, frozenset({5, 7, 13}))
+        self.assertEqual(
+            proto.HISTORICAL_FAULT13_CLEARED_MSG,
+            "上次锁存故障: 启动反馈缺失 (已就绪，可直接进遥控)",
+        )
+        self.assertIn("StartFeedback", proto.rl_fault_name(13))
+        self.assertIn("EmergencyStop", proto.rl_fault_name(16))
+
+        # Retryable ACK helper (both AckFrame and dict, status=4 and status=3)
+        for st in (proto.ACK_ERR_NOT_STATIONARY, proto.ACK_ERR_INVALID_ARG):
+            ack_obj = proto.AckFrame(seq=1, cmd_id=proto.ACT_ARM_TELEOP, status=st, result_i16=(13, 0, 0, 0))
+            self.assertTrue(proto.is_teleop_start_feedback_retryable(ack_obj))
+            self.assertTrue(proto.is_teleop_start_feedback_retryable(ack_obj.to_dict()))
+
+        for bad_ack in (
+            proto.AckFrame(seq=1, cmd_id=proto.ACT_ARM_TELEOP, status=proto.ACK_ERR_NOT_STATIONARY, result_i16=(0, 0, 0, 0)),
+            proto.AckFrame(seq=1, cmd_id=proto.ACT_ARM_TELEOP, status=proto.ACK_ERR_INVALID_ARG, result_i16=(0, 0, 0, 0)),
+            proto.AckFrame(seq=1, cmd_id=proto.ACT_ARM_TELEOP, status=proto.ACK_ERR_NOT_STATIONARY, result_i16=(16, 0, 0, 0)),
+            proto.AckFrame(seq=1, cmd_id=proto.ACT_ARM_TELEOP, status=proto.ACK_OK, result_i16=(13, 0, 0, 0)),
+            proto.AckFrame(seq=1, cmd_id=proto.ACT_ARM_TELEOP, status=proto.ACK_ERR_ARMED, result_i16=(13, 0, 0, 0)),
+            proto.AckFrame(seq=1, cmd_id=proto.ACT_TIMED_RUN, status=proto.ACK_ERR_NOT_STATIONARY, result_i16=(13, 0, 0, 0)),
+            {"cmd_id": proto.ACT_ARM_TELEOP, "status": proto.ACK_ERR_NOT_STATIONARY, "result_i16": []},
+            None,
+        ):
+            self.assertFalse(proto.is_teleop_start_feedback_retryable(bad_ack))
+
+        # Historical rl_fault==13 non-blocking once disarmed & live green
+        base_flags = (
+            proto.TLM_STATUS_IMU_ONLINE
+            | proto.TLM_STATUS_HIPS_ONLINE
+            | proto.TLM_STATUS_WHEELS_ONLINE
+            | proto.TLM_STATUS_DS5_ONLINE
+        )
+
+        def _mk(q_hip=(0.40, 0.20, 0.40, 0.20), *, mask=0x3F, rl_mode=0, rl_fault=0, up_z=0.98, gyro=(0.01, 0.0, 0.0)):
+            p_raw = tuple(proto.PRESET_HIP_OFFSETS_RAD[i] + proto.HIP_SIGNS[i] * q_hip[i] for i in range(4))
+            return proto.TelemetryFrame(
+                status_flags=base_flags,
+                motor_online_mask=mask,
+                rl_mode=rl_mode,
+                rl_fault=rl_fault,
+                q_hip_rad=tuple(q_hip),
+                p_hip_raw_rad=p_raw,
+                gyro_rad_s=gyro,
+                up_in_body=(0.0, 0.0, up_z),
+            )
+
+        s0_f13 = proto.classify_stage0_readiness(_mk(rl_fault=13), stage0_active=True, profile_idx=4)
+        self.assertTrue(s0_f13["ready"])
+        self.assertTrue(s0_f13["historical_fault13_cleared"])
+        self.assertFalse(s0_f13["fault_blocked"])
+        self.assertEqual(s0_f13["fault_notice"], "上次锁存故障: 启动反馈缺失 (已就绪，可直接进遥控)")
+
+        tr_f13 = proto.evaluate_teleop_readiness(_mk(rl_fault=13))
+        self.assertTrue(tr_f13["ready"])
+        self.assertTrue(tr_f13["historical_fault_cleared"])
+        self.assertEqual(tr_f13["fault_notice"], "上次锁存故障: 启动反馈缺失 (已就绪，可直接进遥控)")
+
+        # Strictly block fault==16 (EmergencyStop), fault==8, rl_mode==3, offline node, non-stationary gyro & wrap
+        for bad_tlm in (
+            _mk(rl_fault=16),
+            _mk(rl_fault=8),
+            _mk(rl_mode=3, rl_fault=13),
+            _mk(rl_fault=13, mask=0x3E),
+            _mk(rl_fault=13, gyro=(0.45, 0.0, 0.0)),
+            _mk(q_hip=(0.724, 1.156, 0.724, 1.854), rl_fault=13),
+        ):
+            self.assertFalse(proto.evaluate_teleop_readiness(bad_tlm)["ready"])
 
 
 if __name__ == "__main__":

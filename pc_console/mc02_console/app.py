@@ -147,6 +147,10 @@ class Mc02ConsoleApp:
         self.last_hip_zero_ack: Optional[Dict[str, object]] = None
         self._hip_wrap_busy: bool = False
         self._teleop_busy: bool = False
+        self.estop_latched_hint: bool = False
+        self._estop_generation: int = 0
+        self._conn_generation: int = 0
+        self._pending_disarm_seqs: set[int] = set()
         self.last_teleop_limits: Tuple[float, float, float] = (
             proto.TELEOP_DEFAULT_VX_MPS,
             proto.TELEOP_DEFAULT_WZ_RAD_S,
@@ -259,6 +263,9 @@ class Mc02ConsoleApp:
         self.last_pico_version = None
         self.last_hip_offsets_mrad = None
         self.last_hip_zero_ack = None
+        self.estop_latched_hint = False
+        self._conn_generation += 1
+        self._pending_disarm_seqs.clear()
         self._clear_ack_waiters()
         self._probe_requests.clear()
         self._pending_profile_queries.clear()
@@ -325,6 +332,9 @@ class Mc02ConsoleApp:
         self.last_pico_version = None
         self.last_hip_offsets_mrad = None
         self.last_hip_zero_ack = None
+        self.estop_latched_hint = False
+        self._conn_generation += 1
+        self._pending_disarm_seqs.clear()
         self._clear_ack_waiters()
         self._probe_requests.clear()
         self._pending_profile_queries.clear()
@@ -369,6 +379,10 @@ class Mc02ConsoleApp:
         for frame in frames:
             if isinstance(frame, proto.TelemetryFrame):
                 self.last_tlm = frame
+                if frame.is_hw_enabled:
+                    self.estop_latched_hint = False
+                elif not frame.is_armed and frame.rl_fault == proto.RL_FAULT_EMERGENCY_STOP:
+                    self.estop_latched_hint = True
                 self.last_left_pose = kin.solve_left(frame.q_hip_rad[0], frame.q_hip_rad[1])
                 self.last_right_pose = kin.solve_right(frame.q_hip_rad[2], frame.q_hip_rad[3])
                 self.recorder.update_kinematics(self.last_left_pose, self.last_right_pose)
@@ -515,6 +529,20 @@ class Mc02ConsoleApp:
                         self.last_hip_zero_ack = parsed_hz
                 elif frame.is_ok and frame.cmd_id == proto.ACT_ZERO_HIPS_MEASURED and len(frame.result_i16) >= 4:
                     self.last_hip_offsets_mrad = [int(frame.result_i16[i]) for i in range(4)]
+                elif frame.cmd_id == proto.ACT_ARM_TELEOP:
+                    was_disarm = frame.seq in self._pending_disarm_seqs
+                    self._pending_disarm_seqs.discard(frame.seq)
+                    if frame.is_ok and (was_disarm or (len(frame.result_i16) > 0 and int(frame.result_i16[0]) == 0)):
+                        self.estop_latched_hint = False
+                    elif not frame.is_ok and len(frame.result_i16) > 0 and int(frame.result_i16[0]) == proto.RL_FAULT_EMERGENCY_STOP:
+                        self.estop_latched_hint = True
+                elif (
+                    frame.cmd_id == proto.ACT_TIMED_RUN
+                    and not frame.is_ok
+                    and len(frame.result_i16) > 0
+                    and int(frame.result_i16[0]) == proto.RL_FAULT_EMERGENCY_STOP
+                ):
+                    self.estop_latched_hint = True
                 waiter = self._ack_waiters.pop(req_key, None)
                 if waiter is not None and not waiter.done():
                     waiter.set_result(ack_dict)
@@ -1043,8 +1071,9 @@ class Mc02ConsoleApp:
         max_dz: Optional[float] = None,
         *,
         timeout_s: float = 2.0,
+        start_feedback_retry_delay_s: float = proto.TELEOP_START_FEEDBACK_RETRY_DELAY_S,
     ) -> Dict[str, Any]:
-        """1-tap unlimited DS5 teleop: validate -> clamp 0x0B -> wait ACK -> 0x0C(1) -> wait ACK."""
+        """1-tap unlimited DS5 teleop: validate -> clamp 0x0B -> 0x0C(1) (single 350ms fault=13 retry)."""
         def _finish(result: Dict[str, Any]) -> Dict[str, Any]:
             ev = self.cli.add_event(
                 "SYS",
@@ -1057,7 +1086,7 @@ class Mc02ConsoleApp:
             return result
 
         if self._teleop_busy:
-            return _finish({"ok": False, "stage": "busy", "message": "已有進行中的遙控切換流程，請稍候"})
+            return _finish({"ok": False, "stage": "busy", "retried": False, "message": "已有進行中的遙控切換流程，請稍候"})
 
         stage0_active, profile_idx = self._current_stage0_context()
         readiness = proto.evaluate_teleop_readiness(
@@ -1074,6 +1103,7 @@ class Mc02ConsoleApp:
                 {
                     "ok": False,
                     "stage": "not_ready",
+                    "retried": False,
                     "message": " / ".join(readiness["blockers"]) or "尚未滿足遙控進入條件",
                     "readiness": readiness,
                 }
@@ -1085,9 +1115,12 @@ class Mc02ConsoleApp:
             dz_in = self.last_teleop_limits[2] if max_dz is None else max_dz
             clamped = proto.clamp_teleop_limits(vx_in, wz_in, dz_in)
         except ValueError as exc:
-            return _finish({"ok": False, "stage": "invalid_arg", "message": str(exc), "readiness": readiness})
+            return _finish({"ok": False, "stage": "invalid_arg", "retried": False, "message": str(exc), "readiness": readiness})
 
+        start_estop_gen = self._estop_generation
+        start_conn_gen = self._conn_generation
         self._teleop_busy = True
+        retried = False
         try:
             seq0b = self._next_seq()
             raw0b, clamped = proto.encode_set_teleop_limits(seq0b, clamped[0], clamped[1], clamped[2])
@@ -1099,12 +1132,13 @@ class Mc02ConsoleApp:
                 timeout_s=timeout_s,
             )
             if ack0b is None:
-                return _finish({"ok": False, "stage": "0x0B_timeout", "message": "等待 0x0B 遙控限幅 ACK 逾時（未發送 0x0C）", "readiness": readiness})
+                return _finish({"ok": False, "stage": "0x0B_timeout", "retried": False, "message": "等待 0x0B 遙控限幅 ACK 逾時（未發送 0x0C）", "readiness": readiness})
             if not ack0b.get("ok"):
                 return _finish(
                     {
                         "ok": False,
                         "stage": "0x0B_rejected",
+                        "retried": False,
                         "message": f"0x0B 設定失敗: {ack0b.get('status_message', '')}（未發送 0x0C）",
                         "readiness": readiness,
                         "ack_0b": ack0b,
@@ -1121,11 +1155,49 @@ class Mc02ConsoleApp:
                 proto.cmd_name(proto.ACT_ARM_TELEOP),
                 timeout_s=timeout_s,
             )
+            if ack0c is not None and proto.is_teleop_start_feedback_retryable(ack0c):
+                ev_r = self.cli.add_event(
+                    "SYS",
+                    f"0x0C(1) 遇到 StartWindow 重填 (fault=13)，{round(start_feedback_retry_delay_s * 1000)} ms 後自動重試一次",
+                    level="WARN",
+                )
+                self._cli_batch.append(ev_r.to_dict())
+                await asyncio.sleep(max(0.0, float(start_feedback_retry_delay_s)))
+                if (
+                    self._stopping
+                    or self.transport is None
+                    or self._conn_generation != start_conn_gen
+                    or self._estop_generation != start_estop_gen
+                ):
+                    return _finish(
+                        {
+                            "ok": False,
+                            "stage": "0x0C_retry_aborted",
+                            "retried": False,
+                            "message": "等待重試期間連線中斷或觸發急停，已中止重試 0x0C(1)",
+                            "limits": list(clamped),
+                            "readiness": readiness,
+                            "ack_0b": ack0b,
+                            "ack_0c": ack0c,
+                        }
+                    )
+                retried = True
+                seq0c = self._next_seq()
+                raw0c = proto.encode_app_command(seq0c, proto.ACT_ARM_TELEOP, 1, (0, 0, 0, 0), (0.0, 0.0, 0.0))
+                ack0c = await self._send_and_wait_ack(
+                    raw0c,
+                    seq0c,
+                    proto.ACT_ARM_TELEOP,
+                    proto.cmd_name(proto.ACT_ARM_TELEOP),
+                    timeout_s=timeout_s,
+                )
+
             if ack0c is None:
                 return _finish(
                     {
                         "ok": False,
                         "stage": "0x0C_timeout",
+                        "retried": retried,
                         "message": "0x0B 已套用，但等待 0x0C 解鎖 ACK 逾時",
                         "limits": list(clamped),
                         "readiness": readiness,
@@ -1139,6 +1211,7 @@ class Mc02ConsoleApp:
                     {
                         "ok": False,
                         "stage": "0x0C_rejected",
+                        "retried": retried,
                         "message": f"0x0C 解鎖失敗: {ack0c.get('status_message', '')} {ack0c.get('detail_message', '')}".strip(),
                         "limits": list(clamped),
                         "readiness": readiness,
@@ -1147,14 +1220,16 @@ class Mc02ConsoleApp:
                     }
                 )
             ds5_suffix = f" · {readiness['ds5_warning_message']}" if readiness["ds5_warning"] else ""
+            retry_suffix = " (StartWindow 350ms 自動重試成功)" if retried else ""
             msg = (
                 f"限幅 vx≤{clamped[0]:.2f} / wz≤{clamped[1]:.2f} / dz≤{clamped[2]:.2f} 已套用，"
-                f"已進入無線遙控待命 (0x0C=1){ds5_suffix}"
+                f"已進入無線遙控待命 (0x0C=1){retry_suffix}{ds5_suffix}"
             )
             return _finish(
                 {
                     "ok": True,
                     "stage": "armed",
+                    "retried": retried,
                     "limits": list(clamped),
                     "ds5_warning": bool(readiness["ds5_warning"]),
                     "ds5_warning_message": str(readiness["ds5_warning_message"]),
@@ -1169,11 +1244,11 @@ class Mc02ConsoleApp:
             self._teleop_busy = False
 
     async def exit_teleop_mode(self, *, timeout_s: float = 2.0) -> Dict[str, Any]:
-        """Exit unlimited DS5 teleop cleanly via 0x0C arg_u8=0."""
+        """Exit unlimited DS5 teleop & clear floor_estop_ latch via 0x0C arg_u8=0."""
         def _finish(result: Dict[str, Any]) -> Dict[str, Any]:
             ev = self.cli.add_event(
                 "SYS",
-                f"退出遙控 [0x0C=0]: {result['message']}",
+                f"退出遙控/解除急停 [0x0C=0]: {result['message']}",
                 level="INFO" if result.get("ok") else "WARN",
             )
             self._cli_batch.append(ev.to_dict())
@@ -1184,6 +1259,7 @@ class Mc02ConsoleApp:
         if self.transport is None:
             return _finish({"ok": False, "stage": "offline", "message": "尚未連線目標設備"})
         seq0c = self._next_seq()
+        self._pending_disarm_seqs.add(seq0c & 0xFF)
         raw0c = proto.encode_app_command(seq0c, proto.ACT_ARM_TELEOP, 0, (0, 0, 0, 0), (0.0, 0.0, 0.0))
         ack0c = await self._send_and_wait_ack(
             raw0c,
@@ -1193,10 +1269,12 @@ class Mc02ConsoleApp:
             timeout_s=timeout_s,
         )
         if ack0c is None:
-            return _finish({"ok": False, "stage": "0x0C_timeout", "message": "等待 0x0C=0 退出 ACK 逾時"})
+            self._pending_disarm_seqs.discard(seq0c & 0xFF)
+            return _finish({"ok": False, "stage": "0x0C_timeout", "message": "等待 0x0C=0 退出/解除急停 ACK 逾時"})
         if not ack0c.get("ok"):
-            return _finish({"ok": False, "stage": "0x0C_rejected", "message": f"退出失敗: {ack0c.get('status_message', '')}", "ack_0c": ack0c})
-        return _finish({"ok": True, "stage": "disarmed", "message": "已退出遙控模式並上鎖 (0x0C=0)", "ack_0c": ack0c})
+            return _finish({"ok": False, "stage": "0x0C_rejected", "message": f"退出/解除急停失敗: {ack0c.get('status_message', '')}", "ack_0c": ack0c})
+        self.estop_latched_hint = False
+        return _finish({"ok": True, "stage": "disarmed", "message": "已退出遙控模式並清除急停鎖存 (0x0C=0)", "ack_0c": ack0c})
 
     def send_pico_get_version(self, *, silent: bool = False) -> bool:
         label = proto.cmd_name(proto.ACT_PICO_GET_VERSION)
@@ -1471,6 +1549,14 @@ class Mc02ConsoleApp:
             if not self._require_disarmed(cmd_id, proto.cmd_name(cmd_id)):
                 return False
         seq = self._next_seq()
+        if cmd_id == proto.ACT_EMERGENCY_STOP:
+            was_latched = self.estop_latched_hint
+            self.estop_latched_hint = True
+            self._estop_generation += 1
+            if not was_latched:
+                self._broadcast_status()
+        elif cmd_id == proto.ACT_ARM_TELEOP and arg_u8 == 0:
+            self._pending_disarm_seqs.add(seq & 0xFF)
         raw = proto.encode_app_command(seq, cmd_id, arg_u8, arg_i16, arg_f32)
         return self._dispatch_raw(raw, seq, cmd_id, proto.cmd_name(cmd_id))
 
@@ -1523,6 +1609,7 @@ class Mc02ConsoleApp:
             "last_hip_offsets_mrad": list(self.last_hip_offsets_mrad) if self.last_hip_offsets_mrad is not None else None,
             "last_hip_zero_ack": self.last_hip_zero_ack,
             "last_teleop_limits": list(self.last_teleop_limits),
+            "estop_latched_hint": self.estop_latched_hint,
             "primary_default_profile_idx": proto.PRIMARY_DEFAULT_PROFILE_IDX,
             "teleop_specs": {
                 "defaults": {
@@ -1672,6 +1759,7 @@ class Mc02ConsoleApp:
             "last_hip_offsets_mrad": list(self.last_hip_offsets_mrad) if self.last_hip_offsets_mrad is not None else None,
             "last_hip_zero_ack": self.last_hip_zero_ack,
             "last_teleop_limits": list(self.last_teleop_limits),
+            "estop_latched_hint": self.estop_latched_hint,
             "primary_default_profile_idx": proto.PRIMARY_DEFAULT_PROFILE_IDX,
             "stage0_specs": {
                 "default_enabled_profiles": sorted(proto.STAGE0_DEFAULT_ENABLED_PROFILES),

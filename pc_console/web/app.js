@@ -550,7 +550,7 @@
 
     const ui = window.MC02Ui;
     const histFaultOk = Boolean(
-      tlm && (tlm.rl_fault === 5 || tlm.rl_fault === 7) && ui && ui.isHistoricalFaultNonBlocking
+      tlm && (tlm.rl_fault === 5 || tlm.rl_fault === 7 || tlm.rl_fault === 13) && ui && ui.isHistoricalFaultNonBlocking
       && ui.isHistoricalFaultNonBlocking(
         tlm,
         ui.classifyStage0Readiness(
@@ -638,7 +638,7 @@
       }
     }
 
-    put("footer-left", `MC02 PC CONSOLE v${st.version || "4.3.0"} // ORBIT × DITHER // PROTOCOL 0xA55A`);
+    put("footer-left", `MC02 PC CONSOLE v${st.version || "4.3.1"} // ORBIT × DITHER // PROTOCOL 0xA55A`);
     put("footer-right", `WS: ${state.wsConnected ? "LIVE" : "RECONNECTING"} // SPACE = E-STOP`);
   }
 
@@ -1154,6 +1154,19 @@
             cta.className = (teleopRes.armed ? "danger" : "primary") + " teleop-hero-btn";
             const wantTxt = teleopRes.armed ? "退出遥控 / 急停 [0x0C=0]" : "一键进入遥控模式 [0x0C]";
             if (cta.textContent !== wantTxt) cta.textContent = wantTxt;
+          }
+          const estopHintNow = Boolean(
+            !teleopRes.armed && (
+              st.estop_latched_hint
+              || (!teleopRes.hw_enabled && Number(tlm?.rl_fault || 0) === 16)
+            )
+          );
+          const estopCallout = $("teleop-estop-callout");
+          if (estopCallout) estopCallout.hidden = !estopHintNow;
+          const clrBtn = $("teleop-clear-estop-btn");
+          if (clrBtn) {
+            clrBtn.hidden = Boolean(teleopRes.armed);
+            clrBtn.className = "teleop-clear-btn" + (estopHintNow ? " caution-btn" : "");
           }
           const rl = $("teleop-readiness-line");
           if (rl) {

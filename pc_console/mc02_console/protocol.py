@@ -271,7 +271,11 @@ HIP_WRAP_MIRROR_TOL_RAD = 0.25
 HIP_WRAP_SAFETY_CONFIRM_MSG = "仅在未动车/物理姿态与对侧对称时使用"
 HISTORICAL_FAULT5_CLEARED_MSG = "上次锁存故障: 超限 (已修正，可直接进遥控)"
 HISTORICAL_FAULT7_CLEARED_MSG = "上次锁存故障: 起身超时 (已就绪，可直接进遥控)"
-NONBLOCKING_HISTORICAL_FAULTS = frozenset({5, 7})
+HISTORICAL_FAULT13_CLEARED_MSG = "上次锁存故障: 启动反馈缺失 (已就绪，可直接进遥控)"
+RL_FAULT_START_FEEDBACK = 13
+RL_FAULT_EMERGENCY_STOP = 16
+TELEOP_START_FEEDBACK_RETRY_DELAY_S = 0.35
+NONBLOCKING_HISTORICAL_FAULTS = frozenset({5, 7, 13})
 
 # v4.3.0 / v4.1 verified unlimited DS5 teleop defaults & hard caps (0x0B / 0x0C)
 TELEOP_DEFAULT_VX_MPS = 0.70
@@ -477,6 +481,8 @@ def rl_fault_name(fault: int) -> str:
         6: "類神經網路推論異常 (InferenceFailed)",
         7: "起身逾時 (StandupTimeout)",
         8: "CAN 發送失敗 (CanTxFailed)",
+        13: "啟動反饋缺失 (StartFeedback)",
+        16: "急停鎖存 (EmergencyStop)",
     }.get(fault, f"未知故障({fault})")
 
 
@@ -1066,7 +1072,30 @@ def historical_fault_cleared_message(rl_fault: int) -> str:
         return HISTORICAL_FAULT5_CLEARED_MSG
     if rl_fault == 7:
         return HISTORICAL_FAULT7_CLEARED_MSG
+    if rl_fault == 13:
+        return HISTORICAL_FAULT13_CLEARED_MSG
     return ""
+
+
+def is_teleop_start_feedback_retryable(ack: object) -> bool:
+    """True when first 0x0C(1) fails due to 0x0B MarkConfigModifiedLocked StartWindow refill (fault=13)."""
+    if isinstance(ack, AckFrame):
+        cmd_id = ack.cmd_id
+        status = ack.status
+        res = ack.result_i16
+    elif isinstance(ack, dict):
+        cmd_id = int(ack.get("cmd_id", -1))
+        status = int(ack.get("status", -1))
+        raw_res = ack.get("result_i16")
+        res = tuple(raw_res) if isinstance(raw_res, (list, tuple)) else ()
+    else:
+        return False
+    return (
+        cmd_id == ACT_ARM_TELEOP
+        and status in (ACK_ERR_NOT_STATIONARY, ACK_ERR_INVALID_ARG)
+        and len(res) > 0
+        and int(res[0]) == RL_FAULT_START_FEEDBACK
+    )
 
 
 def clamp_teleop_limits(
@@ -1153,6 +1182,7 @@ def _apply_fault_policy(
     result["historical_fault_code"] = 0
     result["historical_fault5_cleared"] = False
     result["historical_fault7_cleared"] = False
+    result["historical_fault13_cleared"] = False
     result["fault_blocked"] = False
     result["fault_notice"] = ""
     if tlm is None or (tlm.rl_fault == 0 and tlm.rl_mode != 3):
@@ -1162,6 +1192,7 @@ def _apply_fault_policy(
         result["historical_fault_code"] = int(tlm.rl_fault)
         result["historical_fault5_cleared"] = tlm.rl_fault == 5
         result["historical_fault7_cleared"] = tlm.rl_fault == 7
+        result["historical_fault13_cleared"] = tlm.rl_fault == 13
         result["fault_notice"] = historical_fault_cleared_message(tlm.rl_fault)
         return result
 
@@ -1197,7 +1228,7 @@ def _apply_fault_policy(
             axes.append("gyro")
         viols.append(msg)
     else:
-        lbl = "起身超时" if tlm.rl_fault == 7 else "超限"
+        lbl = "启动反馈缺失" if tlm.rl_fault == 13 else ("起身超时" if tlm.rl_fault == 7 else "超限")
         msg = f"上次鎖存故障: {lbl} (當前姿態尚未恢復綠燈)"
     result["state"] = "blocked"
     result["state_num"] = 3
@@ -1274,6 +1305,7 @@ def classify_stage0_readiness(
             "historical_fault_code": 0,
             "historical_fault5_cleared": False,
             "historical_fault7_cleared": False,
+            "historical_fault13_cleared": False,
             "fault_blocked": False,
             "fault_notice": "",
         }
