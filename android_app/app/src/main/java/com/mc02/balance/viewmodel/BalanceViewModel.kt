@@ -2690,9 +2690,18 @@ class BalanceViewModel(application: Application) : AndroidViewModel(application)
         publishUiProjection(forceDisplay = true)
     }
 
+    fun renameRecording(
+        oldId: String,
+        newName: String,
+        onDone: (String?, String?) -> Unit = { _, _ -> }
+    ) = diagnostics.recorder.rename(oldId, newName, onDone)
+
     fun shareRecordingCsv(id: String, onReady: (Uri?, String?) -> Unit) {
         val app = getApplication<Application>()
-        val file = File(app.cacheDir, "mc02_scope_${System.currentTimeMillis()}.csv")
+        val safeStem = com.mc02.balance.recording.SessionRecorder.sanitizeSessionName(id)
+            .ifEmpty { "mc02_session" }
+        val exportDir = File(app.cacheDir, "share_exports").apply { mkdirs() }
+        val file = File(exportDir, "$safeStem.csv")
         diagnostics.recorder.export(id, csv = true, open = { file.outputStream() }) { error ->
             if (error != null) file.delete()
             viewModelScope.launch {

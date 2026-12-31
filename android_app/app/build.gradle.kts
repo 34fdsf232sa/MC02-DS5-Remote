@@ -12,14 +12,21 @@ android {
     compileSdk = 35
 
     val keystorePath = System.getenv("ANDROID_KEYSTORE_PATH")
-    val hasCustomKeystore = !keystorePath.isNullOrBlank() && file(keystorePath).exists()
+    val keystorePassword = System.getenv("ANDROID_KEYSTORE_PASSWORD")
+    val keyAliasName = System.getenv("ANDROID_KEY_ALIAS")
+    val keyPasswordValue = System.getenv("ANDROID_KEY_PASSWORD")
+    val hasCustomKeystore = !keystorePath.isNullOrBlank() &&
+        file(keystorePath).exists() &&
+        !keystorePassword.isNullOrBlank() &&
+        !keyAliasName.isNullOrBlank() &&
+        !keyPasswordValue.isNullOrBlank()
 
     defaultConfig {
         applicationId = "com.mc02.balance"
         minSdk = 26
         targetSdk = 35
-        versionCode = 19
-        versionName = "4.3.1"
+        versionCode = 20
+        versionName = "4.3.2"
 
         vectorDrawables {
             useSupportLibrary = true
@@ -35,9 +42,9 @@ android {
         if (hasCustomKeystore) {
             create("release") {
                 storeFile = file(keystorePath!!)
-                storePassword = System.getenv("ANDROID_KEYSTORE_PASSWORD") ?: ""
-                keyAlias = System.getenv("ANDROID_KEY_ALIAS") ?: ""
-                keyPassword = System.getenv("ANDROID_KEY_PASSWORD") ?: ""
+                storePassword = keystorePassword!!
+                keyAlias = keyAliasName!!
+                keyPassword = keyPasswordValue!!
                 enableV1Signing = true
                 enableV2Signing = true
                 enableV3Signing = true

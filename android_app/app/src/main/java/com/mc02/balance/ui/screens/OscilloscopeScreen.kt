@@ -525,8 +525,8 @@ private fun ScopeTransportKeys(
         val latestCsvSession = records.sessions.firstOrNull { it.hasCsv }
         val csvSessionCount = records.sessions.count { it.hasCsv }
         val exportSublabel = when {
-            records.active != null -> "全量 REC 会话 · ${records.samples} 帧（与 .log 同会话对齐）"
-            latestCsvSession != null -> "最近 REC 会话 · ${latestCsvSession.sampleCount} 帧（共 $csvSessionCount 个会话，历史见 06 页）"
+            records.active != null -> "${records.active} · ${records.samples} 帧（全量 REC CSV）"
+            latestCsvSession != null -> "${latestCsvSession.id} · ${latestCsvSession.sampleCount} 帧（共 $csvSessionCount 个会话）"
             else -> "尚无 REC 会话（示波器仅保留最近 9.6s 预览）"
         }
         PrimaryKey(

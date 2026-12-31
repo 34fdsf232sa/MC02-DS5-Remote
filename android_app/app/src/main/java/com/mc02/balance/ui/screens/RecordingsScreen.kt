@@ -22,12 +22,16 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.material3.HorizontalDivider
+import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
@@ -41,6 +45,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.window.Dialog
 import com.mc02.balance.recording.RecorderState
 import com.mc02.balance.recording.Recording
+import com.mc02.balance.recording.SessionRecorder
 import com.mc02.balance.ui.components.DangerKey
 import com.mc02.balance.ui.components.HardwareOledCard
 import com.mc02.balance.ui.components.InterlockStrip
@@ -99,8 +104,18 @@ fun RecordingsScreen(
 
     var subView by rememberSaveable { mutableIntStateOf(0) }
     var deleting by rememberSaveable { mutableStateOf<String?>(null) }
+    var renamingId by rememberSaveable { mutableStateOf<String?>(null) }
+    var pendingRenameAfterStop by rememberSaveable { mutableStateOf<String?>(null) }
     var selected by rememberSaveable { mutableStateOf<String?>(null) }
     val scope = rememberCoroutineScope()
+
+    LaunchedEffect(rec.active, rec.sessions, pendingRenameAfterStop) {
+        val pending = pendingRenameAfterStop
+        if (pending != null && rec.active == null && rec.sessions.any { it.id == pending }) {
+            renamingId = pending
+            pendingRenameAfterStop = null
+        }
+    }
 
     val saveCsv = rememberLauncherForActivityResult(ActivityResultContracts.CreateDocument("text/csv")) { uri ->
         val id = selected
@@ -121,6 +136,26 @@ fun RecordingsScreen(
         } else {
             selected = null
         }
+    }
+
+    renamingId?.let { oldId ->
+        val existingIds = remember(rec.sessions) { rec.sessions.map { it.id } }
+        RenameSessionDialog(
+            oldId = oldId,
+            existingIds = existingIds,
+            onDismiss = { renamingId = null },
+            onConfirm = { newName, onError ->
+                viewModel.renameRecording(oldId, newName) { _, error ->
+                    scope.launch {
+                        if (error == null) {
+                            renamingId = null
+                        } else {
+                            onError(error)
+                        }
+                    }
+                }
+            }
+        )
     }
 
     deleting?.let { id ->
@@ -214,7 +249,13 @@ fun RecordingsScreen(
                         widthClass = widthClass,
                         context = context,
                         onStartStream = viewModel::startManualRecording,
-                        onStopStream = viewModel::stopManualRecording,
+                        onStopStream = {
+                            val stoppingId = rec.active
+                            viewModel.stopManualRecording()
+                            if (stoppingId != null && stoppingId != "diagnostics") {
+                                pendingRenameAfterStop = stoppingId
+                            }
+                        },
                         onRetry = log::retryRecording,
                         onSetAutoRecord = viewModel::setAutoRecordEnabled,
                         onSetRecordSim = viewModel::setRecordSimEnabled,
@@ -258,6 +299,7 @@ fun RecordingsScreen(
                             selected = entry.id
                             saveLog.launch("${entry.id}.log")
                         },
+                        onRequestRename = { renamingId = entry.id },
                         onRequestDelete = { deleting = entry.id }
                     )
                 }
@@ -747,6 +789,7 @@ private fun SessionRowCard(
     exportingSelected: Boolean,
     onExportCsv: () -> Unit,
     onExportLog: () -> Unit,
+    onRequestRename: () -> Unit,
     onRequestDelete: () -> Unit
 ) {
     val p = Mc02Theme.palette
@@ -824,33 +867,159 @@ private fun SessionRowCard(
                 ExportProgressStrip(rec.exportProgress ?: 0f)
             }
 
-            Row(
+            Column(
                 modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(6.dp)
+                verticalArrangement = Arrangement.spacedBy(6.dp)
             ) {
-                if (entry.hasCsv) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    if (entry.hasCsv) {
+                        SecondaryKey(
+                            text = "存完整 CSV (${entry.sampleCount}行)",
+                            onClick = onExportCsv,
+                            enabled = !rec.exporting,
+                            modifier = Modifier.weight(1.25f)
+                        )
+                    }
                     SecondaryKey(
-                        text = "存完整 CSV (${entry.sampleCount}行)",
-                        onClick = onExportCsv,
+                        text = "存完整日志",
+                        onClick = onExportLog,
                         enabled = !rec.exporting,
-                        modifier = Modifier.weight(1.2f)
+                        modifier = Modifier.weight(1f)
                     )
                 }
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    SecondaryKey(
+                        text = "重命名",
+                        onClick = onRequestRename,
+                        enabled = !active && !rec.exporting && entry.id != "diagnostics",
+                        modifier = Modifier.weight(1f)
+                    )
+                    SecondaryKey(
+                        text = "删除",
+                        onClick = onRequestDelete,
+                        accent = p.danger,
+                        enabled = !active && !rec.exporting,
+                        modifier = Modifier.weight(1f)
+                    )
+                }
+            }
+        }
+        HorizontalDivider(thickness = hairline, color = p.matrixLine)
+    }
+}
+
+@Composable
+private fun RenameSessionDialog(
+    oldId: String,
+    existingIds: List<String>,
+    onDismiss: () -> Unit,
+    onConfirm: (String, (String) -> Unit) -> Unit
+) {
+    val p = Mc02Theme.palette
+    val hairline = Mc02Dimens.hairlineDp()
+    var input by rememberSaveable(oldId) { mutableStateOf(oldId) }
+    var serverError by remember { mutableStateOf<String?>(null) }
+    var submitting by remember { mutableStateOf(false) }
+
+    val hasIllegal = SessionRecorder.containsIllegalFsChars(input)
+    val sanitizedPreview = SessionRecorder.sanitizeSessionName(input)
+    val validation = SessionRecorder.validateSessionName(input, existingIds, currentId = oldId)
+    val displayedError = serverError ?: if (!validation.ok) validation.error else null
+
+    Dialog(onDismissRequest = { if (!submitting) onDismiss() }) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .background(p.surface)
+                .border(hairline, p.matrixStrong)
+                .padding(Mc02Dimens.ContentInset),
+            verticalArrangement = Arrangement.spacedBy(10.dp)
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Text("重命名会话记录", style = Mc02TextStyles.titlePanel, color = p.ink)
                 SecondaryKey(
-                    text = "存完整日志",
-                    onClick = onExportLog,
-                    enabled = !rec.exporting,
+                    text = "清空",
+                    enabled = !submitting && input.isNotEmpty(),
+                    minHeight = 32.dp,
+                    onClick = {
+                        input = ""
+                        serverError = null
+                    }
+                )
+            }
+            Text(
+                text = "将同步原子重命名配对的 .csv 与 .log 文件，保留行数与时间戳排序；支持中文、空格、- 与 _。",
+                style = Mc02TextStyles.bodyUi,
+                color = p.ink2
+            )
+            OutlinedTextField(
+                value = input,
+                onValueChange = {
+                    input = it
+                    serverError = null
+                },
+                singleLine = true,
+                enabled = !submitting,
+                label = { Text("新会话名称", style = Mc02TextStyles.codeTag) },
+                placeholder = { Text("例如：操场测试 P4 12-31", style = Mc02TextStyles.codeTag) },
+                isError = displayedError != null,
+                colors = OutlinedTextFieldDefaults.colors(
+                    focusedBorderColor = p.spot,
+                    unfocusedBorderColor = p.matrixLine,
+                    errorBorderColor = p.danger,
+                    focusedTextColor = p.ink,
+                    unfocusedTextColor = p.ink,
+                    focusedLabelColor = p.spotText,
+                    unfocusedLabelColor = p.ink2,
+                    cursorColor = p.spot
+                ),
+                modifier = Modifier.fillMaxWidth()
+            )
+            if (hasIllegal && sanitizedPreview.isNotEmpty()) {
+                Text(
+                    text = "已自动过滤非法字符，保存名：$sanitizedPreview",
+                    style = Mc02TextStyles.codeTag,
+                    color = p.amberInk
+                )
+            }
+            if (displayedError != null) {
+                Text(
+                    text = displayedError,
+                    style = Mc02TextStyles.codeTag,
+                    color = p.danger
+                )
+            }
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                SecondaryKey(
+                    text = "保持默认 / 取消",
+                    enabled = !submitting,
+                    onClick = onDismiss,
                     modifier = Modifier.weight(1f)
                 )
-                SecondaryKey(
-                    text = "删除",
-                    onClick = onRequestDelete,
-                    accent = p.danger,
-                    enabled = !active && !rec.exporting,
+                PrimaryKey(
+                    text = if (submitting) "保存中…" else "确认重命名",
+                    enabled = !submitting && validation.ok,
+                    onClick = {
+                        submitting = true
+                        serverError = null
+                        onConfirm(input) { err ->
+                            submitting = false
+                            serverError = err
+                        }
+                    },
                     modifier = Modifier.weight(1f)
                 )
             }
         }
-        HorizontalDivider(thickness = hairline, color = p.matrixLine)
     }
 }

@@ -15,6 +15,7 @@ import java.io.File
 import java.io.FileOutputStream
 import java.io.OutputStream
 import java.io.OutputStreamWriter
+import java.nio.file.Files
 import java.time.Instant
 import java.time.ZoneId
 import java.time.format.DateTimeFormatter
@@ -30,7 +31,14 @@ data class Recording(
     val hasCsv: Boolean,
     val csvBytes: Long = 0L,
     val logBytes: Long = 0L,
-    val sampleCount: Long = 0L
+    val sampleCount: Long = 0L,
+    val lastModifiedMs: Long = 0L
+)
+
+data class RenameResult(
+    val ok: Boolean,
+    val newId: String?,
+    val error: String?
 )
 
 data class RecorderState(
@@ -187,26 +195,39 @@ class SessionRecorder(private val root: File) {
 
     private fun refresh() {
         val activeSession = writer
-        val files = dir.listFiles().orEmpty().filter { it.extension == "log" }
-            .sortedByDescending { it.name }.map { log ->
-                val id = log.nameWithoutExtension
+        val files = dir.listFiles().orEmpty().filter { it.extension == "log" || it.extension == "csv" }
+            .map { it.nameWithoutExtension }
+            .distinct()
+            .map { id ->
+                val log = File(dir, "$id.log")
                 val csv = File(dir, "$id.csv")
-                val logLen = log.length()
+                val logLen = if (log.isFile) log.length() else 0L
                 val csvLen = if (csv.isFile) csv.length() else 0L
                 val sampleCount = when {
                     activeSession != null && id == activeSession.id -> activeSession.samples
                     !csv.isFile -> 0L
                     else -> countCsvRows(id, csv, csvLen)
                 }
+                val mtime = maxOf(
+                    if (log.isFile) log.lastModified() else 0L,
+                    if (csv.isFile) csv.lastModified() else 0L
+                )
                 Recording(
                     id = id,
                     bytes = logLen + csvLen,
                     hasCsv = csv.isFile,
                     csvBytes = csvLen,
                     logBytes = logLen,
-                    sampleCount = sampleCount
+                    sampleCount = sampleCount,
+                    lastModifiedMs = mtime
                 )
-            }.toMutableList()
+            }
+            .sortedWith(
+                compareByDescending<Recording> { it.id == activeSession?.id }
+                    .thenByDescending { it.lastModifiedMs }
+                    .thenByDescending { it.id }
+            )
+            .toMutableList()
         val legacy = File(root, "diagnostics.log")
         if (legacy.isFile) {
             files.add(
@@ -216,7 +237,8 @@ class SessionRecorder(private val root: File) {
                     hasCsv = false,
                     csvBytes = 0L,
                     logBytes = legacy.length(),
-                    sampleCount = 0L
+                    sampleCount = 0L,
+                    lastModifiedMs = legacy.lastModified()
                 )
             )
         }
@@ -508,6 +530,101 @@ class SessionRecorder(private val root: File) {
         finished(failure)
     }
 
+    private fun moveFileAtomic(src: File, dst: File): Boolean = runCatching {
+        Files.move(src.toPath(), dst.toPath())
+        true
+    }.getOrElse {
+        runCatching { src.renameTo(dst) }.getOrDefault(false)
+    }
+
+    /**
+     * Atomically renames paired .log and .csv files for a saved session while preserving row count
+     * cache and last-modified order (rolls back .log move if .csv move fails).
+     */
+    @Synchronized fun rename(
+        oldId: String,
+        rawNewName: String,
+        finished: (String?, String?) -> Unit = { _, _ -> }
+    ) {
+        if (closed) {
+            finished(null, "记录器已关闭")
+            return
+        }
+        if (state.value.exporting) {
+            finished(null, "正在导出，请稍后重命名")
+            return
+        }
+        io.execute {
+            try {
+                if (oldId == writer?.id) {
+                    finished(null, "请先停止录制再重命名")
+                    return@execute
+                }
+                if (oldId == "diagnostics") {
+                    finished(null, "旧版诊断日志不支持重命名")
+                    return@execute
+                }
+                val existingStems = dir.listFiles().orEmpty()
+                    .filter { it.extension == "log" || it.extension == "csv" }
+                    .map { it.nameWithoutExtension }
+                    .distinct()
+                val oldLog = File(dir, "$oldId.log")
+                val oldCsv = File(dir, "$oldId.csv")
+                if (!oldLog.isFile && !oldCsv.isFile) {
+                    finished(null, "找不到指定记录")
+                    return@execute
+                }
+                val validation = validateSessionName(rawNewName, existingStems, currentId = oldId)
+                if (!validation.ok) {
+                    finished(null, validation.error)
+                    return@execute
+                }
+                val newId = checkNotNull(validation.newId)
+                if (newId == oldId) {
+                    finished(newId, null)
+                    return@execute
+                }
+                val rootResolved = dir.toPath().toAbsolutePath().normalize()
+                val newLog = File(dir, "$newId.log")
+                val newCsv = File(dir, "$newId.csv")
+                if (!newLog.toPath().toAbsolutePath().normalize().startsWith(rootResolved) ||
+                    !newCsv.toPath().toAbsolutePath().normalize().startsWith(rootResolved)
+                ) {
+                    finished(null, "非法文件名路径")
+                    return@execute
+                }
+                if (newLog.exists() || newCsv.exists()) {
+                    finished(null, "名称已存在，请换一个名称")
+                    return@execute
+                }
+
+                val hadLog = oldLog.isFile
+                val hadCsv = oldCsv.isFile
+                var movedLog = false
+                if (hadLog) {
+                    if (!moveFileAtomic(oldLog, newLog)) {
+                        finished(null, "重命名 .log 文件失败")
+                        return@execute
+                    }
+                    movedLog = true
+                }
+                if (hadCsv) {
+                    if (!moveFileAtomic(oldCsv, newCsv)) {
+                        if (movedLog) moveFileAtomic(newLog, oldLog)
+                        finished(null, "重命名 .csv 文件失败，已回滚")
+                        return@execute
+                    }
+                }
+                cachedSampleCounts.remove(oldId)?.let { cachedSampleCounts[newId] = it }
+                mutable.update { it.copy(notice = "已重命名为 $newId") }
+                refresh()
+                finished(newId, null)
+            } catch (e: Exception) {
+                finished(null, "重命名失败：${e.message}")
+            }
+        }
+    }
+
     @Synchronized fun delete(id: String) {
         if (closed) return
         io.execute {
@@ -530,7 +647,75 @@ class SessionRecorder(private val root: File) {
         io.shutdown()
     }
 
-    private companion object {
-        const val LOW_STORAGE_BYTES = 200L * 1024L * 1024L
+    companion object {
+        private const val LOW_STORAGE_BYTES = 200L * 1024L * 1024L
+        const val MAX_SESSION_NAME_LEN = 80
+        private val ILLEGAL_FS_CHARS = Regex("""[/\\:*?"<>|]""")
+        private val TRAILING_EXT = Regex("""\.(csv|log)$""", RegexOption.IGNORE_CASE)
+        private val MULTI_UNDERSCORE = Regex("""_+""")
+        private val MULTI_SPACE = Regex("""\s+""")
+        private val WINDOWS_RESERVED = Regex(
+            """^(CON|PRN|AUX|NUL|COM[1-9]|LPT[1-9])(\..*)?$""",
+            RegexOption.IGNORE_CASE
+        )
+
+        fun containsIllegalFsChars(raw: String): Boolean = ILLEGAL_FS_CHARS.containsMatchIn(raw)
+
+        /**
+         * Sanitizes a user-supplied session name for safe cross-platform (.csv / .log) storage.
+         * Supports Chinese/Unicode, ASCII, spaces, '-', '_', '.', parentheses, brackets, and '+'.
+         * Returns "" if no substantive characters remain after filtering control/illegal characters.
+         */
+        fun sanitizeSessionName(raw: String): String {
+            val noCtrl = buildString(raw.length) {
+                for (ch in raw) {
+                    if (ch.code >= 0x20 && ch.code != 0x7F) append(ch)
+                }
+            }.trim()
+            val strippedExt = noCtrl.replace(TRAILING_EXT, "")
+            val replaced = strippedExt.replace(ILLEGAL_FS_CHARS, "_")
+            val collapsed = replaced
+                .replace(MULTI_UNDERSCORE, "_")
+                .replace(MULTI_SPACE, " ")
+                .trim { it.isWhitespace() || it == '.' }
+            val hasSubstantive = collapsed.any { it != '_' && it != '.' && !it.isWhitespace() }
+            return if (hasSubstantive) collapsed else ""
+        }
+
+        fun validateSessionName(
+            raw: String,
+            existingIds: Collection<String>,
+            currentId: String? = null
+        ): RenameResult {
+            val cleaned = sanitizeSessionName(raw)
+            if (cleaned.isEmpty()) {
+                return RenameResult(
+                    ok = false,
+                    newId = null,
+                    error = "名称不能为空（已过滤非法字符 / \\ : * ? \" < > |）"
+                )
+            }
+            if (cleaned.length > MAX_SESSION_NAME_LEN) {
+                return RenameResult(
+                    ok = false,
+                    newId = null,
+                    error = "名称过长（最多 $MAX_SESSION_NAME_LEN 个字符）"
+                )
+            }
+            if (cleaned == "." || cleaned == ".." ||
+                cleaned.equals("diagnostics", ignoreCase = true) ||
+                WINDOWS_RESERVED.matches(cleaned)
+            ) {
+                return RenameResult(ok = false, newId = null, error = "不能使用系统保留名称")
+            }
+            if (currentId != null && cleaned == currentId) {
+                return RenameResult(ok = true, newId = cleaned, error = null)
+            }
+            val duplicate = existingIds.any { it != currentId && it.equals(cleaned, ignoreCase = true) }
+            if (duplicate) {
+                return RenameResult(ok = false, newId = null, error = "名称已存在，请换一个名称")
+            }
+            return RenameResult(ok = true, newId = cleaned, error = null)
+        }
     }
 }

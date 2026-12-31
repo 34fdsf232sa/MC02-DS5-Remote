@@ -7,6 +7,7 @@ import com.mc02.balance.protocol.BridgeStatusFrame
 import com.mc02.balance.protocol.TelemetryExtFrame
 import com.mc02.balance.protocol.TelemetryFrame
 import com.mc02.balance.recording.SensorColumns
+import com.mc02.balance.recording.SessionRecorder
 import com.mc02.balance.transport.WpmPowerTelemetry
 import com.mc02.balance.viewmodel.DiagnosticLog
 import kotlinx.coroutines.flow.first
@@ -357,6 +358,113 @@ class SessionRecorderTest {
             assertFalse(" TLM " in logText)
             assertFalse(" PICO " in logText)
             assertFalse(" EXT " in logText)
+        } finally {
+            log.close()
+        }
+    }
+
+    @Test fun sessionNameSanitizationAndValidationCoversChineseSpacesIllegalCharsAndCollisions() {
+        assertEquals("操场测试 P4_12-31", SessionRecorder.sanitizeSessionName("  操场测试  P4_12-31.csv  "))
+        assertEquals("Run_1_左前", SessionRecorder.sanitizeSessionName("Run/1\\左前:*?\"<>|.LOG"))
+        assertEquals("MC02 平地-起身_v4", SessionRecorder.sanitizeSessionName("MC02\u0000 平地-起身_v4..."))
+        assertEquals("", SessionRecorder.sanitizeSessionName("///\\:*?\"<>|"))
+        assertEquals("", SessionRecorder.sanitizeSessionName("   ...   "))
+
+        assertTrue(SessionRecorder.validateSessionName("操场 P4_1", listOf("old-1"), "old-1").ok)
+        assertFalse(SessionRecorder.validateSessionName("   ", listOf("old-1"), "old-1").ok)
+        assertFalse(SessionRecorder.validateSessionName("///", listOf("old-1"), "old-1").ok)
+        assertFalse(SessionRecorder.validateSessionName("CON", listOf("old-1"), "old-1").ok)
+        assertFalse(SessionRecorder.validateSessionName("aux.log", listOf("old-1"), "old-1").ok)
+        assertFalse(SessionRecorder.validateSessionName("diagnostics", listOf("old-1"), "old-1").ok)
+        assertFalse(SessionRecorder.validateSessionName("a".repeat(81), listOf("old-1"), "old-1").ok)
+        assertFalse(SessionRecorder.validateSessionName("Session_A", listOf("session_a", "old-1"), "old-1").ok)
+        assertTrue(SessionRecorder.validateSessionName("old-1", listOf("old-1"), "old-1").ok)
+    }
+
+    @Test fun renameSessionAtomicallyRenamesPairedCsvAndLogAndPreservesRowsOrderAndReopen() = runBlocking {
+        val log = DiagnosticLog(tmp.root)
+        try {
+            log.connection("WIFI_UDP", true)
+            log.receive(TelemetryFrame(seq = 1, uptimeMs = 20L))
+            log.receive(TelemetryFrame(seq = 2, uptimeMs = 40L))
+            log.connection("WIFI_UDP", false)
+            withTimeout(5000) { log.recorder.state.first { it.active == null && it.sessions.size == 1 } }
+            val oldId = log.recorder.state.value.sessions.first().id
+
+            // Rename with Chinese, space, illegal chars, and trailing .csv
+            val done = CountDownLatch(1)
+            var renamedId: String? = null
+            var renameErr: String? = null
+            log.recorder.rename(oldId, "操场测试 P4/2:好.csv") { newId, err ->
+                renamedId = newId
+                renameErr = err
+                done.countDown()
+            }
+            assertTrue(done.await(5, TimeUnit.SECONDS))
+            assertNull(renameErr)
+            assertEquals("操场测试 P4_2_好", renamedId)
+
+            val recDir = File(tmp.root, "recordings")
+            assertFalse(File(recDir, "$oldId.csv").exists())
+            assertFalse(File(recDir, "$oldId.log").exists())
+            assertTrue(File(recDir, "$renamedId.csv").isFile)
+            assertTrue(File(recDir, "$renamedId.log").isFile)
+
+            val updated = log.recorder.state.value.sessions.first()
+            assertEquals(renamedId, updated.id)
+            assertEquals(2L, updated.sampleCount)
+            assertEquals(3, export(log, true, renamedId).readLines().size)
+            assertEquals(2, export(log, false, renamedId).useLines { rows -> rows.count { " TLM " in it } })
+        } finally {
+            log.close()
+        }
+
+        val reopened = DiagnosticLog(tmp.root)
+        try {
+            withTimeout(5000) { reopened.recorder.state.first { it.sessions.isNotEmpty() } }
+            val entry = reopened.recorder.state.value.sessions.first()
+            assertEquals("操场测试 P4_2_好", entry.id)
+            assertEquals(2L, entry.sampleCount)
+        } finally {
+            reopened.close()
+        }
+    }
+
+    @Test fun renameSessionRejectsActiveLegacyEmptyAndDuplicateCollisionsWithoutCorruptingFiles() = runBlocking {
+        File(tmp.root, "diagnostics.log").writeText("legacy")
+        val log = DiagnosticLog(tmp.root)
+        try {
+            log.connection("WIFI_UDP", true)
+            log.receive(TelemetryFrame(seq = 1))
+            withTimeout(5000) { log.recorder.state.first { it.active != null } }
+            val activeId = requireNotNull(log.recorder.state.value.active)
+
+            fun tryRename(oldId: String, newName: String): Pair<String?, String?> {
+                val done = CountDownLatch(1)
+                var res: Pair<String?, String?> = null to null
+                log.recorder.rename(oldId, newName) { nid, err ->
+                    res = nid to err
+                    done.countDown()
+                }
+                assertTrue(done.await(5, TimeUnit.SECONDS))
+                return res
+            }
+
+            assertNotNull(tryRename(activeId, "录制中改名").second)
+            assertNotNull(tryRename("diagnostics", "旧日志改名").second)
+
+            log.connection("WIFI_UDP", false)
+            withTimeout(5000) { log.recorder.state.first { it.active == null && it.sessions.any { s -> s.id == activeId } } }
+            log.connection("WIFI_UDP", true)
+            log.receive(TelemetryFrame(seq = 2))
+            log.connection("WIFI_UDP", false)
+            withTimeout(5000) { log.recorder.state.first { it.active == null && it.sessions.count { s -> s.id != "diagnostics" } == 2 } }
+
+            val savedIds = log.recorder.state.value.sessions.filter { it.id != "diagnostics" }.map { it.id }
+            assertNotNull(tryRename(savedIds[0], "///").second)
+            assertNotNull(tryRename(savedIds[0], savedIds[1]).second)
+            assertTrue(File(File(tmp.root, "recordings"), "${savedIds[0]}.csv").isFile)
+            assertTrue(File(File(tmp.root, "recordings"), "${savedIds[1]}.csv").isFile)
         } finally {
             log.close()
         }
