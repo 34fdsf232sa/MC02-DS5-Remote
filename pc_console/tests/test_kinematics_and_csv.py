@@ -94,6 +94,42 @@ class KinematicsAndCsvTest(unittest.TestCase):
             self.assertTrue(ok)
             self.assertEqual(rec.list_sessions(), [])
 
+    def test_v430_active_session_flush_and_full_row_alignment(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            rec = SessionRecorder(Path(tmp))
+            sid = rec.start("UDP")
+            total = 260
+            for i in range(total):
+                if i == 50:
+                    rec.add_marker("MID_WALK")
+                rec.append_frame(proto.TelemetryFrame(seq=i & 0xFF, loop_hz=500, motor_online_mask=0x3F))
+
+            # Flush active session WITHOUT stopping (emulating live CSV download)
+            self.assertTrue(rec.flush_session(sid))
+            csv_path = rec.get_session_path(sid, "csv")
+            log_path = rec.get_session_path(sid, "log")
+            self.assertIsNotNone(csv_path)
+            self.assertIsNotNone(log_path)
+
+            with open(csv_path, "r", encoding="utf-8", newline="") as fp:
+                rows = list(csv.reader(fp))
+            self.assertEqual(len(rows), 1 + total)
+            self.assertEqual(len(rows[0]), 148)
+            self.assertEqual(len(rows[-1]), 148)
+
+            with open(log_path, "r", encoding="utf-8") as fp:
+                log_lines = fp.readlines()
+            self.assertTrue(any("MARKER MID_WALK" in ln for ln in log_lines))
+            tlm_lines = [ln for ln in log_lines if " TLM " in ln]
+            self.assertEqual(len(tlm_lines), total)
+
+            sessions = rec.list_sessions()
+            self.assertEqual(len(sessions), 1)
+            self.assertTrue(sessions[0]["active"])
+            self.assertTrue(sessions[0]["is_full_session"])
+            self.assertEqual(sessions[0]["rows"], total)
+            rec.stop()
+
 
 if __name__ == "__main__":
     unittest.main()

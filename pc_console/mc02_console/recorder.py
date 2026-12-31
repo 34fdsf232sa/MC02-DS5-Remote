@@ -528,21 +528,42 @@ class SessionRecorder:
         self._cached_rows[sid] = (size, rows)
         return rows
 
+    def flush_session(self, session_id: Optional[str] = None) -> bool:
+        """Flush buffered CSV/LOG writes for an active session before live download."""
+        with self._lock:
+            s = self._session
+            if s is None or (session_id is not None and s.session_id != session_id):
+                return False
+            try:
+                s.csv_fp.flush()
+                s.log_fp.flush()
+                if s.csv_path.is_file():
+                    self._cached_rows[s.session_id] = (s.csv_path.stat().st_size, s.samples)
+                return True
+            except OSError as exc:
+                self.error = f"強制刷盤失敗: {exc}"
+                return False
+
     def list_sessions(self) -> List[Dict[str, object]]:
         with self._lock:
             active = self._session
             out: List[Dict[str, object]] = []
             if not self.recordings_dir.is_dir():
                 return out
-            logs = sorted(self.recordings_dir.glob("*.log"), key=lambda p: p.name, reverse=True)
-            for log_p in logs:
-                sid = log_p.stem
+            stems = sorted(
+                {p.stem for p in self.recordings_dir.glob("*.log")}
+                | {p.stem for p in self.recordings_dir.glob("*.csv")},
+                reverse=True,
+            )
+            for sid in stems:
+                log_p = self.recordings_dir / f"{sid}.log"
                 csv_p = self.recordings_dir / f"{sid}.csv"
+                has_log = log_p.is_file()
+                has_csv = csv_p.is_file()
                 try:
-                    log_bytes = log_p.stat().st_size
+                    log_bytes = log_p.stat().st_size if has_log else 0
                 except OSError:
                     log_bytes = 0
-                has_csv = csv_p.is_file()
                 try:
                     csv_bytes = csv_p.stat().st_size if has_csv else 0
                 except OSError:
@@ -557,10 +578,12 @@ class SessionRecorder:
                     {
                         "id": sid,
                         "active": active is not None and active.session_id == sid,
+                        "is_full_session": True,
                         "bytes": log_bytes + csv_bytes,
                         "csv_bytes": csv_bytes,
                         "log_bytes": log_bytes,
                         "has_csv": has_csv,
+                        "has_log": has_log,
                         "rows": rows,
                     }
                 )

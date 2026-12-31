@@ -129,9 +129,9 @@
     let badgeText = "UNIT 04";
     let badgeTone = "";
 
-    const histF5Ok = Boolean(
-      tlm && tlm.rl_fault === 5
-      && isHistoricalFault5NonBlocking(
+    const histFaultOk = Boolean(
+      tlm && (tlm.rl_fault === 5 || tlm.rl_fault === 7)
+      && isHistoricalFaultNonBlocking(
         tlm,
         classifyStage0Readiness(
           online && !stale ? tlm : null,
@@ -142,7 +142,7 @@
       )
     );
 
-    if (tlm && tlm.rl_fault && !histF5Ok) {
+    if (tlm && tlm.rl_fault && !histFaultOk) {
       ghostText = "FAULT";
       badgeText = "FAULT";
       badgeTone = "fail";
@@ -866,15 +866,19 @@
       </div>`;
     }).join("");
 
-    const recActive = Boolean(st.status?.recorder?.active);
+    const recInfo = st.status?.recorder || {};
+    const recActive = Boolean(recInfo.active);
     const markerStrip = `
+      <small class="warnText">註：示波器僅保留最近 20s (1000 幀) 環形預覽緩衝，非完整錄製檔案；全時段 148 欄數據請使用本機磁碟 REC CSV。</small>
       <div class="grid-4">
         <button type="button" data-act="rec-mark:M1 標稱" ${recActive ? "" : "disabled"}>+M1 標稱</button>
         <button type="button" data-act="rec-mark:M2 階躍" ${recActive ? "" : "disabled"}>+M2 階躍</button>
         <button type="button" data-act="rec-mark:M3 打滑" ${recActive ? "" : "disabled"}>+M3 打滑</button>
         <button type="button" data-act="rec-mark:M4 異常" ${recActive ? "" : "disabled"}>+M4 異常</button>
       </div>
-      ${recActive ? "" : `<div class="between"><small>目前未在錄製中，可點擊右側快速開錄</small><button type="button" data-act="rec-start">立即開始 148 欄融合錄製</button></div>`}
+      ${recActive
+        ? `<div class="between" style="flex-wrap:wrap;gap:6px"><small class="mono">FULL-SESSION REC: <strong>${esc(recInfo.active)}</strong> (<output id="sc-rec-rows">${recInfo.samples || 0}</output> rows)</small><button type="button" data-act="tab:5" style="flex:0 0 auto">前往 06 下載完整 CSV</button></div>`
+        : `<div class="between"><small>目前未在錄製完整會話，可點擊右側快速開錄</small><button type="button" data-act="rec-start">立即開始 148 欄完整錄製</button></div>`}
     `;
 
     return bandHtml(4, "Tek 1-2-5 多通道即時示波器", "50HZ // EMA // RING-1000 // CURSOR", "", st, SVG_ICONS.checkerStrip())
@@ -994,10 +998,11 @@
         </div>
       </div>
       <div class="grid-3">
-        <label class="stack"><small>MAX VX (m/s)</small><input type="number" id="pol-vx" step="0.05" min="0" max="3.0" value="${st.uiMaxVx}"></label>
-        <label class="stack"><small>MAX WZ (rad/s)</small><input type="number" id="pol-wz" step="0.1" min="0" max="6.0" value="${st.uiMaxWz}"></label>
-        <label class="stack"><small>MAX DZ (m)</small><input type="number" id="pol-dz" step="0.005" min="0" max="0.15" value="${st.uiMaxDz}"></label>
+        <label class="stack"><small>MAX VX (≤1.20 m/s)</small><input type="number" id="pol-vx" step="0.05" min="0" max="1.20" value="${st.uiMaxVx}"></label>
+        <label class="stack"><small>MAX WZ (≤2.50 rad/s)</small><input type="number" id="pol-wz" step="0.1" min="0" max="2.50" value="${st.uiMaxWz}"></label>
+        <label class="stack"><small>MAX DZ (≤0.05 m)</small><input type="number" id="pol-dz" step="0.005" min="0" max="0.05" value="${st.uiMaxDz}"></label>
       </div>
+      <small>v4.1 安全硬上限: vx ≤ 1.20 m/s / wz ≤ 2.50 rad/s / dz ≤ 0.05 m（後端與 UI 雙重鉗位）。</small>
       <button type="button" data-act="pol-apply-limits">下發遙控限幅 [0x0B]</button>
     `;
 
@@ -1062,7 +1067,7 @@
         : (pc && pc.message ? pc.message : "尚未查詢 0x1A Stage-0 配置（預設 ramp=1200 / tau=1400 / ff=45 / timeout=3000）"));
 
     const wt = st.lastWheelTune || null;
-    const wtDraft = st.wheelTuneDraft || { wheel_gain_pct: 35, dqw_obs_scale_pct: 90, fir_alpha_pct: 50, pitch_bias_cdeg: 70 };
+    const wtDraft = st.wheelTuneDraft || { wheel_gain_pct: 0, dqw_obs_scale_pct: 100, fir_alpha_pct: 100, pitch_bias_cdeg: 0 };
     const wtUnsupported = Boolean(wt && wt.supported === false);
     const wtBadgeTxt = wtUnsupported ? "內置參數" : (wt && wt.ok ? (wt.modified ? "MODIFIED" : "DEFAULT") : "STANDBY");
     const wtBadgeCls = wtUnsupported ? "outline" : (wt && wt.ok ? (wt.modified ? "warn" : "") : "outline");
@@ -1070,7 +1075,7 @@
       ? (wt.message || WHEEL_TUNE_UNSUPPORTED_FALLBACK_MSG)
       : (wt && wt.ok
         ? `gain=${wt.wheel_gain_pct}% | dqw_obs=${wt.dqw_obs_scale_pct}% | fir_alpha=${wt.fir_alpha_pct}% | pitch_bias=${Number(wt.pitch_bias_deg).toFixed(2)}° (${wt.pitch_bias_cdeg}cdeg) | ${wt.modified ? "MOD" : "DEF"} | cfg=0x${Number(wt.config_version || 0).toString(16).padStart(8, "0").toUpperCase()}`
-        : (wt && wt.message ? wt.message : "尚未查詢 0x1B 輪控參數（BOOT-3 預設 35% / 90% / 50% / +70cdeg）"));
+        : (wt && wt.message ? wt.message : "尚未查詢 0x1B 輪控參數（v4.1 預設 0% / 100% / 100% / 0cdeg）"));
 
     const hcMap = st.hipComp || {};
     const hcIdx = Number(st.hipCompEditIdx ?? 2);
@@ -1120,6 +1125,43 @@
       "Max Temp <50°C",
       "WPM Sag <10%",
     ];
+    const teleopRes = evaluateTeleopReadiness(freshTlm, {
+      connected: Boolean(st.status?.link_connected),
+      fresh: Boolean(freshTlm),
+      stage0Active,
+      profileIdx: activeProfileIdx,
+      liveProfile: activeProf,
+      knownOffsetsMrad: st.lastHipOffsetsMrad,
+    });
+    const clampedLim = clampTeleopLimits(st.uiMaxVx, st.uiMaxWz, st.uiMaxDz);
+    const teleopHeroBody = `
+      <div class="teleop-hero">
+        <div class="between" style="flex-wrap:wrap;gap:6px">
+          <div class="row" style="flex:0 0 auto;gap:6px;flex-wrap:wrap">
+            <span id="teleop-state-badge" class="badge ${teleopRes.armed ? (teleopRes.hw_enabled ? "" : "warn") : (teleopRes.ready ? "" : "fail")}">${teleopRes.armed ? (teleopRes.hw_enabled ? "TELEOP ACTIVE" : "TELEOP STANDBY") : (teleopRes.ready ? "READY FOR 0x0C" : "WAIT / BLOCKED")}</span>
+            <span id="teleop-ds5-badge" class="badge warn" ${teleopRes.ds5_warning ? "" : "hidden"}>${esc(TELEOP_DS5_WARNING_MSG)}</span>
+            <span class="badge outline" id="teleop-lim-chip">${esc(`0x0B: vx≤${clampedLim.max_vx.toFixed(2)} / wz≤${clampedLim.max_wz.toFixed(2)} / dz≤${clampedLim.max_dz.toFixed(2)}`)}</span>
+          </div>
+          <span class="badge ${batBadgeCls}">${esc(batBadgeTxt)}</span>
+        </div>
+        <div id="teleop-live-banner" class="teleop-banner${teleopRes.hw_enabled ? " active" : ""}" ${teleopRes.armed ? "" : "hidden"}>${esc(teleopRes.banner_text || TELEOP_BANNER_STANDBY_MSG)}</div>
+        <button id="teleop-cta-btn" type="button" data-act="${teleopRes.armed ? "teleop-exit" : "teleop-enter"}" class="${teleopRes.armed ? "danger" : "primary"} teleop-hero-btn">${teleopRes.armed ? "退出遥控 / 急停 [0x0C=0]" : "一键进入遥控模式 [0x0C]"}</button>
+        <small id="teleop-readiness-line" class="${teleopRes.ready || teleopRes.armed ? "passText" : "warnText"}">${esc(teleopRes.armed ? "已解鎖無線遙控（無限時長），可使用 DS5 Single-Tap L1 起身/急停或點擊上方紅色按鈕退出。" : (teleopRes.ready ? (teleopRes.fault_notice || "就緒：點擊主按鈕將先下發 0x0B 安全限幅，收到 ACK 後立即下發 0x0C=1 進入無限時長遙控待命。") : `未就緒: ${teleopRes.blockers.join(" | ")}`))}</small>
+        <div class="well mono v63-echo" id="teleop-echo">${esc(st.lastTeleopEcho || "尚未執行一鍵進入遙控 [0x0B → 0x0C]")}</div>
+        <div class="teleop-divider stack" style="gap:6px">
+          <small>次要選項 · 定時平地起身測試（[0x0D]，到期自動上鎖）</small>
+          <div class="row" style="flex-wrap:wrap;gap:8px">
+            <div class="group" style="flex:0 0 auto;min-width:190px">
+              <button type="button" data-act="tr-preset:6000" aria-pressed="${launchDurMs === 6000}">6s</button>
+              <button type="button" data-act="tr-preset:8000" aria-pressed="${launchDurMs === 8000}">8s</button>
+              <button type="button" data-act="tr-preset:10000" aria-pressed="${launchDurMs === 10000}">10s</button>
+            </div>
+            <button type="button" data-act="pol-timed-run" class="caution-btn" style="flex:1.4">${esc(`${(launchDurMs / 1000).toFixed(launchDurMs % 1000 === 0 ? 0 : 1)}s 定时平地起身测试 [0x0D]`)}</button>
+            <button type="button" data-act="v63-sync-all" style="flex:0 0 185px">全參數同步 (0x18..0x1F)</button>
+          </div>
+        </div>
+      </div>
+    `;
     const round1Body = `
       <div class="${s0CardCls} well stack" id="s0-card" style="gap:8px">
         <div class="between" style="flex-wrap:wrap;gap:6px">
@@ -1136,22 +1178,11 @@
           <div><label>|asym| (≤0.08)</label><output id="s0-val-asym">${s0m ? `${s0m.asym.toFixed(3)}` : "--"}</output></div>
         </div>
         <small id="s0-detail" class="${s0.state === "blocked" ? "failText" : (s0.ready ? "passText" : "")}">${s0.state === "blocked" ? esc(`超限軸: ${s0.violations.join(" | ")}`) : (s0.ready ? (s0.state === "crouch_direct" ? "當前已處於蹲姿窗口，啟動後將跳過 Stage-0 直接起立。" : "平地免墊啟動就緒：可直接從垂直小腿 / 未墊車尾狀態啟動 Stage-0 -> RL。") : "等待新鮮 0x82 遙測以評估平地起立就緒狀態。")}</small>
-        <div id="s0-fault-note" class="fault5-cleared-note" ${s0.historicalFault5Cleared ? "" : "hidden"}>
+        <div id="s0-fault-note" class="fault5-cleared-note" ${s0.historicalFaultCleared ? "" : "hidden"}>
           <small class="warnText"><strong>${esc(s0.faultNotice || HISTORICAL_FAULT5_CLEARED_MSG)}</strong></small>
         </div>
       </div>
       ${renderWrapAlertHtml(st, "policy")}
-      <div class="well row" style="flex-wrap:wrap;gap:8px">
-        <div class="group" style="flex:0 0 auto;min-width:210px">
-          <button type="button" data-act="tr-preset:6000" aria-pressed="${launchDurMs === 6000}">6s</button>
-          <button type="button" data-act="tr-preset:8000" aria-pressed="${launchDurMs === 8000}">8s</button>
-          <button type="button" data-act="tr-preset:10000" aria-pressed="${launchDurMs === 10000}">10s</button>
-        </div>
-        <button type="button" data-act="pol-timed-run" class="caution-btn" style="flex:1.4">${esc(launchBtnLabel)}</button>
-        <button type="button" data-act="pol-arm:1" class="${isArmed ? "" : "primary"}" style="flex:1">解鎖遙控 [0x0C ARM]</button>
-        <button type="button" data-act="pol-arm:0" class="danger" style="flex:0 0 120px">上鎖 [0x0C]</button>
-        <button type="button" data-act="v63-sync-all" style="flex:0 0 185px">全參數同步 (0x18..0x1F)</button>
-      </div>
       <div class="between" style="flex-wrap:wrap;gap:8px">
         <strong>Run 18+ 地面安全檔位 (p0..p5 · 0x18 · P4 為主力預設)</strong>
         <button type="button" data-act="pol-profile-query" style="flex:0 0 190px;min-height:30px">查詢當前檔位 (0x18 0xFF)</button>
@@ -1182,10 +1213,10 @@
           <span class="badge ${wtBadgeCls}" id="wt-badge">${esc(wtBadgeTxt)}</span>
         </div>
         <div class="grid-4">
-          <label class="stack"><small>wheel_gain_pct (0..50, 默35)</small><input type="number" id="wt-gain" min="-1" max="50" step="1" value="${esc(wtDraft.wheel_gain_pct)}"></label>
-          <label class="stack"><small>dqw_obs_scale_pct (50..100, 默90)</small><input type="number" id="wt-dqw" min="-1" max="100" step="1" value="${esc(wtDraft.dqw_obs_scale_pct)}"></label>
-          <label class="stack"><small>fir_alpha_pct (50..100, 默50)</small><input type="number" id="wt-fir" min="-1" max="100" step="1" value="${esc(wtDraft.fir_alpha_pct)}"></label>
-          <label class="stack"><small>pitch_bias_cdeg (-300..300, 默+70)</small><input type="number" id="wt-pitch" min="-300" max="300" step="5" value="${esc(wtDraft.pitch_bias_cdeg)}"></label>
+          <label class="stack"><small>wheel_gain_pct (0..50, 默0)</small><input type="number" id="wt-gain" min="-1" max="50" step="1" value="${esc(wtDraft.wheel_gain_pct)}"></label>
+          <label class="stack"><small>dqw_obs_scale_pct (50..100, 默100)</small><input type="number" id="wt-dqw" min="-1" max="100" step="1" value="${esc(wtDraft.dqw_obs_scale_pct)}"></label>
+          <label class="stack"><small>fir_alpha_pct (50..100, 默100)</small><input type="number" id="wt-fir" min="-1" max="100" step="1" value="${esc(wtDraft.fir_alpha_pct)}"></label>
+          <label class="stack"><small>pitch_bias_cdeg (-300..300, 默0)</small><input type="number" id="wt-pitch" min="-300" max="300" step="5" value="${esc(wtDraft.pitch_bias_cdeg)}"></label>
         </div>
         <div class="row" style="flex-wrap:wrap">
           <button type="button" data-act="v63-wt:0">查詢輪控 (op=0)</button>
@@ -1221,13 +1252,12 @@
         <div class="well mono v63-echo" id="v63-hc-echo">${esc(hcEchoTxt)}</div>
       </div>
       <div class="well notice-list stack" style="gap:4px">
-        <strong>v4.2.0 BOOT-3 P4 平地實車啟動須知</strong>
-        <small>• <strong>P4 冷啟動預設 &amp; BOOT-3 輪控預設</strong>：冷啟動預設 <code>P4 stand8_full</code>（8s，<code>18.0/4.1633 Nm</code>，<code>start 40° (0.766) / run 50° (0.643)</code>，<code>timeout 4.0s</code>，Stage-0 <code>1200/1400/45/3000</code>）；<code>0x1B</code> BOOT-3 凍結預設為 <code>[35, 90, 50, +70 cdeg]</code>（<code>wheel_gain 35%</code> / <code>dqw_obs 90%</code> / <code>fir_alpha 50%</code> / <code>pitch_bias +0.70°</code>）。</small>
-        <small>• <strong>9:1 上電單髖跳圈自動恢復 (0x02 → 0x07)</strong>：未動車斷電重上電後，若單髖邊界跳變 <code>±2π/9 rad (±698 mrad = ±40°)</code>，可在失能靜止態一鍵執行 <code>0x02 → 0x07</code> 寫入 Sector 7 Flash（零上力、免重標定），或於 <code>03 POSE</code> 使用手動 <code>±1 圈</code> 預覽修正。</small>
-        <small>• <strong>≥2s 靜止再上力</strong>：失能態 Mahony <code>kp=1.50 / ki=0.02</code> 需至少靜置 2 秒收斂陀螺零偏，上力切換至運行態 <code>0.08 / 0.002</code> 前切勿搬動車體。</small>
-        <small>• <strong>歷史鎖存 fault==5 非阻塞</strong>：失能且 <code>rl_mode=0</code>、全 6 電機與 IMU 在線且即時姿態綠燈時，舊 <code>rl_fault=5</code> 不再阻塞起立。</small>
-        <small>• <strong>RF 解耦補償預設</strong>：<code>{180, 130, 240, 3000}</code>（LF/LR/RR <code>{100, 100, 0, 1800}</code>），UI 硬上限 <code>max_tau ≤ 3000 cNm</code>；在線健康髖嚴禁發 <code>0x15</code> 清錯。</small>
-        <small>• <strong>啟動前電池電壓檢查</strong>：建議靜置電壓 <strong>≥ 23.0 V</strong>；實測 Run 1 峰值負載 <code>295.5 W / 15.34 A</code> 時母線電壓由 <code>22.70 V</code> 壓降至 <code>19.26 V</code>，低電量測試前請先充電或監控 WPM-PRO 壓降。</small>
+        <strong>v4.3.0 v4.1 無限時長 DS5 遙控須知</strong>
+        <small>• <strong>一鍵進入遙控模式 [0x0C]</strong>：點擊上方置頂主按鈕自動依序執行 <code>0x0B → ACK → 0x0C=1</code>。待命態輕點 DS5 <code>L1</code> 起身並鎖定使能，再點 <code>L1</code> 或按 <code>○</code> 0ms 急停；<code>ds5_online=0</code> 僅提示非阻塞提醒「请打开 DS5 手柄」。</small>
+        <small>• <strong>v4.1 安全限幅與輪控預設</strong>：<code>0x0B</code> 推薦預設 <code>0.70 / 1.20 / 0.05</code>（硬上限 <code>vx ≤ 1.20 m/s / wz ≤ 2.50 rad/s / dz ≤ 0.05 m</code>，L2/R2 主動升降預設開啟）；<code>0x1B</code> v4.1 預設為 <code>[0, 100, 100, 0]</code>。</small>
+        <small>• <strong>歷史鎖存 fault==5 / fault==7 非阻塞</strong>：失能且 <code>rl_mode=0</code>、全 6 電機與 IMU 在線、<code>||gyro|| ≤ 0.40 rad/s</code> 且即時姿態綠燈時，舊 <code>rl_fault=5</code>（超限）與 <code>rl_fault=7</code>（起身超時）不再阻塞進入遙控或起立。</small>
+        <small>• <strong>9:1 上電單髖跳圈自動恢復 (0x02 → 0x07)</strong>：未動車斷電重上電後，若單髖邊界跳變 <code>±2π/9 rad (±698 mrad = ±40°)</code>，可在失能靜止態一鍵執行 <code>0x02 → 0x07</code> 寫入 Sector 7 Flash（零上力、免重標定）。</small>
+        <small>• <strong>≥2s 靜止再上力 &amp; 電池檢查</strong>：上力前靜置至少 2 秒讓 Mahony 收斂陀螺零偏；建議靜置電壓 <strong>≥ 23.0 V</strong>（實測 Run 1 峰值 <code>295.5 W / 15.34 A</code> 壓降至 <code>19.26 V</code>）。</small>
       </div>
       <div class="between">
         <strong>Round 1 即時 8 項安全篩查 (RL 運行態)</strong>
@@ -1253,7 +1283,7 @@
     const disarmedNow = !tlm.is_armed && !tlm.is_hw_enabled && !tlm.is_ds5_deadman;
     const v63QuickBody = `
       <div class="v63-sync-strip">
-        <span class="badge knock">${esc(specs.firmware_sync_tag || "v6.3 Wave 2 · BOOT-3 P4 · 自适应")}</span>
+        <span class="badge knock">${esc(specs.firmware_sync_tag || "v6.3 v4.1 · P4 · 零PID连续巡航")}</span>
         <div class="bus-iso-chip"><strong>FDCAN1</strong><span>${esc(specs.bus_fdcan1_summary || "FDCAN1: 四髖 CyberGear (LF=5, LR=3, RF=4, RR=2)")}</span></div>
         <div class="bus-iso-chip"><strong>FDCAN2</strong><span>${esc(specs.bus_fdcan2_summary || "FDCAN2: 雙輪電調 / 雲台 (硬隔離)")}</span></div>
       </div>
@@ -1275,15 +1305,16 @@
       </div>
     `;
 
-    return bandHtml(5, "策略參數、模態與 Run 18+ 平地安全配置", "0x09..0x1F // RUN 18+ // STAGE-0 // 0x1B // 0x1F", "", st, SVG_ICONS.radarDome())
+    return bandHtml(5, "無限時長遙控、策略參數與 v4.1 安全配置", "0x0B/0x0C TELEOP // 0x09..0x1F // v4.1", "", st, SVG_ICONS.radarDome())
       + `<div class="panels">
-        ${panel(1, "起身模式與 360° 自扶正", "0x0F // 0x10", standupBody, true, { dotTitle: "POLICY", ghost: "RL-RUN", spotTitle: true })}
-        ${panel(2, "被動總線節點、門控與 6D 輸出", "0x82 + 0x86", passiveBody, false, { dotTitle: "BUS NODES" })}
-        ${panel(3, "底盤模態、網路模型與解鎖", "0x11 // 0x09 // 0x0C", modelBody, false, { dotTitle: "RL MODEL" })}
-        ${panel(4, "力矩縮放與遙控限幅", "0x0A // 0x0B", limitsBody, false, { dotTitle: "TORQUE" })}
-        ${panel(5, "定時試運行與 DWT 算力負載", "0x0D // 0x0E", benchBody, true, { dotTitle: "DWT CPU", oledAccent: true })}
-        ${panel(6, "Stage-0 平地就緒、P0..P5 檔位、0x1A/0x1B/0x1F 與篩查", "RUN 18+ // 0x18 // 0x1A // 0x1B // 0x1F", round1Body, true, { dotTitle: "RUN 18+" })}
-        ${panel(7, "v6.3 总线硬隔离、0x17 只读预检与 0x19 蜂鸣器", "0x13..0x19 // BUS ISOLATION", v63QuickBody, true, { dotTitle: "PREFLIGHT" })}
+        ${panel(1, "一鍵進入無線遙控模式 (無限時長)", "0x0B -> 0x0C // SINGLE-TAP L1", teleopHeroBody, true, { dotTitle: "TELEOP 0X0C", ghost: "TELEOP", oledAccent: true, spotTitle: true })}
+        ${panel(2, "起身模式與 360° 自扶正", "0x0F // 0x10", standupBody, true, { dotTitle: "POLICY", ghost: "RL-RUN" })}
+        ${panel(3, "被動總線節點、門控與 6D 輸出", "0x82 + 0x86", passiveBody, false, { dotTitle: "BUS NODES" })}
+        ${panel(4, "底盤模態、網路模型與解鎖", "0x11 // 0x09 // 0x0C", modelBody, false, { dotTitle: "RL MODEL" })}
+        ${panel(5, "力矩縮放與遙控限幅", "0x0A // 0x0B", limitsBody, false, { dotTitle: "TORQUE" })}
+        ${panel(6, "定時試運行與 DWT 算力負載", "0x0D // 0x0E", benchBody, true, { dotTitle: "DWT CPU", oledAccent: true })}
+        ${panel(7, "Stage-0 平地就緒、P0..P5 檔位、0x1A/0x1B/0x1F 與篩查", "v4.1 // 0x18 // 0x1A // 0x1B // 0x1F", round1Body, true, { dotTitle: "V4.1 CFG" })}
+        ${panel(8, "v6.3 总线硬隔离、0x17 只读预检与 0x19 蜂鸣器", "0x13..0x19 // BUS ISOLATION", v63QuickBody, true, { dotTitle: "PREFLIGHT" })}
       </div>`;
   }
 
@@ -1309,7 +1340,7 @@
       <div class="row" style="flex-wrap:wrap">
         <button type="button" data-act="cli-pause" aria-pressed="${st.cliPaused}">${st.cliPaused ? "恢復捲動" : "暫停捲動"}</button>
         <button type="button" data-act="cli-clear">清空終端視窗</button>
-        <a href="/api/cli/export" download="mc02_cli_log.txt" style="flex:1;text-decoration:none"><button type="button" style="width:100%">匯出文字日誌 (.txt)</button></a>
+        <a href="/api/cli/export" download="mc02_cli_log.txt" style="flex:1;text-decoration:none"><button type="button" style="width:100%">匯出終端文字日誌 (.txt · 僅 CLI 緩衝，非 148 欄 CSV)</button></a>
         ${status.link_mode === "demo" ? `<button type="button" data-act="cli-demo-inj:fdcan_warn">FDCAN 告警</button><button type="button" data-act="cli-demo-inj:utf8_split">UTF-8 分片</button><button type="button" data-act="cli-demo-inj:rl_profile">rl profile</button><button type="button" data-act="cli-demo-inj:rl_dump">rl dump</button>` : ""}
       </div>
       <div class="well stack" style="gap:6px">
@@ -1389,15 +1420,17 @@
     const isRec = Boolean(rec.active);
     const sessionsHtml = (rec.sessions || []).map((s) => `
       <div class="well stack" style="gap:6px">
-        <div class="between">
+        <div class="between" style="flex-wrap:wrap;gap:6px">
           <strong class="mono">${esc(s.id)}</strong>
-          ${s.active ? `<span class="badge fail">RECORDING</span>` : `<span class="badge outline">${s.rows} rows</span>`}
+          <div class="row" style="flex:0 0 auto;gap:4px">
+            <span class="badge ${s.active ? "fail" : "outline"}" ${s.active ? `id="rec-active-rows"` : ""}>${s.active ? `RECORDING · FULL-SESSION CSV (${s.rows} rows)` : `FULL-SESSION CSV · ${s.rows} rows`}</span>
+          </div>
         </div>
-        <div class="between">
-          <small>總大小 ${fmtBytes(s.bytes)} (CSV ${fmtBytes(s.csv_bytes)})</small>
+        <div class="between" style="flex-wrap:wrap;gap:6px">
+          <small>總大小 ${fmtBytes(s.bytes)} (CSV ${fmtBytes(s.csv_bytes)} / LOG ${fmtBytes(s.log_bytes || 0)} · 下載前自動 Flush)</small>
           <div class="row" style="flex:0 0 auto">
-            ${s.has_csv ? `<a href="/api/recordings/${encodeURIComponent(s.id)}/csv" download><button type="button">下載 CSV</button></a>` : ""}
-            <a href="/api/recordings/${encodeURIComponent(s.id)}/log" download><button type="button">下載 LOG</button></a>
+            ${s.has_csv ? `<a href="/api/recordings/${encodeURIComponent(s.id)}/csv" download><button type="button">下載完整 CSV (${s.rows} 列)</button></a>` : ""}
+            ${s.has_log !== false ? `<a href="/api/recordings/${encodeURIComponent(s.id)}/log" download><button type="button">下載會話 LOG</button></a>` : ""}
             <button type="button" data-act="rec-del:${esc(s.id)}" ${s.active ? "disabled" : ""} class="${st.pendingDel === s.id ? "danger" : ""}">${st.pendingDel === s.id ? "確認刪除" : "刪除"}</button>
           </div>
         </div>
@@ -1405,10 +1438,11 @@
     `).join("") || "<p>尚無本機錄製檔案</p>";
 
     const recPanel = `
-      <div class="between">
-        <span class="badge knock">148-COL SCHEMA (134+14 WPM)</span>
+      <div class="between" style="flex-wrap:wrap;gap:6px">
+        <span class="badge knock">FULL-SESSION 148-COL CSV (134+14 WPM)</span>
         <span class="badge ${isRec ? "fail" : "warn"}">${isRec ? "REC STREAMING" : "IDLE"}</span>
       </div>
+      <small>完整會話 148 欄磁碟 CSV（與 .log 同步落盤，下載進行中會話前自動 Flush；與上方 <code>04 SCOPE</code> 20s 環形緩衝及左側 CLI <code>.txt</code> 不同）。</small>
       <div class="matrix" style="--cols:5">
         <div><label>錄製時長</label><output id="rc-elapsed">${fmtClockMs(rec.elapsed_ms)}</output></div>
         <div><label>樣本列數</label><output id="rc-rows">${rec.samples || 0}</output></div>
@@ -1534,7 +1568,33 @@
   const HIP_CODES = ["LF", "LR", "RF", "RR"];
   const HIP_ZERO_CUSTOM_LIMIT_MRAD = 12500;
   const HIP_WRAP_SAFETY_CONFIRM_MSG = "仅在未动车/物理姿态与对侧对称时使用";
-  const HISTORICAL_FAULT5_CLEARED_MSG = "上次锁存故障: 超限 (已修正，可直接起立)";
+  const HISTORICAL_FAULT5_CLEARED_MSG = "上次锁存故障: 超限 (已修正，可直接进遥控)";
+  const HISTORICAL_FAULT7_CLEARED_MSG = "上次锁存故障: 起身超时 (已就绪，可直接进遥控)";
+  const TELEOP_DEFAULTS = { max_vx: 0.70, max_wz: 1.20, max_dz: 0.05 };
+  const TELEOP_HARD_CAPS = { max_vx: 1.20, max_wz: 2.50, max_dz: 0.05 };
+  const TELEOP_STATIONARY_GYRO_MAX_RAD_S = 0.40;
+  const TELEOP_DS5_WARNING_MSG = "请打开 DS5 手柄";
+  const TELEOP_BANNER_STANDBY_MSG = "遥控待命已就绪 (无限时长) · 轻点一下 DS5 L1 起身并锁定使能 · 再点 L1 或按 ○ 0ms 急停";
+  const TELEOP_BANNER_ACTIVE_MSG = "遥控行驶中 · 左摇杆前后 / 右摇杆转向 / L2·R2 主动升降 (±5cm) · 再点 L1 或 ○ 急停";
+
+  function clampTeleopLimits(vx, wz, dz) {
+    const pick = (v, def, cap) => {
+      const n = (v === null || v === undefined || v === "") ? def : Number(v);
+      const safe = Number.isFinite(n) ? n : def;
+      return Math.round(Math.max(0, Math.min(cap, safe)) * 10000) / 10000;
+    };
+    return {
+      max_vx: pick(vx, TELEOP_DEFAULTS.max_vx, TELEOP_HARD_CAPS.max_vx),
+      max_wz: pick(wz, TELEOP_DEFAULTS.max_wz, TELEOP_HARD_CAPS.max_wz),
+      max_dz: pick(dz, TELEOP_DEFAULTS.max_dz, TELEOP_HARD_CAPS.max_dz),
+    };
+  }
+
+  function historicalFaultClearedMessage(rlFault) {
+    if (Number(rlFault) === 5) return HISTORICAL_FAULT5_CLEARED_MSG;
+    if (Number(rlFault) === 7) return HISTORICAL_FAULT7_CLEARED_MSG;
+    return "";
+  }
 
   function hipWrapDeltaOffsetMrad(hipIdx, removeTurnsM) {
     if (!Number.isInteger(hipIdx) || hipIdx < 0 || hipIdx > 3 || !Number.isInteger(removeTurnsM)) {
@@ -1703,42 +1763,62 @@
     </div>`;
   }
 
-  function isHistoricalFault5NonBlocking(tlm, stage0Res) {
+  function isHistoricalFaultNonBlocking(tlm, stage0Res) {
     if (!tlm || !stage0Res || !stage0Res.ready) return false;
+    const f = Number(tlm.rl_fault || 0);
+    if (f !== 5 && f !== 7) return false;
+    if (!Array.isArray(tlm.gyro_rad_s) || tlm.gyro_rad_s.length !== 3) return false;
+    const g = tlm.gyro_rad_s.map(Number);
+    if (!g.every(Number.isFinite)) return false;
+    const gyroNorm = Math.hypot(g[0], g[1], g[2]);
     return (
       !tlm.is_armed
       && !tlm.is_hw_enabled
       && !tlm.is_ds5_deadman
       && Number(tlm.rl_mode || 0) === 0
-      && Number(tlm.rl_fault || 0) === 5
       && (Number(tlm.motor_online_mask || 0) & 0x3F) === 0x3F
       && Boolean(tlm.are_hips_online)
       && Boolean(tlm.are_wheels_online)
       && Boolean(tlm.is_imu_online)
+      && gyroNorm <= TELEOP_STATIONARY_GYRO_MAX_RAD_S
     );
   }
 
+  function isHistoricalFault5NonBlocking(tlm, stage0Res) {
+    return Boolean(tlm && Number(tlm.rl_fault || 0) === 5 && isHistoricalFaultNonBlocking(tlm, stage0Res));
+  }
+
   function applyFaultPolicyJs(result, tlm) {
+    result.historicalFaultCleared = false;
+    result.historicalFaultCode = 0;
     result.historicalFault5Cleared = false;
+    result.historicalFault7Cleared = false;
     result.faultBlocked = false;
     result.faultNotice = "";
     if (!tlm || (Number(tlm.rl_fault || 0) === 0 && Number(tlm.rl_mode || 0) !== 3)) {
       return result;
     }
-    if (isHistoricalFault5NonBlocking(tlm, result)) {
-      result.historicalFault5Cleared = true;
-      result.faultNotice = HISTORICAL_FAULT5_CLEARED_MSG;
+    if (isHistoricalFaultNonBlocking(tlm, result)) {
+      const fCode = Number(tlm.rl_fault || 0);
+      result.historicalFaultCleared = true;
+      result.historicalFaultCode = fCode;
+      result.historicalFault5Cleared = fCode === 5;
+      result.historicalFault7Cleared = fCode === 7;
+      result.faultNotice = historicalFaultClearedMessage(fCode);
       return result;
     }
     const axes = Array.isArray(result.violatingAxes) ? result.violatingAxes.slice() : [];
     const viols = Array.isArray(result.violations) ? result.violations.slice() : [];
+    const fCode = Number(tlm.rl_fault || 0);
+    const gOk = Array.isArray(tlm.gyro_rad_s) && tlm.gyro_rad_s.length === 3 && tlm.gyro_rad_s.map(Number).every(Number.isFinite);
+    const gNorm = gOk ? Math.hypot(...tlm.gyro_rad_s.map(Number)) : Infinity;
     let msg = "";
     if (Number(tlm.rl_mode || 0) === 3) {
-      msg = `rl_mode=3 故障鎖態 (${tlm.rl_fault_name || `fault=${tlm.rl_fault}`})`;
+      msg = `rl_mode=3 故障鎖態 (${tlm.rl_fault_name || `fault=${fCode}`})`;
       if (!axes.includes("fault")) axes.push("fault");
       viols.push(msg);
-    } else if (Number(tlm.rl_fault || 0) !== 5 && Number(tlm.rl_fault || 0) !== 0) {
-      msg = `鎖存故障 ${tlm.rl_fault_name || `fault=${tlm.rl_fault}`} 不可自動放行`;
+    } else if (fCode !== 5 && fCode !== 7 && fCode !== 0) {
+      msg = `鎖存故障 ${tlm.rl_fault_name || `fault=${fCode}`} 不可自動放行`;
       if (!axes.includes("fault")) axes.push("fault");
       viols.push(msg);
     } else if ((Number(tlm.motor_online_mask || 0) & 0x3F) !== 0x3F
@@ -1746,8 +1826,12 @@
       msg = `電機/IMU 未全部在線 (mask=0x${(Number(tlm.motor_online_mask || 0) & 0x3F).toString(16).toUpperCase().padStart(2, "0")})`;
       if (!axes.includes("nodes")) axes.push("nodes");
       viols.push(msg);
+    } else if (!gOk || gNorm > TELEOP_STATIONARY_GYRO_MAX_RAD_S) {
+      msg = `陀螺儀未靜止 (||gyro||=${Number.isFinite(gNorm) ? gNorm.toFixed(3) : "--"} > 0.40 rad/s)`;
+      if (!axes.includes("gyro")) axes.push("gyro");
+      viols.push(msg);
     } else {
-      msg = "上次鎖存故障: 超限 (當前姿態尚未恢復綠燈)";
+      msg = `上次鎖存故障: ${fCode === 7 ? "起身超时" : "超限"} (當前姿態尚未恢復綠燈)`;
     }
     result.state = "blocked";
     result.stateNum = 3;
@@ -1759,6 +1843,67 @@
     result.violatingAxes = axes;
     result.violations = viols;
     return result;
+  }
+
+  function evaluateTeleopReadiness(tlm, opts = {}) {
+    const connected = opts.connected !== undefined ? Boolean(opts.connected) : true;
+    const fresh = opts.fresh !== undefined ? Boolean(opts.fresh) : true;
+    const stage0Active = opts.stage0Active !== undefined ? Boolean(opts.stage0Active) : true;
+    const profileIdx = opts.profileIdx !== undefined ? Number(opts.profileIdx) : 4;
+    const liveProfile = opts.liveProfile || null;
+    const knownOffsetsMrad = opts.knownOffsetsMrad || null;
+    const stage0 = classifyStage0Readiness(connected && fresh ? tlm : null, stage0Active, profileIdx, liveProfile);
+    const armed = Boolean(tlm && tlm.is_armed);
+    const hwEnabled = Boolean(tlm && tlm.is_hw_enabled);
+    const ds5Online = Boolean(tlm && tlm.is_ds5_online);
+    const ds5Warning = Boolean(tlm && !tlm.is_ds5_online);
+    const bannerText = armed ? (hwEnabled ? TELEOP_BANNER_ACTIVE_MSG : TELEOP_BANNER_STANDBY_MSG) : "";
+    let gyroNorm = null;
+    let gyroOk = false;
+    if (tlm && Array.isArray(tlm.gyro_rad_s) && tlm.gyro_rad_s.length === 3) {
+      const g = tlm.gyro_rad_s.map(Number);
+      if (g.every(Number.isFinite)) {
+        gyroNorm = Math.round(Math.hypot(g[0], g[1], g[2]) * 10000) / 10000;
+        gyroOk = gyroNorm <= TELEOP_STATIONARY_GYRO_MAX_RAD_S;
+      }
+    }
+    const wrap = detectHipWrap(tlm, { connected, fresh, knownOffsetsMrad });
+    const blockers = [];
+    if (!connected || !fresh || !tlm) {
+      blockers.push("無新鮮 0x82 遙測（未連線或 >500 ms 逾時）");
+    } else {
+      if (tlm.is_armed || tlm.is_hw_enabled || tlm.is_ds5_deadman || Number(tlm.rl_mode || 0) !== 0) {
+        blockers.push(Number(tlm.rl_mode || 0) === 3 ? `rl_mode=3 故障鎖態 (${tlm.rl_fault_name || tlm.rl_fault})` : `非失能待命態 (armed=${tlm.is_armed ? 1 : 0}, hw=${tlm.is_hw_enabled ? 1 : 0}, mode=${tlm.rl_mode || 0})`);
+      }
+      if ((Number(tlm.motor_online_mask || 0) & 0x3F) !== 0x3F || !tlm.are_hips_online || !tlm.are_wheels_online || !tlm.is_imu_online) {
+        blockers.push(`傳感器/電機未全在線 (mask=0x${(Number(tlm.motor_online_mask || 0) & 0x3F).toString(16).toUpperCase().padStart(2, "0")})`);
+      }
+      if (!gyroOk) {
+        blockers.push(gyroNorm === null ? "陀螺儀讀數異常" : `陀螺儀未靜止 (||gyro||=${gyroNorm.toFixed(3)} > 0.40 rad/s)`);
+      }
+      if (!stage0.ready) {
+        if (stage0.faultNotice && !blockers.includes(stage0.faultNotice)) blockers.push(stage0.faultNotice);
+        (stage0.violations || []).forEach((v) => { if (!blockers.includes(v)) blockers.push(v); });
+        if (!stage0.faultNotice && !(stage0.violations || []).length) blockers.push("當前姿態未滿足起立就緒條件");
+      }
+      if (wrap.detected) blockers.push(wrap.summary || "檢測到 9:1 上電單髖跳圈，請先執行 0x02→0x07 修正");
+    }
+    return {
+      ready: blockers.length === 0,
+      armed,
+      hw_enabled: hwEnabled,
+      ds5_online: ds5Online,
+      ds5_warning: ds5Warning,
+      ds5_warning_message: ds5Warning ? TELEOP_DS5_WARNING_MSG : "",
+      gyro_norm_rad_s: gyroNorm,
+      wrap_detected: Boolean(wrap.detected),
+      stage0,
+      historical_fault_cleared: Boolean(stage0.historicalFaultCleared),
+      historical_fault_code: Number(stage0.historicalFaultCode || 0),
+      fault_notice: String(stage0.faultNotice || ""),
+      blockers,
+      banner_text: bannerText,
+    };
   }
 
   function resolveActiveProfileIdx(st) {
@@ -1831,7 +1976,10 @@
         metrics: null,
         violatingAxes: [],
         violations: [],
+        historicalFaultCleared: false,
+        historicalFaultCode: 0,
         historicalFault5Cleared: false,
+        historicalFault7Cleared: false,
         faultBlocked: false,
         faultNotice: "",
       };
@@ -1965,9 +2113,20 @@
     HIP_CODES,
     HIP_WRAP_SAFETY_CONFIRM_MSG,
     HISTORICAL_FAULT5_CLEARED_MSG,
+    HISTORICAL_FAULT7_CLEARED_MSG,
+    TELEOP_DEFAULTS,
+    TELEOP_HARD_CAPS,
+    TELEOP_STATIONARY_GYRO_MAX_RAD_S,
+    TELEOP_DS5_WARNING_MSG,
+    TELEOP_BANNER_STANDBY_MSG,
+    TELEOP_BANNER_ACTIVE_MSG,
+    clampTeleopLimits,
+    historicalFaultClearedMessage,
     hipWrapDeltaOffsetMrad,
     detectHipWrap,
+    isHistoricalFaultNonBlocking,
     isHistoricalFault5NonBlocking,
+    evaluateTeleopReadiness,
     renderLinkTab,
     renderInputTab,
     renderPoseTab,

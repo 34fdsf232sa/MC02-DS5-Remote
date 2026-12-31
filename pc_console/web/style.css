@@ -1715,6 +1715,41 @@ canvas {
   padding: 4px 8px;
 }
 
+.teleop-hero {
+  display: grid;
+  gap: 10px;
+}
+
+.teleop-hero-btn {
+  width: 100%;
+  min-height: 54px;
+  font-size: 16px;
+  font-weight: 800;
+  letter-spacing: 0.02em;
+}
+
+.teleop-banner {
+  border: 1px solid var(--caution);
+  border-left: 4px solid var(--caution);
+  background: var(--cautionSurface);
+  padding: 10px 12px;
+  font: 700 13px/1.45 var(--mono);
+  color: var(--cautionInk);
+}
+
+.teleop-banner.active {
+  border-color: var(--passInk);
+  border-left-color: var(--spot);
+  background: var(--passSurface);
+  color: var(--passInk);
+}
+
+.teleop-divider {
+  border-top: 1px dashed var(--hairline);
+  margin-top: 4px;
+  padding-top: 10px;
+}
+
 [hidden] {
   display: none !important;
 }
