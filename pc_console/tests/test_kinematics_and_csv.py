@@ -1,8 +1,10 @@
 import csv
+import os
 import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 PC_CONSOLE_DIR = Path(__file__).resolve().parents[1]
 if str(PC_CONSOLE_DIR) not in sys.path:
@@ -10,7 +12,13 @@ if str(PC_CONSOLE_DIR) not in sys.path:
 
 from mc02_console import kinematics as kin
 from mc02_console import protocol as proto
-from mc02_console.recorder import SENSOR_COLUMNS, SessionRecorder
+from mc02_console.recorder import (
+    MAX_SESSION_NAME_LEN,
+    SENSOR_COLUMNS,
+    SessionRecorder,
+    sanitize_session_name,
+    validate_session_name,
+)
 
 
 class KinematicsAndCsvTest(unittest.TestCase):
@@ -129,6 +137,147 @@ class KinematicsAndCsvTest(unittest.TestCase):
             self.assertTrue(sessions[0]["is_full_session"])
             self.assertEqual(sessions[0]["rows"], total)
             rec.stop()
+
+    def test_v432_session_name_sanitization_validation_and_atomic_rename(self):
+        # 1. Sanitization
+        self.assertEqual(sanitize_session_name("  操场测试   1.csv  "), "操场测试 1")
+        self.assertEqual(sanitize_session_name("run_A.LOG"), "run_A")
+        self.assertEqual(sanitize_session_name("run_A.csv.log"), "run_A.csv")
+        self.assertEqual(sanitize_session_name("P4 (操场) [ok]+1.2"), "P4 (操场) [ok]+1.2")
+        self.assertEqual(sanitize_session_name("a/b\\c:d*e?f\"g<h>i|j"), "a_b_c_d_e_f_g_h_i_j")
+        self.assertEqual(sanitize_session_name("a___b   c\x00\x1f\x7f\u200b"), "a_b c")
+        self.assertEqual(sanitize_session_name("  ..操场测试 1..  "), "操场测试 1")
+        for empty_raw in ("", "   ", "///", "...", "___", " ._. ", ".csv", ".LOG", "\x00\x07"):
+            self.assertEqual(sanitize_session_name(empty_raw), "", msg=f"raw={empty_raw!r}")
+
+        # 2. Validation
+        existing = ["MC02-old", "操场测试 1", "CaseCheck"]
+        ok, cleaned, err = validate_session_name("新测试 (操场) 2.csv", existing)
+        self.assertTrue(ok)
+        self.assertEqual(cleaned, "新测试 (操场) 2")
+        self.assertEqual(err, "")
+
+        # 80 chars allowed, 81 chars rejected
+        self.assertTrue(validate_session_name("测" * MAX_SESSION_NAME_LEN, existing)[0])
+        self.assertFalse(validate_session_name("测" * (MAX_SESSION_NAME_LEN + 1), existing)[0])
+
+        for bad in (
+            "",
+            "   ",
+            ".",
+            "..",
+            "///",
+            "diagnostics",
+            "DIAGNOSTICS",
+            "CON",
+            "prn",
+            "AUX",
+            "nul",
+            "COM1",
+            "com9",
+            "LPT1",
+            "lpt9",
+            "con.txt",
+            "NUL.log",
+            "mc02-old",
+            "操场测试 1",
+        ):
+            v_ok, _, v_err = validate_session_name(bad, existing)
+            self.assertFalse(v_ok, msg=f"Expected reject for {bad!r}")
+            self.assertTrue(v_err)
+
+        # current_id exclusion allows same name and case-only rename
+        self.assertTrue(validate_session_name("casecheck", existing, current_id="CaseCheck")[0])
+        self.assertTrue(validate_session_name("CaseCheck", existing, current_id="CaseCheck")[0])
+
+        # 3. Atomic paired rename, rollback, cache migration, traversal & sort order
+        with tempfile.TemporaryDirectory() as tmp:
+            rec = SessionRecorder(Path(tmp))
+            # Create older session first
+            sid_old = rec.start("UDP")
+            rec.append_frame(proto.TelemetryFrame(seq=1, loop_hz=500, motor_online_mask=0x3F))
+            rec.stop()
+            for ext in ("csv", "log"):
+                p = rec.get_session_path(sid_old, ext)
+                os.utime(p, (1700000100.0, 1700000100.0))
+            ok_old, _, old_renamed = rec.rename_session(sid_old, "Z_old")
+            self.assertTrue(ok_old)
+            self.assertEqual(old_renamed, "Z_old")
+
+            # Create newer session with 5 rows
+            sid_new = rec.start("UDP")
+            for i in range(5):
+                rec.append_frame(proto.TelemetryFrame(seq=i, loop_hz=500, motor_online_mask=0x3F))
+            # Reject while active
+            ok_act, _, _ = rec.rename_session(sid_new, "操场测试 1")
+            self.assertFalse(ok_act)
+            rec.stop()
+            for ext in ("csv", "log"):
+                p = rec.get_session_path(sid_new, ext)
+                os.utime(p, (1700000900.0, 1700000900.0))
+
+            # Populate row cache and capture mtime/content
+            rec.list_sessions()
+            old_csv = rec.get_session_path(sid_new, "csv")
+            old_log = rec.get_session_path(sid_new, "log")
+            csv_bytes_before = old_csv.read_bytes()
+            log_bytes_before = old_log.read_bytes()
+            mtime_before = old_csv.stat().st_mtime
+
+            # Reject missing, traversal, duplicate
+            self.assertFalse(rec.rename_session("nonexistent", "OK")[0])
+            self.assertFalse(rec.rename_session("../evil", "OK")[0])
+            self.assertIsNone(rec.get_session_path("../evil", "csv"))
+            self.assertFalse(rec.rename_session(sid_new, "z_old")[0])
+
+            # Rollback when 2nd file in pair fails to rename
+            orig_rename = Path.rename
+            calls = {"n": 0}
+
+            def flaky_rename(self_p: Path, target_p: Path) -> Path:
+                calls["n"] += 1
+                if calls["n"] == 2:
+                    raise OSError("simulated rename failure")
+                return orig_rename(self_p, target_p)
+
+            with mock.patch.object(Path, "rename", flaky_rename):
+                ok_rb, msg_rb, new_rb = rec.rename_session(sid_new, "回滚测试")
+            self.assertFalse(ok_rb)
+            self.assertIsNone(new_rb)
+            self.assertIn("回滾", msg_rb)
+            self.assertTrue(old_csv.is_file())
+            self.assertTrue(old_log.is_file())
+            self.assertIsNone(rec.get_session_path("回滚测试", "csv"))
+
+            # Successful paired rename to Chinese + space (starting with A_, still newer than Z_old!)
+            ok_ren, _, new_id = rec.rename_session(sid_new, "A 操场测试 1.csv")
+            self.assertTrue(ok_ren)
+            self.assertEqual(new_id, "A 操场测试 1")
+            self.assertNotIn(sid_new, rec._cached_rows)
+            self.assertEqual(rec._cached_rows["A 操场测试 1"][1], 5)
+
+            new_csv = rec.get_session_path("A 操场测试 1", "csv")
+            new_log = rec.get_session_path("A 操场测试 1", "log")
+            self.assertIsNotNone(new_csv)
+            self.assertIsNotNone(new_log)
+            self.assertEqual(new_csv.read_bytes(), csv_bytes_before)
+            self.assertEqual(new_log.read_bytes(), log_bytes_before)
+            self.assertAlmostEqual(new_csv.stat().st_mtime, mtime_before, places=2)
+
+            # Active session stays first, then newer mtime ("A 操场测试 1") above older ("Z_old")
+            sessions = rec.list_sessions()
+            self.assertEqual([s["id"] for s in sessions], ["A 操场测试 1", "Z_old"])
+            self.assertEqual(sessions[0]["rows"], 5)
+
+            sid_active = rec.start("DEMO")
+            sessions_with_active = rec.list_sessions()
+            self.assertEqual([s["id"] for s in sessions_with_active], [sid_active, "A 操场测试 1", "Z_old"])
+            rec.stop()
+
+            # Case-only rename works on both NTFS and POSIX
+            ok_case, _, case_id = rec.rename_session("Z_old", "z_OLD")
+            self.assertTrue(ok_case)
+            self.assertEqual(case_id, "z_OLD")
 
 
 if __name__ == "__main__":

@@ -130,6 +130,13 @@
     cliEvents: [],
     cliBuses: [],
     pendingDel: null,
+    renamingSessionId: null,
+    renameDraft: "",
+    renameError: "",
+    quickRenameId: null,
+    quickRenameDraft: "",
+    quickRenameError: "",
+    renameSource: null,
     palette: {},
     _lastDitherTheme: null,
     _lastGhostText: "",
@@ -638,7 +645,7 @@
       }
     }
 
-    put("footer-left", `MC02 PC CONSOLE v${st.version || "4.3.1"} // ORBIT × DITHER // PROTOCOL 0xA55A`);
+    put("footer-left", `MC02 PC CONSOLE v${st.version || "4.3.2"} // ORBIT × DITHER // PROTOCOL 0xA55A`);
     put("footer-right", `WS: ${state.wsConnected ? "LIVE" : "RECONNECTING"} // SPACE = E-STOP`);
   }
 
@@ -1500,12 +1507,24 @@
       const prev = state.status || {};
       const next = msg.data || {};
       const prevRec = prev.recorder?.active;
-      const prevSessLen = (prev.recorder?.sessions || []).length;
+      const prevSessSig = (prev.recorder?.sessions || []).map((s) => `${s.id}:${s.active ? 1 : 0}`).join("|");
+      const nextSessSig = (next.recorder?.sessions || []).map((s) => `${s.id}:${s.active ? 1 : 0}`).join("|");
       const prevBr = JSON.stringify(prev.bridges || {});
       const nextBr = JSON.stringify(next.bridges || {});
       const prevMode = prev.link_mode;
       const prevConn = prev.link_connected;
       state.status = next;
+      const nextIds = new Set((next.recorder?.sessions || []).map((s) => s.id));
+      if (state.renamingSessionId && !nextIds.has(state.renamingSessionId)) {
+        state.renamingSessionId = null;
+        state.renameDraft = "";
+        state.renameError = "";
+      }
+      if (state.quickRenameId && !nextIds.has(state.quickRenameId)) {
+        state.quickRenameId = null;
+        state.quickRenameDraft = "";
+        state.quickRenameError = "";
+      }
       if (next.wpm_pro) {
         state.wpm = next.wpm_pro;
         if (next.wpm_pro.url && (!state.wpmUrlInput || next.wpm_pro.connected)) {
@@ -1523,11 +1542,51 @@
         if (activeTag !== "INPUT" && activeTag !== "SELECT") {
           renderActiveTab(true);
         }
-      } else if (state.tab === 5 && (prevRec !== next.recorder?.active || prevSessLen !== (next.recorder?.sessions || []).length || prevBr !== nextBr)) {
+      } else if (state.tab === 5 && (prevRec !== next.recorder?.active || prevSessSig !== nextSessSig || prevBr !== nextBr)) {
         const activeTag = document.activeElement?.tagName;
         if (activeTag !== "INPUT" && activeTag !== "SELECT") {
           renderActiveTab(true);
         }
+      }
+    } else if (type === "recorder_stopped") {
+      const d = msg.data || {};
+      if (d.recorder && state.status) state.status.recorder = d.recorder;
+      if (d.manual && d.id) {
+        state.quickRenameId = d.id;
+        state.quickRenameDraft = d.id;
+        state.quickRenameError = "";
+        state.renamingSessionId = null;
+        state.renameDraft = "";
+        state.renameError = "";
+        if (state.tab === 5) {
+          renderActiveTab(true);
+          focusRenameInput("rec-quick-rename-input");
+        }
+      }
+    } else if (type === "rename_session_result") {
+      const r = msg.data || {};
+      if (r.recorder && state.status) state.status.recorder = r.recorder;
+      if (r.ok) {
+        state.renamingSessionId = null;
+        state.renameDraft = "";
+        state.renameError = "";
+        state.quickRenameId = null;
+        state.quickRenameDraft = "";
+        state.quickRenameError = "";
+        state.pendingDel = null;
+        state.renameSource = null;
+        showAckBanner(`[REC] ${r.message || "已重新命名"}`, true);
+        if (state.tab === 5) renderActiveTab(true);
+      } else {
+        const errMsg = r.message || "重新命名失敗";
+        if (state.renameSource === "quick" && state.quickRenameId === r.old_id) {
+          state.quickRenameError = errMsg;
+          updateRenameHint("quick");
+        } else {
+          state.renameError = errMsg;
+          updateRenameHint("inline");
+        }
+        showAckBanner(`[REC] ${errMsg}`, false);
       }
     } else if (type === "teleop_result") {
       const r = msg.data || {};
@@ -1574,6 +1633,38 @@
       setTimeout(connectWs, state.wsRetryMs);
       state.wsRetryMs = Math.min(4000, state.wsRetryMs * 1.5);
     };
+  }
+
+  function focusRenameInput(id) {
+    setTimeout(() => {
+      const inp = $(id);
+      if (inp) {
+        inp.focus();
+        if (typeof inp.select === "function") inp.select();
+      }
+    }, 0);
+  }
+
+  function updateRenameHint(mode) {
+    const isQuick = mode === "quick";
+    const targetId = isQuick ? state.quickRenameId : state.renamingSessionId;
+    const draft = isQuick ? state.quickRenameDraft : state.renameDraft;
+    const serverErr = isQuick ? state.quickRenameError : state.renameError;
+    const hintEl = $(isQuick ? "rec-quick-rename-hint" : "rec-rename-hint");
+    const saveBtn = $(isQuick ? "rec-quick-save-btn" : "rec-rename-save-btn");
+    const existingIds = (state.status?.recorder?.sessions || []).map((s) => String(s.id || ""));
+    const res = window.MC02Ui.validateSessionName(draft, existingIds, targetId);
+    const errText = serverErr || (!res.ok ? res.error : "");
+    if (hintEl) {
+      hintEl.className = `rec-rename-hint ${errText ? "err" : "ok"}`;
+      hintEl.textContent = errText
+        ? errText
+        : (res.sanitized !== String(draft || "").trim()
+          ? `將儲存為: ${res.sanitized}`
+          : `可用名稱: ${res.sanitized}（支援中文、空白、-、_）`);
+    }
+    if (saveBtn) saveBtn.disabled = !res.ok;
+    return res;
   }
 
   function handleAction(actStr) {
@@ -2310,6 +2401,49 @@
         }
         return;
       }
+      case "rec-rename-open":
+        state.renamingSessionId = arg;
+        state.renameDraft = arg;
+        state.renameError = "";
+        state.quickRenameId = null;
+        state.quickRenameDraft = "";
+        state.quickRenameError = "";
+        state.pendingDel = null;
+        renderActiveTab(true);
+        focusRenameInput("rec-rename-input");
+        return;
+      case "rec-rename-cancel":
+        state.renamingSessionId = null;
+        state.renameDraft = "";
+        state.renameError = "";
+        state.renameSource = null;
+        renderActiveTab(true);
+        return;
+      case "rec-rename-save": {
+        if (!state.renamingSessionId) return;
+        state.renameError = "";
+        const res = updateRenameHint("inline");
+        if (!res.ok) return;
+        state.renameSource = "inline";
+        sendWs({ type: "rename_session", old_id: state.renamingSessionId, new_name: state.renameDraft });
+        return;
+      }
+      case "rec-quick-save": {
+        if (!state.quickRenameId) return;
+        state.quickRenameError = "";
+        const res = updateRenameHint("quick");
+        if (!res.ok) return;
+        state.renameSource = "quick";
+        sendWs({ type: "rename_session", old_id: state.quickRenameId, new_name: state.quickRenameDraft });
+        return;
+      }
+      case "rec-quick-dismiss":
+        state.quickRenameId = null;
+        state.quickRenameDraft = "";
+        state.quickRenameError = "";
+        state.renameSource = null;
+        renderActiveTab(true);
+        return;
       case "rec-del":
         if (state.pendingDel === arg) {
           state.pendingDel = null;
@@ -2377,6 +2511,14 @@
     } else if (el.id === "cli-search") {
       state.cliSearch = el.value;
       renderCliTerminal();
+    } else if (el.id === "rec-rename-input") {
+      state.renameDraft = el.value;
+      state.renameError = "";
+      updateRenameHint("inline");
+    } else if (el.id === "rec-quick-rename-input") {
+      state.quickRenameDraft = el.value;
+      state.quickRenameError = "";
+      updateRenameHint("quick");
     } else if (el.id === "cli-tx-input") {
       state.cliTxDraft = el.value;
     } else if (el.id === "v63-buz-tone") {
@@ -2515,6 +2657,17 @@
   }, true);
 
   document.addEventListener("keydown", (e) => {
+    if (e.target?.id === "rec-rename-input" || e.target?.id === "rec-quick-rename-input") {
+      const isQuick = e.target.id === "rec-quick-rename-input";
+      if (e.key === "Enter" && !e.isComposing && e.keyCode !== 229) {
+        e.preventDefault();
+        handleAction(isQuick ? "rec-quick-save" : "rec-rename-save");
+      } else if (e.key === "Escape") {
+        e.preventDefault();
+        handleAction(isQuick ? "rec-quick-dismiss" : "rec-rename-cancel");
+      }
+      return;
+    }
     if (e.key === "Enter" && e.target?.id === "cli-tx-input") {
       e.preventDefault();
       const txt = (e.target.value || "").trim();

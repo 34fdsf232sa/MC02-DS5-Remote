@@ -1429,7 +1429,65 @@
     `;
 
     const isRec = Boolean(rec.active);
-    const sessionsHtml = (rec.sessions || []).map((s) => `
+    const sessions = rec.sessions || [];
+    const existingIds = sessions.map((s) => String(s.id || ""));
+    const quickTarget = st.quickRenameId
+      ? sessions.find((s) => s.id === st.quickRenameId && !s.active)
+      : null;
+    let quickRenameHtml = "";
+    if (quickTarget) {
+      const qDraft = st.quickRenameDraft !== undefined && st.quickRenameDraft !== null
+        ? String(st.quickRenameDraft)
+        : String(quickTarget.id);
+      const qVal = validateSessionName(qDraft, existingIds, quickTarget.id);
+      const qErr = st.quickRenameError || (!qVal.ok ? qVal.error : "");
+      const qHint = qErr
+        ? qErr
+        : (qVal.sanitized !== qDraft.trim()
+          ? `將儲存為: ${qVal.sanitized}`
+          : `可用名稱: ${qVal.sanitized}（支援中文、空白、-、_）`);
+      quickRenameHtml = `
+        <div class="rec-quick-rename" id="rec-quick-rename-banner">
+          <div class="between" style="flex-wrap:wrap;gap:6px">
+            <strong>錄製已停止 — 快速命名這次運行？</strong>
+            <small class="mono">${esc(quickTarget.id)} · ${quickTarget.rows || 0} rows</small>
+          </div>
+          <div class="row" style="flex-wrap:wrap;gap:6px">
+            <input type="text" id="rec-quick-rename-input" maxlength="120" placeholder="例如：操场测试 1" value="${esc(qDraft)}">
+            <button type="button" id="rec-quick-save-btn" data-act="rec-quick-save" class="primary" ${qVal.ok ? "" : "disabled"}>儲存名稱</button>
+            <button type="button" data-act="rec-quick-dismiss">保留預設名稱</button>
+          </div>
+          <div class="rec-rename-hint ${qErr ? "err" : "ok"}" id="rec-quick-rename-hint">${esc(qHint)}</div>
+        </div>
+      `;
+    }
+
+    const sessionsHtml = sessions.map((s) => {
+      const isRenaming = Boolean(st.renamingSessionId && st.renamingSessionId === s.id && !s.active);
+      let inlineEditor = "";
+      if (isRenaming) {
+        const rDraft = st.renameDraft !== undefined && st.renameDraft !== null
+          ? String(st.renameDraft)
+          : String(s.id);
+        const rVal = validateSessionName(rDraft, existingIds, s.id);
+        const rErr = st.renameError || (!rVal.ok ? rVal.error : "");
+        const rHint = rErr
+          ? rErr
+          : (rVal.sanitized !== rDraft.trim()
+            ? `將儲存為: ${rVal.sanitized}`
+            : `可用名稱: ${rVal.sanitized}（最多 ${MAX_SESSION_NAME_LEN} 字元）`);
+        inlineEditor = `
+          <div class="rec-rename-inline" id="rec-rename-inline">
+            <div class="row" style="flex-wrap:wrap;gap:6px">
+              <input type="text" id="rec-rename-input" maxlength="120" placeholder="輸入新名稱（支援中文、空白、-、_）" value="${esc(rDraft)}">
+              <button type="button" id="rec-rename-save-btn" data-act="rec-rename-save" class="primary" ${rVal.ok ? "" : "disabled"}>確認重命名</button>
+              <button type="button" data-act="rec-rename-cancel">取消</button>
+            </div>
+            <div class="rec-rename-hint ${rErr ? "err" : "ok"}" id="rec-rename-hint">${esc(rHint)}</div>
+          </div>
+        `;
+      }
+      return `
       <div class="well stack" style="gap:6px">
         <div class="between" style="flex-wrap:wrap;gap:6px">
           <strong class="mono">${esc(s.id)}</strong>
@@ -1442,11 +1500,14 @@
           <div class="row" style="flex:0 0 auto">
             ${s.has_csv ? `<a href="/api/recordings/${encodeURIComponent(s.id)}/csv" download><button type="button">下載完整 CSV (${s.rows} 列)</button></a>` : ""}
             ${s.has_log !== false ? `<a href="/api/recordings/${encodeURIComponent(s.id)}/log" download><button type="button">下載會話 LOG</button></a>` : ""}
+            <button type="button" data-act="rec-rename-open:${esc(s.id)}" ${s.active ? "disabled" : ""}>重命名</button>
             <button type="button" data-act="rec-del:${esc(s.id)}" ${s.active ? "disabled" : ""} class="${st.pendingDel === s.id ? "danger" : ""}">${st.pendingDel === s.id ? "確認刪除" : "刪除"}</button>
           </div>
         </div>
+        ${inlineEditor}
       </div>
-    `).join("") || "<p>尚無本機錄製檔案</p>";
+    `;
+    }).join("") || "<p>尚無本機錄製檔案</p>";
 
     const recPanel = `
       <div class="between" style="flex-wrap:wrap;gap:6px">
@@ -1479,6 +1540,7 @@
         <button type="button" data-act="rec-mark-custom" ${isRec ? "" : "disabled"}>寫入打點</button>
       </div>
       <small>儲存目錄: <code>${esc(rec.recordings_dir || "pc_console/recordings")}</code></small>
+      ${quickRenameHtml}
       <div class="stack" id="rec-sessions">${sessionsHtml}</div>
     `;
 
@@ -2109,6 +2171,57 @@
     }, tlm);
   }
 
+  const MAX_SESSION_NAME_LEN = 80;
+  const WINDOWS_RESERVED_NAMES = new Set([
+    "CON", "PRN", "AUX", "NUL",
+    "COM1", "COM2", "COM3", "COM4", "COM5", "COM6", "COM7", "COM8", "COM9",
+    "LPT1", "LPT2", "LPT3", "LPT4", "LPT5", "LPT6", "LPT7", "LPT8", "LPT9",
+  ]);
+  const CONTROL_CHARS_RE = /[\x00-\x1f\x7f-\x9f]/g;
+  const FORMAT_CHARS_RE = /[\u200B-\u200F\u202A-\u202E\u2060-\u206F\uFEFF]/g;
+  const ILLEGAL_FS_CHARS_RE = /[/\\:*?"<>|]/g;
+  const TRAILING_EXT_RE = /\.(?:csv|log)$/i;
+
+  function sanitizeSessionName(raw) {
+    if (raw === null || raw === undefined) return "";
+    let text = String(raw);
+    if (typeof text.normalize === "function") text = text.normalize("NFC");
+    text = text.replace(CONTROL_CHARS_RE, "").replace(FORMAT_CHARS_RE, "");
+    text = text.trim().replace(TRAILING_EXT_RE, "");
+    text = text.replace(ILLEGAL_FS_CHARS_RE, "_");
+    text = text.replace(/_+/g, "_").replace(/\s+/g, " ");
+    text = text.replace(/^[ .]+|[ .]+$/g, "");
+    if (!text.replace(/[\s._]+/g, "")) return "";
+    return text;
+  }
+
+  function validateSessionName(raw, existingIds, currentId = null) {
+    const cleaned = sanitizeSessionName(raw);
+    if (!cleaned || cleaned === "." || cleaned === "..") {
+      return { ok: false, sanitized: "", error: "會話名稱不可為空或僅含非法字元" };
+    }
+    if (cleaned.length > MAX_SESSION_NAME_LEN) {
+      return { ok: false, sanitized: cleaned, error: `會話名稱過長，最多 ${MAX_SESSION_NAME_LEN} 個字元` };
+    }
+    if (cleaned.toLowerCase() === "diagnostics") {
+      return { ok: false, sanitized: cleaned, error: "不可使用保留名稱 diagnostics" };
+    }
+    const stemHead = cleaned.split(".", 1)[0].toUpperCase();
+    if (WINDOWS_RESERVED_NAMES.has(stemHead)) {
+      return { ok: false, sanitized: cleaned, error: `不可使用系統保留名稱: ${stemHead}` };
+    }
+    const folded = cleaned.toLowerCase();
+    const list = Array.isArray(existingIds) ? existingIds : [];
+    for (const existing of list) {
+      const exStr = String(existing || "");
+      if (currentId !== null && exStr === String(currentId)) continue;
+      if (exStr.toLowerCase() === folded) {
+        return { ok: false, sanitized: cleaned, error: `會話名稱已存在: ${cleaned}` };
+      }
+    }
+    return { ok: true, sanitized: cleaned, error: "" };
+  }
+
   global.MC02Ui = {
     esc,
     fmtBytes,
@@ -2123,6 +2236,9 @@
     formatTimedLaunchLabel,
     resolveStage0Active,
     classifyStage0Readiness,
+    MAX_SESSION_NAME_LEN,
+    sanitizeSessionName,
+    validateSessionName,
     ONE_ROTOR_TURN_RAD,
     ONE_ROTOR_TURN_MRAD,
     HIP_SIGNS,

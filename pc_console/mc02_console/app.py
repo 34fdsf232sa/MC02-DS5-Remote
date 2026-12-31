@@ -9,7 +9,7 @@ import time
 from datetime import datetime
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence, Tuple
-from urllib.parse import parse_qs
+from urllib.parse import parse_qs, unquote
 
 from . import PROTOCOL_TAG, VERSION
 from . import keymap as km
@@ -33,7 +33,13 @@ from .transports import (
     list_serial_ports,
 )
 from .wpm_pro import WpmProPoller
-from .ws_server import HttpRequest, HttpResponse, HttpWsServer, WebSocketClient
+from .ws_server import (
+    HttpRequest,
+    HttpResponse,
+    HttpWsServer,
+    WebSocketClient,
+    build_content_disposition,
+)
 
 
 class Mc02ConsoleApp:
@@ -2125,7 +2131,39 @@ class Mc02ConsoleApp:
             self._broadcast_status()
             return
         if mtype == "recorder_stop":
-            self.recorder.stop()
+            stopped_id = self.recorder.stop()
+            self._broadcast_status()
+            if stopped_id:
+                self.server.broadcast_json(
+                    {
+                        "type": "recorder_stopped",
+                        "data": {
+                            "id": stopped_id,
+                            "manual": True,
+                            "recorder": self.recorder.state_dict(),
+                        },
+                    },
+                    droppable=False,
+                )
+            return
+        if mtype == "rename_session":
+            old_id = str(msg.get("old_id", ""))
+            new_name = str(msg.get("new_name", ""))
+            ok, message, new_id = self.recorder.rename_session(old_id, new_name)
+            ev = self.cli.add_event("REC", message, level="INFO" if ok else "WARN")
+            self._cli_batch.append(ev.to_dict())
+            rec_state = self.recorder.state_dict()
+            result = {
+                "ok": ok,
+                "old_id": old_id,
+                "new_id": new_id,
+                "message": message,
+                "recorder": rec_state,
+            }
+            self.server.broadcast_json(
+                {"type": "rename_session_result", "data": result},
+                droppable=False,
+            )
             self._broadcast_status()
             return
         if mtype == "recorder_marker":
@@ -2250,8 +2288,9 @@ class Mc02ConsoleApp:
             )
 
         if req.path.startswith("/api/recordings/"):
-            rest = req.path[len("/api/recordings/") :]
-            parts = [p for p in rest.split("/") if p]
+            src_path = req.raw_path if req.raw_path.startswith("/api/recordings/") else req.path
+            rest = src_path[len("/api/recordings/") :]
+            parts = [unquote(p) for p in rest.split("/") if p]
             if len(parts) == 2 and req.method == "GET":
                 sid, kind = parts[0], parts[1]
                 self.recorder.flush_session(sid)
@@ -2262,7 +2301,7 @@ class Mc02ConsoleApp:
                 return HttpResponse(
                     content_type=ctype,
                     file_path=p,
-                    headers={"Content-Disposition": f'attachment; filename="{p.name}"'},
+                    headers={"Content-Disposition": build_content_disposition(p.name)},
                 )
             if len(parts) == 1 and req.method == "DELETE":
                 ok, msg = self.recorder.delete_session(parts[0])

@@ -879,11 +879,11 @@ class E2eUdpWsTest(unittest.TestCase):
                     _, port = await app.start()
                     st, _, body = await _http_get("127.0.0.1", port, "/")
                     self.assertEqual(st, 200)
-                    self.assertIn(b"v4.3.1", body)
+                    self.assertIn(b"v4.3.2", body)
 
                     ws = await _MiniWsClient.connect("127.0.0.1", port)
                     init_msg = await ws.recv_json()
-                    self.assertEqual(init_msg["status"]["version"], "4.3.1")
+                    self.assertEqual(init_msg["status"]["version"], "4.3.2")
                     self.assertEqual(init_msg["stage0_specs"]["launch_duration_presets_s"], [6, 8, 10])
                     self.assertEqual(init_msg["stage0_specs"]["hip_q_limit_rad"], 1.30)
 
@@ -1420,7 +1420,7 @@ class E2eUdpWsTest(unittest.TestCase):
                     _, port = await app.start()
                     ws = await _MiniWsClient.connect("127.0.0.1", port)
                     init_msg = await ws.recv_json()
-                    self.assertEqual(init_msg["status"]["version"], "4.3.1")
+                    self.assertEqual(init_msg["status"]["version"], "4.3.2")
                     self.assertEqual(init_msg["teleop_specs"]["hard_caps"]["max_vx"], 1.20)
                     self.assertEqual(init_msg["teleop_specs"]["hard_caps"]["max_wz"], 2.50)
 
@@ -1599,7 +1599,7 @@ class E2eUdpWsTest(unittest.TestCase):
                     _, port = await app.start()
                     ws = await _MiniWsClient.connect("127.0.0.1", port)
                     init_msg = await ws.recv_json()
-                    self.assertEqual(init_msg["status"]["version"], "4.3.1")
+                    self.assertEqual(init_msg["status"]["version"], "4.3.2")
                     self.assertFalse(init_msg["status"]["estop_latched_hint"])
 
                     deadline = asyncio.get_running_loop().time() + 2.0
@@ -1716,6 +1716,139 @@ class E2eUdpWsTest(unittest.TestCase):
                     except asyncio.CancelledError:
                         pass
                     pico_sock.close()
+                    await app.stop()
+
+        asyncio.run(_run())
+
+    def test_v432_ws_rename_session_and_rfc5987_download_e2e(self):
+        from urllib.parse import quote
+
+        async def _run():
+            with tempfile.TemporaryDirectory() as tmp:
+                app = Mc02ConsoleApp(
+                    web_dir=PC_CONSOLE_DIR / "web",
+                    assets_dir=None,
+                    data_dir=Path(tmp),
+                    bind_host="127.0.0.1",
+                    http_port=0,
+                    initial_mode="idle",
+                    auto_sync_on_connect=False,
+                )
+                try:
+                    _, port = await app.start()
+                    ws1 = await _MiniWsClient.connect("127.0.0.1", port)
+                    ws2 = await _MiniWsClient.connect("127.0.0.1", port)
+                    init1 = await ws1.recv_json()
+                    _ = await ws2.recv_json()
+                    self.assertEqual(init1["status"]["version"], "4.3.2")
+
+                    # Start recording via WS, write 12 telemetry rows
+                    await ws1.send_json({"type": "recorder_start"})
+                    sid = None
+                    deadline = asyncio.get_running_loop().time() + 2.0
+                    while asyncio.get_running_loop().time() < deadline and sid is None:
+                        msg = await ws1.recv_json(timeout=1.5)
+                        if msg["type"] == "status" and msg["data"]["recorder"]["active"]:
+                            sid = msg["data"]["recorder"]["active"]
+                    self.assertIsNotNone(sid)
+                    for i in range(12):
+                        app.recorder.append_frame(proto.TelemetryFrame(seq=i, loop_hz=500, motor_online_mask=0x3F))
+
+                    # Reject renaming active session via WS
+                    await ws1.send_json({"type": "rename_session", "old_id": sid, "new_name": "操场测试 1"})
+                    act_res = None
+                    deadline = asyncio.get_running_loop().time() + 2.0
+                    while asyncio.get_running_loop().time() < deadline and act_res is None:
+                        msg = await ws1.recv_json(timeout=1.5)
+                        if msg["type"] == "rename_session_result":
+                            act_res = msg["data"]
+                    self.assertIsNotNone(act_res)
+                    self.assertFalse(act_res["ok"])
+
+                    # Stop manually -> expect recorder_stopped (manual: True)
+                    await ws1.send_json({"type": "recorder_stop"})
+                    stopped_msg = None
+                    deadline = asyncio.get_running_loop().time() + 2.0
+                    while asyncio.get_running_loop().time() < deadline and stopped_msg is None:
+                        msg = await ws1.recv_json(timeout=1.5)
+                        if msg["type"] == "recorder_stopped":
+                            stopped_msg = msg["data"]
+                    self.assertIsNotNone(stopped_msg)
+                    self.assertEqual(stopped_msg["id"], sid)
+                    self.assertTrue(stopped_msg["manual"])
+
+                    # Reject all-illegal name via WS
+                    await ws1.send_json({"type": "rename_session", "old_id": sid, "new_name": "///"})
+                    bad_res = None
+                    deadline = asyncio.get_running_loop().time() + 2.0
+                    while asyncio.get_running_loop().time() < deadline and bad_res is None:
+                        msg = await ws1.recv_json(timeout=1.5)
+                        if msg["type"] == "rename_session_result":
+                            bad_res = msg["data"]
+                    self.assertIsNotNone(bad_res)
+                    self.assertFalse(bad_res["ok"])
+
+                    # Rename to Chinese + space with accidental .csv suffix
+                    await ws1.send_json({"type": "rename_session", "old_id": sid, "new_name": "操场测试 1.csv"})
+                    ren_res = None
+                    deadline = asyncio.get_running_loop().time() + 2.0
+                    while asyncio.get_running_loop().time() < deadline and ren_res is None:
+                        msg = await ws1.recv_json(timeout=1.5)
+                        if msg["type"] == "rename_session_result":
+                            ren_res = msg["data"]
+                    self.assertIsNotNone(ren_res)
+                    self.assertTrue(ren_res["ok"])
+                    self.assertEqual(ren_res["new_id"], "操场测试 1")
+                    self.assertEqual(ren_res["recorder"]["sessions"][0]["id"], "操场测试 1")
+                    self.assertEqual(ren_res["recorder"]["sessions"][0]["rows"], 12)
+
+                    # Second WS client receives broadcast update
+                    ws2_ren = None
+                    deadline = asyncio.get_running_loop().time() + 2.0
+                    while asyncio.get_running_loop().time() < deadline and ws2_ren is None:
+                        msg = await ws2.recv_json(timeout=1.5)
+                        if msg["type"] == "rename_session_result" and msg["data"].get("ok") is True:
+                            ws2_ren = msg["data"]
+                    self.assertIsNotNone(ws2_ren)
+                    self.assertTrue(ws2_ren["ok"])
+                    self.assertEqual(ws2_ren["new_id"], "操场测试 1")
+
+                    # HTTP URL-decoded GET for CSV & LOG with pure-ASCII RFC 5987 Content-Disposition
+                    enc_id = quote("操场测试 1", safe="")
+                    st_csv, hdr_csv, csv_body = await _http_get("127.0.0.1", port, f"/api/recordings/{enc_id}/csv")
+                    self.assertEqual(st_csv, 200)
+                    csv_lines = [ln for ln in csv_body.decode("utf-8").splitlines() if ln]
+                    self.assertEqual(len(csv_lines), 13)  # header + 12 rows
+                    self.assertEqual(len(csv_lines[0].split(",")), 148)
+                    cd_csv = hdr_csv.get("content-disposition", "")
+                    cd_csv.encode("ascii")
+                    self.assertIn("filename*=UTF-8''%E6%93%8D%E5%9C%BA%E6%B5%8B%E8%AF%95%201.csv", cd_csv)
+
+                    st_log, hdr_log, _ = await _http_get("127.0.0.1", port, f"/api/recordings/{enc_id}/log")
+                    self.assertEqual(st_log, 200)
+                    cd_log = hdr_log.get("content-disposition", "")
+                    cd_log.encode("ascii")
+                    self.assertIn("filename*=UTF-8''%E6%93%8D%E5%9C%BA%E6%B5%8B%E8%AF%95%201.log", cd_log)
+
+                    # Traversal attempt rejected
+                    st_trav, _, _ = await _http_get("127.0.0.1", port, "/api/recordings/..%2Fevil/csv")
+                    self.assertEqual(st_trav, 404)
+
+                    # HTTP DELETE URL-decoded Chinese + space name
+                    reader, writer = await asyncio.open_connection("127.0.0.1", port)
+                    writer.write(
+                        f"DELETE /api/recordings/{enc_id} HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n".encode("ascii")
+                    )
+                    await writer.drain()
+                    raw_del = await reader.read()
+                    writer.close()
+                    await writer.wait_closed()
+                    self.assertTrue(raw_del.startswith(b"HTTP/1.1 200"))
+                    self.assertEqual(app.recorder.list_sessions(), [])
+
+                    await ws1.close()
+                    await ws2.close()
+                finally:
                     await app.stop()
 
         asyncio.run(_run())

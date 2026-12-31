@@ -599,7 +599,7 @@ class ProtocolAndKeymapTest(unittest.TestCase):
     def test_v401_0x1a_precrouch_cfg_and_stage0_3state_gates(self):
         from mc02_console import VERSION
 
-        self.assertEqual(VERSION, "4.3.1")
+        self.assertEqual(VERSION, "4.3.2")
         self.assertEqual(proto.ACT_SET_PRECROUCH_CFG, 0x1A)
         self.assertEqual(proto.LAUNCH_DURATION_PRESETS_S, (6, 8, 10))
         self.assertEqual(proto.BATTERY_RECOMMENDED_MIN_V, 23.0)

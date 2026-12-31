@@ -1777,6 +1777,37 @@ canvas {
   font-weight: 700;
 }
 
+.rec-quick-rename {
+  border: 1px solid var(--spot);
+  border-left: 3px solid var(--spot);
+  background: var(--surfaceRaised);
+  padding: 10px 12px;
+  display: grid;
+  gap: 8px;
+}
+
+.rec-rename-inline {
+  border-top: 1px dashed var(--hairline);
+  margin-top: 4px;
+  padding-top: 8px;
+  display: grid;
+  gap: 6px;
+}
+
+.rec-rename-hint {
+  font: 600 11px/1.4 var(--mono);
+  color: var(--ink2);
+  min-height: 15px;
+}
+
+.rec-rename-hint.err {
+  color: var(--fault);
+}
+
+.rec-rename-hint.ok {
+  color: var(--passInk);
+}
+
 [hidden] {
   display: none !important;
 }
