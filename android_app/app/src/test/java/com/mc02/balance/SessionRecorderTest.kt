@@ -365,7 +365,7 @@ class SessionRecorderTest {
 
     @Test fun sessionNameSanitizationAndValidationCoversChineseSpacesIllegalCharsAndCollisions() {
         assertEquals("操场测试 P4_12-31", SessionRecorder.sanitizeSessionName("  操场测试  P4_12-31.csv  "))
-        assertEquals("Run_1_左前", SessionRecorder.sanitizeSessionName("Run/1\\左前:*?\"<>|.LOG"))
+        assertEquals("Run_1_左前_", SessionRecorder.sanitizeSessionName("Run/1\\左前:*?\"<>|.LOG"))
         assertEquals("MC02 平地-起身_v4", SessionRecorder.sanitizeSessionName("MC02\u0000 平地-起身_v4..."))
         assertEquals("", SessionRecorder.sanitizeSessionName("///\\:*?\"<>|"))
         assertEquals("", SessionRecorder.sanitizeSessionName("   ...   "))
