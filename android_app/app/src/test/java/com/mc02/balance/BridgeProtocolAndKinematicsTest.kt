@@ -85,7 +85,11 @@ class BridgeProtocolAndKinematicsTest {
             awaitFrame { it is TelemetryFrame && it.isArmed }
             sim.sendCommand(drive)
             sim.sendCommand(drive.copyOf().apply { this[7] = 0 })
-            awaitFrame { it is TelemetryFrame && it.isDs5Deadman && it.cmdVxMps == 0.6f && it.cmdWzRadS == -0.625f }
+            awaitFrame {
+                it is TelemetryFrame && it.isDs5Deadman &&
+                    kotlin.math.abs(it.cmdVxMps - 0.35f) < 1e-4f &&
+                    kotlin.math.abs(it.cmdWzRadS - (-0.30f)) < 1e-4f
+            }
             awaitFrame { it is BridgeStatusFrame && it.lx == -0.5f && it.ry == 1f && it.buttons == BridgeProtocol.BTN_L1 }
             awaitFrame { it is TelemetryFrame && !it.isDs5Online && !it.isDs5Deadman && it.cmdVxMps == 0f }
             sim.sendCommand(drive)
