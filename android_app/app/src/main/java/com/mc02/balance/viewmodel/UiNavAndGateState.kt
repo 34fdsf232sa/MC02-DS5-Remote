@@ -172,7 +172,7 @@ data class WheelTuneConfigState(
     val pitchBiasCdeg: Int = BridgeProtocol.WHEEL_TUNE_PITCH_DEFAULT_CDEG,
     val modifiedFromDefault: Boolean = false,
     val configVersion: Long? = null,
-    val statusMessage: String = "待同步 0x1B 轮控参数（BOOT-3 默认 gain=35% dqw=90% fir=50% bias=+0.70°）"
+    val statusMessage: String = "待同步 0x1B 轮控参数（v4.1 默认 gain=0% dqw=100% fir=100% bias=0.00°）"
 )
 
 /**
@@ -294,8 +294,82 @@ data class ProfileLaunchReadiness(
     val tiltDeg: Float?,
     val poseEval: Stage0PoseEvaluation,
     val effectiveLimits: EffectiveProfileLimits,
-    val historicalHipLimitCleared: Boolean = false
+    val historicalHipLimitCleared: Boolean = false,
+    val historicalFaultClearedCode: Int? = null,
+    val historicalFaultHint: String? = null
 )
+
+data class TeleopOneTapReadiness(
+    val canEnterTeleop: Boolean,
+    val isArmed: Boolean,
+    val isHwEnabled: Boolean,
+    val rlMode: Int,
+    val ds5Online: Boolean,
+    val liveBanner: String?,
+    val ds5Prompt: String?,
+    val historicalFaultHint: String?,
+    val blockingReason: String?,
+    val launchReadiness: ProfileLaunchReadiness
+)
+
+/**
+ * Evaluates 1-tap entry into unlimited DS5 teleop mode [0x0B -> 0x0C(1)]:
+ * - Requires connected & fresh 0x82, motor_online_mask == 0x3F, up_z >= start_min_up_z,
+ *   valid hip pose (no unrecovered 9:1 jump-turn wrap), stationary gyro (||gyro|| <= 0.40 rad/s),
+ *   and disarmed mode==0 with rl_fault in {0, 5 (JointLimit), 7 (StandupTimeout)}.
+ * - Non-blocking warning "请打开 DS5 手柄" whenever ds5_online == 0 while disarmed.
+ * - Live Single-Tap L1 Toggle + Circle E-Stop banner whenever armed == 1.
+ */
+fun evaluateTeleopOneTapReadiness(
+    profile: GroundSafeProfile,
+    linkConnected: Boolean,
+    fresh: Boolean,
+    t: TelemetryFrame,
+    bridgeBtConnected: Boolean = false,
+    stage0EnabledOverride: Boolean? = null,
+    liveLimits: LiveProfileLimits? = null,
+    wrapDetection: HipWrapDetection? = null
+): TeleopOneTapReadiness {
+    val launch = evaluateProfileLaunchReadiness(
+        profile = profile,
+        linkConnected = linkConnected,
+        fresh = fresh,
+        t = t,
+        stage0EnabledOverride = stage0EnabledOverride,
+        liveLimits = liveLimits
+    )
+    val online = linkConnected && fresh
+    val armed = online && t.isArmed
+    val hwEnabled = online && t.isHwEnabled
+    val ds5Online = online && (t.isDs5Online || bridgeBtConnected)
+    val liveBanner = when {
+        !armed -> null
+        hwEnabled -> BridgeProtocol.TELEOP_ACTIVE_BANNER
+        else -> BridgeProtocol.TELEOP_STANDBY_BANNER
+    }
+    val ds5Prompt = if (online && !armed && !ds5Online) BridgeProtocol.TELEOP_DS5_OFFLINE_HINT else null
+    val hasWrap = wrapDetection != null
+    val canEnter = launch.canAttemptLaunch && !hasWrap
+    val blockingReason = when {
+        armed -> null
+        !online -> "等待 Pico 2 W 无线连接与新鲜 0x82 遥测"
+        hasWrap -> "检测到上电单髋跳圈，请先点击下方「一键修正跳圈 [0x02→0x07]」"
+        !launch.canAttemptLaunch -> launch.summary
+        else -> null
+    }
+    return TeleopOneTapReadiness(
+        canEnterTeleop = canEnter,
+        isArmed = armed,
+        isHwEnabled = hwEnabled,
+        rlMode = if (online) t.rlMode else 0,
+        ds5Online = ds5Online,
+        liveBanner = liveBanner,
+        ds5Prompt = ds5Prompt,
+        historicalFaultHint = launch.historicalFaultHint,
+        blockingReason = blockingReason,
+        launchReadiness = launch
+    )
+}
 
 /**
  * Single hip adjustment computed by [detectHipPowerCycleWrap] for Xiaomi 9:1 single-turn (+/-2*pi/9)
@@ -821,14 +895,25 @@ fun evaluateProfileLaunchReadiness(
     )
     val nodesOk = t.attitudeValid && t.isImuOnline && t.areHipsOnline && t.areWheelsOnline
     val allSixMotorsOnline = (t.motorOnlineMask and 0x3F) == 0x3F
+    val gyroFinite = t.gyroRadS.size == 3 && t.gyroRadS.all { it.isFinite() }
+    val gyroNorm = if (gyroFinite) {
+        sqrt(
+            t.gyroRadS[0].toDouble() * t.gyroRadS[0].toDouble() +
+                t.gyroRadS[1].toDouble() * t.gyroRadS[1].toDouble() +
+                t.gyroRadS[2].toDouble() * t.gyroRadS[2].toDouble()
+        )
+    } else {
+        Double.NaN
+    }
+    val gyroStationary = gyroFinite && gyroNorm <= 0.40
     val nodesItem = LaunchReadinessItem(
         label = "核心节点在线",
-        passed = if (!online) null else nodesOk,
+        passed = if (!online) null else (nodesOk && allSixMotorsOnline),
         detail = if (!online) "等待遥测" else buildList {
             if (!t.isImuOnline || !t.attitudeValid) add("IMU 离线")
-            if (!t.areHipsOnline) add("四髋未全在线")
-            if (!t.areWheelsOnline) add("双轮未全在线")
-        }.ifEmpty { listOf("IMU + 四髋 + 双轮 7/7 在线") }.joinToString(" · ")
+            if (!t.areHipsOnline || (t.motorOnlineMask and 0x0F) != 0x0F) add("四髋未全在线")
+            if (!t.areWheelsOnline || (t.motorOnlineMask and 0x30) != 0x30) add("双轮未全在线")
+        }.ifEmpty { listOf("IMU + 四髋 + 双轮 7/7 在线 (mask=0x3F)") }.joinToString(" · ")
     )
 
     val hipLimit = if (stage0Active) {
@@ -895,6 +980,8 @@ fun evaluateProfileLaunchReadiness(
         } else {
             "等待 IMU（无 Stage-0，须 ≤%.0f° / up_z≥%.3f%s）".format(Locale.ROOT, maxTilt, minUpZ, syncSuffix)
         }
+    } else if (!gyroStationary) {
+        "机体晃动中 (||gyro||=%.2f > 0.40 rad/s) · 请静置 ≥2s 再进入遥控/起立".format(Locale.ROOT, gyroNorm)
     } else if (stage0Active) {
         "当前 %.1f° (up_z=%.3f) · 入口 ≤%.0f° · 交接/运行 ≤%.0f°/%.0f°%s".format(
             Locale.ROOT, tiltDeg, upZ, maxTilt, eff.startTiltDeg, eff.runTiltDeg, syncSuffix
@@ -903,28 +990,39 @@ fun evaluateProfileLaunchReadiness(
         "当前 %.1f° (up_z=%.3f) · 严格入口 ≤%.0f°%s".format(Locale.ROOT, tiltDeg, upZ, maxTilt, syncSuffix)
     }
     val tiltItem = LaunchReadinessItem(
-        label = if (stage0Active) "Stage-0 入口倾角" else "严格启动倾角",
-        passed = if (!online || !t.attitudeValid) null else tiltOk,
+        label = if (stage0Active) "Stage-0 入口倾角与静止" else "严格启动倾角与静止",
+        passed = if (!online || !t.attitudeValid) null else (tiltOk && gyroStationary),
         detail = tiltDetail
     )
 
     // MC02 clears latched historical last_fault_ on next clean arming (0x0C/0x0D).
-    // Do NOT hard-block launch solely on historical fault==5 (hip limit) while disarmed & mode==0
-    // once live q_hip, pair_diff, up_z, and motorOnlineMask==0x3F are all green.
-    val historicalHipLimitCleared = online &&
-        !t.isArmed && !t.isHwEnabled && !t.isDs5Deadman &&
-        t.rlMode == 0 && t.rlFault == BridgeProtocol.RL_FAULT_HIP_LIMIT &&
-        nodesOk && allSixMotorsOnline && hardAngleOk && pairDiffOk && tiltOk
+    // Do NOT hard-block launch/teleop solely on historical fault==5 (JointLimit) OR
+    // historical fault==7 (StandupTimeout) while disarmed & mode==0 once live
+    // q_hip, pair_diff, up_z, gyro, and motorOnlineMask==0x3F are all green.
+    val liveSensorsAllGreen = nodesOk && allSixMotorsOnline && hardAngleOk && pairDiffOk && tiltOk && gyroStationary
+    val disarmedIdle = online && !t.isArmed && !t.isHwEnabled && !t.isDs5Deadman && t.rlMode == 0
+    val historicalHipLimitCleared = disarmedIdle && t.rlFault == BridgeProtocol.RL_FAULT_HIP_LIMIT && liveSensorsAllGreen
+    val historicalTimeoutCleared = disarmedIdle && t.rlFault == BridgeProtocol.RL_FAULT_STANDUP_TIMEOUT && liveSensorsAllGreen
+    val historicalFaultClearedCode = when {
+        historicalHipLimitCleared -> BridgeProtocol.RL_FAULT_HIP_LIMIT
+        historicalTimeoutCleared -> BridgeProtocol.RL_FAULT_STANDUP_TIMEOUT
+        else -> null
+    }
+    val historicalFaultHint = when (historicalFaultClearedCode) {
+        BridgeProtocol.RL_FAULT_HIP_LIMIT -> "上次锁存故障: 超限 (已修正，可直接起立/进遥控)"
+        BridgeProtocol.RL_FAULT_STANDUP_TIMEOUT -> "上次锁存故障: 起身超时 (已就绪，可直接进遥控)"
+        else -> null
+    }
 
     val disarmedItem = LaunchReadinessItem(
         label = "失能与无故障",
         passed = if (!online) null else (
             !t.isArmed && !t.isHwEnabled && !t.isDs5Deadman && t.rlMode == 0 &&
-                (t.rlFault == 0 || historicalHipLimitCleared)
+                (t.rlFault == 0 || historicalFaultClearedCode != null)
             ),
         detail = when {
             !online -> "等待遥测"
-            historicalHipLimitCleared -> "上次锁存故障: 超限 (已修正，可直接起立)"
+            historicalFaultHint != null -> historicalFaultHint
             t.rlFault != 0 -> "存在故障 ${BridgeProtocol.rlFaultName(t.rlFault)}，请先急停复位"
             t.isArmed || t.isHwEnabled || t.rlMode != 0 -> "请先锁定失能后再启动"
             t.isDs5Deadman -> "请先松开手柄 L1"
@@ -941,8 +1039,12 @@ fun evaluateProfileLaunchReadiness(
             Stage0PoseClass.FLAT_STAGE0_READY -> "平地自动进蹲姿就绪（Stage-0 -> RL）"
             else -> if (stage0Active) "平地自动进蹲姿" else "直接启动"
         }
-        val histNote = if (historicalHipLimitCleared) " · 上次锁存故障已修正" else ""
-        "${profile.fullTitle} 就绪 · $modeDesc$histNote · 静置 ≥2s 后长按 1.2s 启动"
+        val histNote = when (historicalFaultClearedCode) {
+            BridgeProtocol.RL_FAULT_HIP_LIMIT -> " · 上次超限已修正"
+            BridgeProtocol.RL_FAULT_STANDUP_TIMEOUT -> " · 上次超时已就绪"
+            else -> ""
+        }
+        "${profile.fullTitle} 就绪 · $modeDesc$histNote · 可一键进遥控或测试起立"
     } else {
         "待满足：${blocking.joinToString("、") { it.label }}"
     }
@@ -955,6 +1057,8 @@ fun evaluateProfileLaunchReadiness(
         tiltDeg = tiltDeg,
         poseEval = poseEval,
         effectiveLimits = eff,
-        historicalHipLimitCleared = historicalHipLimitCleared
+        historicalHipLimitCleared = historicalHipLimitCleared,
+        historicalFaultClearedCode = historicalFaultClearedCode,
+        historicalFaultHint = historicalFaultHint
     )
 }

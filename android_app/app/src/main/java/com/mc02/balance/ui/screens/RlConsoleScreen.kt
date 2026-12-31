@@ -92,7 +92,7 @@ import com.mc02.balance.viewmodel.HipCompEntry
 import com.mc02.balance.viewmodel.NavUiState
 import com.mc02.balance.viewmodel.RlSubSheet
 import com.mc02.balance.viewmodel.detectHipPowerCycleWrap
-import com.mc02.balance.viewmodel.evaluateProfileLaunchReadiness
+import com.mc02.balance.viewmodel.evaluateTeleopOneTapReadiness
 import com.mc02.balance.viewmodel.resolveEffectiveProfileLimits
 import java.util.Locale
 import kotlin.math.abs
@@ -168,6 +168,32 @@ fun RlConsoleScreen(
     val activeProfile = state.selectedGroundProfile
     val liveProfileLimits = state.liveProfileLimits[activeProfile.index]
     val effectiveLimits = resolveEffectiveProfileLimits(activeProfile, liveProfileLimits)
+    val stage0Effective = state.preCrouchCfg.isEffectiveEnabled(activeProfile)
+    val wrapDetection = remember(state.linkConnected, fresh, t, state.hipOffsetsMrad) {
+        detectHipPowerCycleWrap(
+            linkConnected = state.linkConnected,
+            fresh = fresh,
+            t = t,
+            knownOffsetsMrad = state.hipOffsetsMrad
+        )
+    }
+    val teleopReadiness = remember(
+        activeProfile, state.linkConnected, fresh, t, state.bridgeStatus.isBtConnected,
+        state.preCrouchCfg.enabledOverride, liveProfileLimits, wrapDetection
+    ) {
+        evaluateTeleopOneTapReadiness(
+            profile = activeProfile,
+            linkConnected = state.linkConnected,
+            fresh = fresh,
+            t = t,
+            bridgeBtConnected = state.bridgeStatus.isBtConnected,
+            stage0EnabledOverride = state.preCrouchCfg.enabledOverride,
+            liveLimits = liveProfileLimits,
+            wrapDetection = wrapDetection
+        )
+    }
+    val readiness = teleopReadiness.launchReadiness
+    val poseEval = readiness.poseEval
 
     val maxTiltDeg = max(abs(t.rollDeg), abs(t.pitchDeg))
     val onlineCount = listOf(
@@ -189,14 +215,18 @@ fun RlConsoleScreen(
     ) {
         ModuleIndexBand(
             index = "05",
-            title = "策略与起身",
+            title = "策略与遥控",
             tag = activeMode.label,
             microAccent = MicroAccentKind.RADAR_CHECKER
         )
 
-        // Block 1: Core actions inside Pin 1 45° chamfered stage
+        // Block 1: First-class 1-tap unlimited DS5 teleop CTA [0x0C], clearly separated from secondary 8s timed test [0x0D]
         ChamferStageContainer(
-            watermarkText = if (t.isArmed) "ARMED" else state.selectedGroundProfile.code.uppercase(),
+            watermarkText = when {
+                t.isArmed && t.isHwEnabled -> "DRIVE"
+                t.isArmed -> "TELEOP"
+                else -> state.selectedGroundProfile.code.uppercase()
+            },
             contentPadding = 14.dp,
             modifier = Modifier.padding(horizontal = 12.dp)
         ) {
@@ -204,64 +234,134 @@ fun RlConsoleScreen(
                 modifier = Modifier.fillMaxWidth(),
                 verticalArrangement = Arrangement.spacedBy(10.dp)
             ) {
-                PrimaryKey(
-                    text = "打开起身准备引导",
-                    ledColor = p.spot,
-                    onClick = viewModel::openStandupGuide,
-                    modifier = Modifier.fillMaxWidth()
-                )
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween
+                ) {
+                    Text(
+                        text = "DS5 无限时长遥控主控",
+                        color = p.ink,
+                        style = Mc02TextStyles.titlePanel
+                    )
+                    StatusBlock(
+                        text = when {
+                            t.isArmed && t.isHwEnabled -> "遥控行驶中"
+                            t.isArmed -> "遥控待命"
+                            teleopReadiness.canEnterTeleop -> "一键就绪"
+                            else -> "待就绪"
+                        },
+                        fillColor = when {
+                            t.isArmed -> p.spot
+                            teleopReadiness.canEnterTeleop -> p.spot
+                            else -> p.surfaceRaised
+                        },
+                        textColor = if (t.isArmed || teleopReadiness.canEnterTeleop) p.spotInk else p.ink2,
+                        borderColor = if (!t.isArmed && !teleopReadiness.canEnterTeleop) p.matrixLine else null,
+                        showDot = t.isArmed
+                    )
+                }
+
                 if (t.isArmed) {
+                    val activeLiveBanner = teleopReadiness.liveBanner ?: BridgeProtocol.TELEOP_STANDBY_BANNER
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .background(if (t.isHwEnabled) p.passSurface else p.surfaceRaised)
+                            .border(1.dp, p.spot)
+                            .padding(horizontal = 12.dp, vertical = 10.dp),
+                        verticalArrangement = Arrangement.spacedBy(4.dp)
+                    ) {
+                        Text(
+                            text = activeLiveBanner,
+                            color = p.ink,
+                            style = Mc02TextStyles.labelUi.copy(fontWeight = FontWeight.Bold)
+                        )
+                        Text(
+                            text = "当前限幅 0x0B · VX %.2f m/s · WZ %.2f rad/s · DZ ±%.0f cm".format(
+                                Locale.ROOT, state.teleopMaxVx, state.teleopMaxWz, state.teleopMaxDz * 100f
+                            ),
+                            color = p.spotText,
+                            style = Mc02TextStyles.codeTag
+                        )
+                    }
                     DangerKey(
-                        text = "运行待命中 — 点击立即锁定停机",
-                        sublabel = "ARMED · 点击失能",
-                        onClick = { viewModel.setArmTeleop(false) },
+                        text = "退出遥控 / 急停 [0x0C=0]",
+                        sublabel = if (t.isHwEnabled) "行驶中 · 点击立即卸力退出" else "待命中 · 点击立即退出锁定",
+                        onClick = viewModel::exitTeleopMode,
                         modifier = Modifier.fillMaxWidth()
                     )
                 } else {
-                    HoldToConfirmKey(
-                        text = "解锁遥控待命",
-                        sublabel = if (state.feedbackWait.isEmpty()) {
-                            "长按 1.2s · 按住 L1 激活"
-                        } else {
-                            "等待 ${state.feedbackWait.joinToString("、")}"
-                        },
-                        enabled = true,
-                        durationMs = 1200,
-                        fillColor = p.amber,
-                        fillInkColor = Color.Black,
-                        onConfirm = { viewModel.setArmTeleop(true) },
+                    if (teleopReadiness.ds5Prompt != null) {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .background(p.surfaceRaised)
+                                .border(1.dp, p.amber)
+                                .padding(horizontal = 10.dp, vertical = 7.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.SpaceBetween
+                        ) {
+                            Text(
+                                text = "⚠ ${teleopReadiness.ds5Prompt}（不阻塞待命，解锁后轻点 L1 起身）",
+                                color = p.amberInk,
+                                style = Mc02TextStyles.codeTag
+                            )
+                        }
+                    }
+
+                    if (teleopReadiness.historicalFaultHint != null) {
+                        Text(
+                            text = teleopReadiness.historicalFaultHint,
+                            color = p.mintInk,
+                            style = Mc02TextStyles.codeTag
+                        )
+                    }
+
+                    PrimaryKey(
+                        text = if (state.teleopEnterPending) "正在同步限幅并进入遥控..." else "一键进入遥控模式 [0x0C]",
+                        ledColor = p.spot,
+                        enabled = state.linkConnected && teleopReadiness.canEnterTeleop && !state.teleopEnterPending,
+                        onClick = { viewModel.enterTeleopModeOneTap(vxLimit, wzLimit, dzLimit) },
                         modifier = Modifier.fillMaxWidth()
                     )
+
+                    Text(
+                        text = if (teleopReadiness.canEnterTeleop) {
+                            "无限时长 · 自动同步 0x0B (VX %.2f / WZ %.2f / DZ %.2f) → 0x0C=1 · 轻点 L1 起身，再点 L1 或按 ○ 0ms 急停".format(
+                                Locale.ROOT,
+                                BridgeProtocol.clampTeleopVx(vxLimit),
+                                BridgeProtocol.clampTeleopWz(wzLimit),
+                                BridgeProtocol.clampTeleopDz(dzLimit)
+                            )
+                        } else {
+                            teleopReadiness.blockingReason ?: "等待链路与传感器就绪"
+                        },
+                        color = if (teleopReadiness.canEnterTeleop) p.ink2 else p.amberInk,
+                        style = Mc02TextStyles.codeTag
+                    )
                 }
+
+                if (state.teleopEnterMessage.isNotBlank() && !t.isArmed) {
+                    Text(
+                        text = state.teleopEnterMessage,
+                        color = if (state.teleopEnterIsError) p.danger else p.spotText,
+                        style = Mc02TextStyles.codeTag
+                    )
+                }
+
+                SecondaryKey(
+                    text = "打开起身准备与标定引导",
+                    sublabel = "0x14 垂直标定 · 0x03 IMU · 核验",
+                    onClick = viewModel::openStandupGuide,
+                    modifier = Modifier.fillMaxWidth()
+                )
             }
         }
 
         val hairlinePx = with(LocalDensity.current) { hairline.toPx() }
 
-        // Block 2A: Pin 2 Dithered OLED Policy Card + Stage-0 3-state pose + P0..P5 [0x18] + 6/8/10s + timed launch [0x0D]
-        val stage0Effective = state.preCrouchCfg.isEffectiveEnabled(activeProfile)
-        val readiness = remember(
-            activeProfile, state.linkConnected, fresh, t,
-            state.preCrouchCfg.enabledOverride, liveProfileLimits
-        ) {
-            evaluateProfileLaunchReadiness(
-                profile = activeProfile,
-                linkConnected = state.linkConnected,
-                fresh = fresh,
-                t = t,
-                stage0EnabledOverride = state.preCrouchCfg.enabledOverride,
-                liveLimits = liveProfileLimits
-            )
-        }
-        val poseEval = readiness.poseEval
-        val wrapDetection = remember(state.linkConnected, fresh, t, state.hipOffsetsMrad) {
-            detectHipPowerCycleWrap(
-                linkConnected = state.linkConnected,
-                fresh = fresh,
-                t = t,
-                knownOffsetsMrad = state.hipOffsetsMrad
-            )
-        }
+        // Block 2A: Pin 2 Dithered OLED Policy Card + Stage-0 3-state pose + P0..P5 [0x18] + Secondary Timed Test [0x0D]
         val runSec = nav.launchDurationSec
         val torqueFrac = ((if (fresh) t.torqueScalePct else activeProfile.torqueScalePct) / 100f).coerceIn(0f, 1f)
         Column(
@@ -302,9 +402,9 @@ fun RlConsoleScreen(
                     onOledSurface = true
                 )
 
-                if (readiness.historicalHipLimitCleared) {
+                if (readiness.historicalFaultHint != null) {
                     Text(
-                        text = "上次锁存故障: 超限 (已修正，可直接起立)",
+                        text = readiness.historicalFaultHint,
                         color = p.spot,
                         style = Mc02TextStyles.codeTag
                     )
@@ -345,11 +445,11 @@ fun RlConsoleScreen(
                 }
 
                 HoldToConfirmKey(
-                    text = "启动 ${activeProfile.code.uppercase()} ${activeProfile.shortLabel} (${runSec}s)",
-                    sublabel = "静置 ≥2s 后长按 1.2s · 0x0D · ${if (stage0Effective) "平地自动进蹲 -> RL" else "严格限位直起"}",
+                    text = "${runSec}s 定时平地起身测试 [0x0D] · ${activeProfile.code.uppercase()}",
+                    sublabel = "次级定时测试 · 静置 ≥2s 后长按 1.2s · ${if (stage0Effective) "平地自动进蹲 -> RL" else "严格限位直起"}",
                     durationMs = 1200,
-                    fillColor = p.spot,
-                    fillInkColor = p.spotInk,
+                    fillColor = p.amber,
+                    fillInkColor = Color.Black,
                     enabled = state.linkConnected && !t.isArmed,
                     onConfirm = { viewModel.startTetheredTimedRun(runSec * 1000) },
                     modifier = Modifier.fillMaxWidth()
@@ -518,7 +618,7 @@ fun RlConsoleScreen(
                     Locale.ROOT, wt.wheelGainPct, wt.dqwObsScalePct, wt.firAlphaPct, wt.pitchBiasCdeg / 100f
                 )
                 false -> "固件内置"
-                null -> "BOOT-3 默认 · 可查 0x1B"
+                null -> "v4.1 默认 · 可查 0x1B"
             }
             AccordionToggleHeader(
                 title = "轮控与抗晃在线调参 [0x1B]",
@@ -563,7 +663,7 @@ fun RlConsoleScreen(
                         TeleopLimitStrip(
                             paramCode = "WHEEL_GAIN",
                             label = "轮速前馈增益补偿",
-                            rangeTag = "0 —— 50 % (BOOT-3: 35%)",
+                            rangeTag = "0 —— 50 % (v4.1 默认: 0%)",
                             formattedValue = "${wtGainPct.roundToInt()} %",
                             value = wtGainPct,
                             appliedValue = wt.wheelGainPct.toFloat(),
@@ -577,7 +677,7 @@ fun RlConsoleScreen(
                         TeleopLimitStrip(
                             paramCode = "DQW_OBS",
                             label = "轮速观测阻尼缩放",
-                            rangeTag = "50 —— 100 % (BOOT-3: 90%)",
+                            rangeTag = "50 —— 100 % (v4.1 默认: 100%)",
                             formattedValue = "${wtDqwPct.roundToInt()} %",
                             value = wtDqwPct,
                             appliedValue = wt.dqwObsScalePct.toFloat(),
@@ -591,7 +691,7 @@ fun RlConsoleScreen(
                         TeleopLimitStrip(
                             paramCode = "FIR_ALPHA",
                             label = "2-Tap 轮控 FIR 权重",
-                            rangeTag = "50 —— 100 % (BOOT-3: 50%)",
+                            rangeTag = "50 —— 100 % (v4.1 默认: 100%)",
                             formattedValue = "${wtFirPct.roundToInt()} %",
                             value = wtFirPct,
                             appliedValue = wt.firAlphaPct.toFloat(),
@@ -605,7 +705,7 @@ fun RlConsoleScreen(
                         TeleopLimitStrip(
                             paramCode = "PITCH_BIAS",
                             label = "控制俯仰零偏",
-                            rangeTag = "-3.00 —— +3.00° (BOOT-3: +0.70°)",
+                            rangeTag = "-3.00 —— +3.00° (v4.1 默认: 0.00°)",
                             formattedValue = "%+.2f°".format(Locale.ROOT, wtPitchDeg),
                             value = wtPitchDeg,
                             appliedValue = wt.pitchBiasCdeg / 100f,
@@ -663,44 +763,44 @@ fun RlConsoleScreen(
                 ) {
                     TeleopLimitStrip(
                         paramCode = "MAX_VX",
-                        label = "满杆前进线速度",
-                        rangeTag = "0.20 —— 2.20 m/s",
-                        formattedValue = "%.2f m/s".format(vxLimit),
-                        value = vxLimit,
+                        label = "满杆前进线速度 (硬上限 1.20)",
+                        rangeTag = "0.10 —— 1.20 m/s (推荐 0.70)",
+                        formattedValue = "%.2f m/s".format(Locale.ROOT, vxLimit),
+                        value = vxLimit.coerceIn(BridgeProtocol.TELEOP_MIN_VX, BridgeProtocol.TELEOP_MAX_VX_CAP),
                         appliedValue = state.teleopMaxVx,
-                        range = 0.2f..2.2f,
-                        scaleLabels = listOf("0.20", "0.70", "1.20", "1.70", "2.20"),
+                        range = BridgeProtocol.TELEOP_MIN_VX..BridgeProtocol.TELEOP_MAX_VX_CAP,
+                        scaleLabels = listOf("0.10", "0.40", "0.70", "1.00", "1.20"),
                         labelColor = p.ink,
                         faderAccent = p.ink,
-                        onChange = { vxLimit = it }
+                        onChange = { vxLimit = BridgeProtocol.clampTeleopVx(it) }
                     )
                     HorizontalDivider(thickness = hairline, color = p.matrixLine)
                     TeleopLimitStrip(
                         paramCode = "MAX_WZ",
-                        label = "满杆偏航角速度",
-                        rangeTag = "0.50 —— 4.50 rad/s",
-                        formattedValue = "%.2f rad/s".format(wzLimit),
-                        value = wzLimit,
+                        label = "满杆偏航角速度 (硬上限 2.50)",
+                        rangeTag = "0.20 —— 2.50 rad/s (推荐 1.20)",
+                        formattedValue = "%.2f rad/s".format(Locale.ROOT, wzLimit),
+                        value = wzLimit.coerceIn(BridgeProtocol.TELEOP_MIN_WZ, BridgeProtocol.TELEOP_MAX_WZ_CAP),
                         appliedValue = state.teleopMaxWz,
-                        range = 0.5f..4.5f,
-                        scaleLabels = listOf("0.50", "1.50", "2.50", "3.50", "4.50"),
+                        range = BridgeProtocol.TELEOP_MIN_WZ..BridgeProtocol.TELEOP_MAX_WZ_CAP,
+                        scaleLabels = listOf("0.20", "0.80", "1.20", "1.80", "2.50"),
                         labelColor = p.ink,
                         faderAccent = p.ink,
-                        onChange = { wzLimit = it }
+                        onChange = { wzLimit = BridgeProtocol.clampTeleopWz(it) }
                     )
                     HorizontalDivider(thickness = hairline, color = p.matrixLine)
                     TeleopLimitStrip(
                         paramCode = "MAX_DZ",
-                        label = "扳机腿高调节幅度",
-                        rangeTag = "0.000 —— 0.055 m",
-                        formattedValue = "%.3f m".format(dzLimit),
-                        value = dzLimit,
+                        label = "L2/R2 主动升降幅度 (硬上限 0.05)",
+                        rangeTag = "0.000 —— 0.050 m (推荐 0.050)",
+                        formattedValue = "%.3f m".format(Locale.ROOT, dzLimit),
+                        value = dzLimit.coerceIn(BridgeProtocol.TELEOP_MIN_DZ, BridgeProtocol.TELEOP_MAX_DZ_CAP),
                         appliedValue = state.teleopMaxDz,
-                        range = 0.0f..0.055f,
-                        scaleLabels = listOf("0.000", "0.011", "0.022", "0.033", "0.044", "0.055"),
+                        range = BridgeProtocol.TELEOP_MIN_DZ..BridgeProtocol.TELEOP_MAX_DZ_CAP,
+                        scaleLabels = listOf("0.00", "0.01", "0.02", "0.03", "0.04", "0.05"),
                         labelColor = p.ink,
                         faderAccent = p.ink,
-                        onChange = { dzLimit = it }
+                        onChange = { dzLimit = BridgeProtocol.clampTeleopDz(it) }
                     )
                 }
                 PrimaryKey(
@@ -710,7 +810,7 @@ fun RlConsoleScreen(
                     modifier = Modifier.fillMaxWidth()
                 )
                 Text(
-                    text = "0x0B 不破坏 P2 档位护栏，可安全调节",
+                    text = "0x0B 不破坏当前 P4/P0..P5 档位护栏；一键进遥控时会自动同步安全限幅",
                     color = p.ink3,
                     style = Mc02TextStyles.microLabel
                 )

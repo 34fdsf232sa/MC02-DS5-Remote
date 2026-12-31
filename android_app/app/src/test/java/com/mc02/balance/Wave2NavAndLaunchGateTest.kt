@@ -20,6 +20,7 @@ import com.mc02.balance.viewmodel.WheelTuneConfigState
 import com.mc02.balance.viewmodel.classifyStage0Pose
 import com.mc02.balance.viewmodel.detectHipPowerCycleWrap
 import com.mc02.balance.viewmodel.evaluateProfileLaunchReadiness
+import com.mc02.balance.viewmodel.evaluateTeleopOneTapReadiness
 import com.mc02.balance.viewmodel.previewManualHipTurnAdjust
 import com.mc02.balance.viewmodel.toTopBarUiState
 import org.junit.Assert.assertArrayEquals
@@ -264,7 +265,8 @@ class Wave2NavAndLaunchGateTest {
         )
         assertTrue("Disarmed mode==0 historical fault==5 with green pose must not block launch", histCleared.canAttemptLaunch)
         assertTrue(histCleared.historicalHipLimitCleared)
-        assertTrue(histCleared.items.any { it.detail.contains("上次锁存故障: 超限 (已修正，可直接起立)") })
+        assertEquals(BridgeProtocol.RL_FAULT_HIP_LIMIT, histCleared.historicalFaultClearedCode)
+        assertTrue(histCleared.items.any { it.detail.contains("上次锁存故障: 超限 (已修正，可直接起立/进遥控)") })
 
         // Historical fault==5 STILL blocks if live hip is still out of bounds (e.g. before 0x07 recovery)
         val stillOverLimit = evaluateProfileLaunchReadiness(
@@ -458,11 +460,11 @@ class Wave2NavAndLaunchGateTest {
         assertTrue("Live 0x18 tilt cap must override hardcoded fallback", adapted.canAttemptLaunch)
         assertTrue(adapted.effectiveLimits.syncedFromFirmware)
 
-        // 0x1B op=0 query returns BOOT-3 frozen P4 defaults [35, 90, 50, +70]
+        // 0x1B op=0 query returns v4.1 verified defaults [0, 100, 100, 0]
         sim.sendCommand(BridgeProtocol.encodeWheelTuneCfg(seq = 41, op = BridgeProtocol.WHEEL_TUNE_OP_QUERY))
         val wtQuery = requireNotNull(replies.poll(2, TimeUnit.SECONDS))
         assertTrue(wtQuery.isOk)
-        assertArrayEquals(intArrayOf(35, 90, 50, 70), wtQuery.resultI16)
+        assertArrayEquals(intArrayOf(0, 100, 100, 0), wtQuery.resultI16)
         assertEquals(0L, wtQuery.reservedU32)
 
         // 0x1B op=2 apply with unchanged sentinels (-1, -32768)
@@ -478,14 +480,14 @@ class Wave2NavAndLaunchGateTest {
         )
         val wtApply = requireNotNull(replies.poll(2, TimeUnit.SECONDS))
         assertTrue(wtApply.isOk)
-        assertArrayEquals(intArrayOf(35, 85, 50, 70), wtApply.resultI16)
+        assertArrayEquals(intArrayOf(0, 85, 100, 0), wtApply.resultI16)
         assertEquals(1L, wtApply.reservedU32) // modified_from_default=1
 
-        // 0x1B op=1 reset restores BOOT-3 defaults [35, 90, 50, +70]
+        // 0x1B op=1 reset restores v4.1 defaults [0, 100, 100, 0]
         sim.sendCommand(BridgeProtocol.encodeWheelTuneCfg(seq = 43, op = BridgeProtocol.WHEEL_TUNE_OP_RESET))
         val wtReset = requireNotNull(replies.poll(2, TimeUnit.SECONDS))
         assertTrue(wtReset.isOk)
-        assertArrayEquals(intArrayOf(35, 90, 50, 70), wtReset.resultI16)
+        assertArrayEquals(intArrayOf(0, 100, 100, 0), wtReset.resultI16)
         assertEquals(0L, wtReset.reservedU32)
 
         // 0x1B armed check: query allowed, apply/reset rejected; 0x18(0xFF) allowed while armed
@@ -503,10 +505,10 @@ class Wave2NavAndLaunchGateTest {
             BridgeProtocol.WHEEL_TUNE_UNSUPPORTED_FALLBACK,
             BridgeProtocol.formatCommandAckMessage(BridgeProtocol.ACT_SET_WHEEL_TUNE_CFG, BridgeProtocol.ACK_ERR_UNSUPPORTED)
         )
-        assertEquals(35, WheelTuneConfigState().wheelGainPct)
-        assertEquals(90, WheelTuneConfigState().dqwObsScalePct)
-        assertEquals(50, WheelTuneConfigState().firAlphaPct)
-        assertEquals(70, WheelTuneConfigState().pitchBiasCdeg)
+        assertEquals(0, WheelTuneConfigState().wheelGainPct)
+        assertEquals(100, WheelTuneConfigState().dqwObsScalePct)
+        assertEquals(100, WheelTuneConfigState().firAlphaPct)
+        assertEquals(0, WheelTuneConfigState().pitchBiasCdeg)
         assertEquals(GroundSafeProfile.P4_STAND8_FULL, BalanceUiState().selectedGroundProfile)
         assertEquals(40.0f, GroundSafeProfile.P4_STAND8_FULL.startTiltDeg, 0.01f)
         assertEquals(50.0f, GroundSafeProfile.P4_STAND8_FULL.runTiltDeg, 0.01f)
@@ -692,5 +694,114 @@ class Wave2NavAndLaunchGateTest {
         requireNotNull(replies.poll(2, TimeUnit.SECONDS))
         sim.sendCommand(BridgeProtocol.encodeSetHipZeroCustom(seq = 56, offsetsMrad = targetOffsets))
         assertEquals(BridgeProtocol.ACK_ERR_ARMED, requireNotNull(replies.poll(2, TimeUnit.SECONDS)).status)
+    }
+
+    @Test
+    fun teleopOneTapEntry0x0BTo0x0C_historicalFault5And7_hardCapsAndLiveBanners() {
+        // 1. v4.1 cold-boot defaults & hard caps (max_vx <= 1.20, max_wz <= 2.50, max_dz <= 0.05)
+        val uiDefaults = BalanceUiState()
+        assertEquals(0.70f, uiDefaults.teleopMaxVx, 1e-4f)
+        assertEquals(1.20f, uiDefaults.teleopMaxWz, 1e-4f)
+        assertEquals(0.05f, uiDefaults.teleopMaxDz, 1e-4f)
+        assertEquals(1.20f, BridgeProtocol.clampTeleopVx(2.14f), 1e-4f)
+        assertEquals(0.10f, BridgeProtocol.clampTeleopVx(-0.5f), 1e-4f)
+        assertEquals(0.70f, BridgeProtocol.clampTeleopVx(Float.NaN), 1e-4f)
+        assertEquals(2.50f, BridgeProtocol.clampTeleopWz(4.00f), 1e-4f)
+        assertEquals(0.05f, BridgeProtocol.clampTeleopDz(0.08f), 1e-4f)
+
+        // 2. Historical latched rl_fault==7 (StandupTimeout) & rl_fault==5 (JointLimit) non-blocking when disarmed & mode==0
+        val timeoutCleared = evaluateTeleopOneTapReadiness(
+            profile = GroundSafeProfile.P4_STAND8_FULL,
+            linkConnected = true,
+            fresh = true,
+            t = healthyTelemetry(rlMode = 0, rlFault = BridgeProtocol.RL_FAULT_STANDUP_TIMEOUT)
+        )
+        assertTrue("Historical fault==7 with green live sensors must allow 1-tap teleop", timeoutCleared.canEnterTeleop)
+        assertEquals("上次锁存故障: 起身超时 (已就绪，可直接进遥控)", timeoutCleared.historicalFaultHint)
+        assertEquals(BridgeProtocol.TELEOP_DS5_OFFLINE_HINT, timeoutCleared.ds5Prompt) // Non-blocking DS5 prompt when ds5_online==0
+
+        // 3. Strict rejections: rl_mode==3, mask!=0x3F, fault in {1,2,3,8}, non-stationary gyro, and unrecovered wrap
+        for (fatalFault in intArrayOf(1, 2, 3, 8)) {
+            assertFalse(
+                "Fatal fault=$fatalFault must strictly block teleop",
+                evaluateTeleopOneTapReadiness(
+                    GroundSafeProfile.P4_STAND8_FULL, true, true, healthyTelemetry(rlMode = 0, rlFault = fatalFault)
+                ).canEnterTeleop
+            )
+        }
+        assertFalse(
+            evaluateTeleopOneTapReadiness(
+                GroundSafeProfile.P4_STAND8_FULL, true, true,
+                healthyTelemetry(rlMode = 3, rlFault = BridgeProtocol.RL_FAULT_STANDUP_TIMEOUT)
+            ).canEnterTeleop
+        )
+        assertFalse(
+            evaluateTeleopOneTapReadiness(
+                GroundSafeProfile.P4_STAND8_FULL, true, true,
+                healthyTelemetry(motorOnlineMask = 0x3E)
+            ).canEnterTeleop
+        )
+        assertFalse(
+            evaluateTeleopOneTapReadiness(
+                GroundSafeProfile.P4_STAND8_FULL, true, true,
+                healthyTelemetry(gyroRadS = floatArrayOf(0.45f, 0f, 0f))
+            ).canEnterTeleop
+        )
+        val wrapFrame = healthyTelemetry(
+            qHip = floatArrayOf(0.225f, 1.174f, 0.219f, 1.854f),
+            pHipRaw = floatArrayOf(-1.710f, 2.891f, 0.243f, 1.750f)
+        )
+        val wrapDet = requireNotNull(detectHipPowerCycleWrap(true, true, wrapFrame))
+        assertFalse(
+            evaluateTeleopOneTapReadiness(
+                GroundSafeProfile.P4_STAND8_FULL, true, true, wrapFrame, wrapDetection = wrapDet
+            ).canEnterTeleop
+        )
+
+        // 4. Armed live banners (standby vs active drive)
+        val standby = evaluateTeleopOneTapReadiness(
+            GroundSafeProfile.P4_STAND8_FULL, true, true,
+            healthyTelemetry(armed = true, rlMode = 0)
+        )
+        assertTrue(standby.isArmed)
+        assertFalse(standby.isHwEnabled)
+        assertEquals(BridgeProtocol.TELEOP_STANDBY_BANNER, standby.liveBanner)
+
+        val drivingFrame = healthyTelemetry(armed = true, rlMode = 2).let {
+            it.copy(statusFlags = it.statusFlags or BridgeProtocol.TLM_STATUS_HW_ENABLED)
+        }
+        val driving = evaluateTeleopOneTapReadiness(GroundSafeProfile.P4_STAND8_FULL, true, true, drivingFrame)
+        assertTrue(driving.isArmed)
+        assertTrue(driving.isHwEnabled)
+        assertEquals(BridgeProtocol.TELEOP_ACTIVE_BANNER, driving.liveBanner)
+
+        // 5. End-to-end 0x0B (clamped) -> 0x0C(1) -> 0x0C(0) protocol flow on DemoSimulator
+        val replies = LinkedBlockingQueue<AckFrame>()
+        val sim = DemoSimulatorTransport(object : TransportListener {
+            override fun onConnectionChanged(connected: Boolean, message: String) = Unit
+            override fun onDownlinkFrame(frame: ParsedDownlinkFrame) {
+                if (frame is AckFrame) replies.add(frame)
+            }
+        })
+        sim.sendCommand(
+            BridgeProtocol.encodeAppCommand(
+                seq = 60,
+                cmdId = BridgeProtocol.ACT_SET_TELEOP_LIMITS,
+                argF32 = floatArrayOf(2.14f, 3.00f, 0.09f)
+            )
+        )
+        val limAck = requireNotNull(replies.poll(2, TimeUnit.SECONDS))
+        assertTrue(limAck.isOk)
+        assertArrayEquals(intArrayOf(120, 250, 50, 0), limAck.resultI16)
+
+        sim.sendCommand(BridgeProtocol.encodeAction(seq = 61, cmdId = BridgeProtocol.ACT_ARM_TELEOP, argU8 = 1))
+        val armAck = requireNotNull(replies.poll(2, TimeUnit.SECONDS))
+        assertTrue(armAck.isOk)
+        assertEquals(1, armAck.resultI16[0])
+
+        sim.sendCommand(BridgeProtocol.encodeAction(seq = 62, cmdId = BridgeProtocol.ACT_ARM_TELEOP, argU8 = 0))
+        val exitAck = requireNotNull(replies.poll(2, TimeUnit.SECONDS))
+        assertTrue(exitAck.isOk)
+        assertEquals(0, exitAck.resultI16[0])
     }
 }

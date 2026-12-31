@@ -149,9 +149,12 @@ data class BalanceUiState(
     val scopeSamples: List<ScopeSample> = emptyList(),
     val benchmarkResult: BenchmarkResultUi? = null,
     val floorZero: FloorZeroState = FloorZeroState(),
-    val teleopMaxVx: Float = 1.2f,
-    val teleopMaxWz: Float = 2.5f,
-    val teleopMaxDz: Float = 0.04f,
+    val teleopMaxVx: Float = BridgeProtocol.TELEOP_DEFAULT_MAX_VX,
+    val teleopMaxWz: Float = BridgeProtocol.TELEOP_DEFAULT_MAX_WZ,
+    val teleopMaxDz: Float = BridgeProtocol.TELEOP_DEFAULT_MAX_DZ,
+    val teleopEnterPending: Boolean = false,
+    val teleopEnterMessage: String = "",
+    val teleopEnterIsError: Boolean = false,
     val selectedStandupMode: StandupMode = StandupMode.RL_UNIFIED_HEADLESS,
     val gimbalHoldEnabled: Boolean = true,
     val selectedChassisMode: ChassisMode = ChassisMode.FOLLOW,
@@ -237,6 +240,14 @@ class BalanceViewModel(application: Application) : AndroidViewModel(application)
     )
     private var pendingWrapTxn: PendingWrapTxn? = null
     private var wrapTxnTimeout: Job? = null
+
+    private data class PendingTeleopEnterTxn(
+        val limitsSeq: Int?,
+        val armSeq: Int?,
+        val generation: Long
+    )
+    private var pendingTeleopEnterTxn: PendingTeleopEnterTxn? = null
+    private var teleopEnterTimeout: Job? = null
 
     private val displayThrottle = DisplayThrottleGate(125L)
     private var heartbeatPulseTick: Int = 0
@@ -550,6 +561,86 @@ class BalanceViewModel(application: Application) : AndroidViewModel(application)
         }
         publishUiProjection(forceDisplay = true)
         dispatchRawCommand(BridgeProtocol.encodePingSensors(pingSeq))
+    }
+
+    /**
+     * 1-tap unlimited DS5 teleop entry sequence:
+     * 1) Clamp [maxVx, maxWz, maxDz] strictly to v4.1 verified safe caps (1.20 m/s, 2.50 rad/s, 0.05 m),
+     * 2) Send 0x0B (ACT_SET_TELEOP_LIMITS) -> await ACK status==0,
+     * 3) Immediately send 0x0C (ACT_ARM_TELEOP, arg_u8=1) -> await ACK status==0 & result_i16[0]==1.
+     * Motors stay unenergized (hw_enabled=0) until operator single-taps DS5 L1.
+     */
+    @Synchronized fun enterTeleopModeOneTap(
+        maxVx: Float = _uiState.value.teleopMaxVx,
+        maxWz: Float = _uiState.value.teleopMaxWz,
+        maxDz: Float = _uiState.value.teleopMaxDz
+    ) {
+        val state = _uiState.value
+        if (!state.linkConnected || state.telemetry.isArmed || state.teleopEnterPending) return
+        val safeVx = BridgeProtocol.clampTeleopVx(maxVx)
+        val safeWz = BridgeProtocol.clampTeleopWz(maxWz)
+        val safeDz = BridgeProtocol.clampTeleopDz(maxDz)
+        val limitsSeq = cmdSeq.getAndIncrement() and 0xFF
+        val gen = connectionGeneration
+        pendingTeleopEnterTxn = PendingTeleopEnterTxn(
+            limitsSeq = limitsSeq,
+            armSeq = null,
+            generation = gen
+        )
+        teleopEnterTimeout?.cancel()
+        teleopEnterTimeout = viewModelScope.launch {
+            delay(5000L)
+            synchronized(this@BalanceViewModel) {
+                val txn = pendingTeleopEnterTxn
+                if (txn != null && txn.generation == gen) {
+                    pendingTeleopEnterTxn = null
+                    _uiState.update {
+                        it.copy(
+                            teleopEnterPending = false,
+                            teleopEnterIsError = true,
+                            teleopEnterMessage = "进入遥控模式应答超时，请检查链路状态后重试"
+                        )
+                    }
+                    publishUiProjection(forceDisplay = true)
+                }
+            }
+        }
+        _uiState.update {
+            it.copy(
+                teleopMaxVx = safeVx,
+                teleopMaxWz = safeWz,
+                teleopMaxDz = safeDz,
+                teleopEnterPending = true,
+                teleopEnterIsError = false,
+                teleopEnterMessage = "步骤 1/2：正在同步安全限幅 [0x0B] (VX %.2f / WZ %.2f / DZ %.2f)...".format(
+                    java.util.Locale.ROOT, safeVx, safeWz, safeDz
+                )
+            )
+        }
+        publishUiProjection(forceDisplay = true)
+        dispatchRawCommand(
+            BridgeProtocol.encodeAppCommand(
+                seq = limitsSeq,
+                cmdId = BridgeProtocol.ACT_SET_TELEOP_LIMITS,
+                argU8 = 0,
+                argI16 = IntArray(4),
+                argF32 = floatArrayOf(safeVx, safeWz, safeDz)
+            )
+        )
+    }
+
+    @Synchronized fun exitTeleopMode() {
+        teleopEnterTimeout?.cancel()
+        pendingTeleopEnterTxn = null
+        _uiState.update {
+            it.copy(
+                teleopEnterPending = false,
+                teleopEnterIsError = false,
+                teleopEnterMessage = "已下发退出遥控指令 [0x0C=0]"
+            )
+        }
+        publishUiProjection(forceDisplay = true)
+        setArmTeleop(false)
     }
 
     @Synchronized fun verticalHipCalibration(apply: Boolean) {
@@ -1305,20 +1396,81 @@ class BalanceViewModel(application: Application) : AndroidViewModel(application)
             }
             return
         }
+        if (ack.cmdId == BridgeProtocol.ACT_SET_TELEOP_LIMITS) {
+            val activeTeleop = synchronized(this) {
+                val txn = pendingTeleopEnterTxn
+                if (txn != null && txn.limitsSeq == ack.seq && txn.generation == connectionGeneration) txn else null
+            }
+            if (activeTeleop != null) {
+                if (!ack.isOk) {
+                    synchronized(this) {
+                        teleopEnterTimeout?.cancel()
+                        pendingTeleopEnterTxn = null
+                    }
+                    val errMsg = "步骤 1/2 限幅下发失败 [0x0B]: ${ack.statusMessage}"
+                    _uiState.update {
+                        it.copy(
+                            teleopEnterPending = false,
+                            teleopEnterIsError = true,
+                            teleopEnterMessage = errMsg,
+                            lastAckBanner = "[一键进遥控] $errMsg",
+                            lastAckSuccess = false,
+                            lastAckTimestamp = nowHms(),
+                            ackBannerVisible = true
+                        )
+                    }
+                    return
+                }
+                val armSeq = cmdSeq.getAndIncrement() and 0xFF
+                synchronized(this) {
+                    pendingTeleopEnterTxn = activeTeleop.copy(limitsSeq = null, armSeq = armSeq)
+                }
+                _uiState.update {
+                    it.copy(
+                        teleopEnterMessage = "步骤 2/2：限幅已同步，正在解锁无限遥控待命 [0x0C=1]..."
+                    )
+                }
+                dispatchRawCommand(
+                    BridgeProtocol.encodeAppCommand(
+                        seq = armSeq,
+                        cmdId = BridgeProtocol.ACT_ARM_TELEOP,
+                        argU8 = 1
+                    )
+                )
+                return
+            }
+        }
         if (ack.cmdId == BridgeProtocol.ACT_ARM_TELEOP || ack.cmdId == BridgeProtocol.ACT_TIMED_RUN) {
+            val activeTeleopArm = if (ack.cmdId == BridgeProtocol.ACT_ARM_TELEOP) {
+                synchronized(this) {
+                    val txn = pendingTeleopEnterTxn
+                    if (txn != null && txn.armSeq == ack.seq && txn.generation == connectionGeneration) {
+                        teleopEnterTimeout?.cancel()
+                        pendingTeleopEnterTxn = null
+                        txn
+                    } else null
+                }
+            } else null
             val pending = startRequests.take(ack, connectionGeneration, SystemClock.elapsedRealtime())
             val outcome = startAckOutcome(ack)
+            val armedConfirmed = ack.isOk && (ack.resultI16.isEmpty() || ack.resultI16[0] == 1)
             _uiState.update {
                 it.copy(
                     launchOutcomeMessage = outcome,
                     launchOutcomeIsError = !ack.isOk,
+                    teleopEnterPending = if (activeTeleopArm != null) false else it.teleopEnterPending,
+                    teleopEnterIsError = if (activeTeleopArm != null) !armedConfirmed else it.teleopEnterIsError,
+                    teleopEnterMessage = if (activeTeleopArm != null) {
+                        if (armedConfirmed) BridgeProtocol.TELEOP_STANDBY_BANNER
+                        else outcome.ifBlank { "进入遥控待命被拒绝 [0x0C]: ${ack.statusMessage}" }
+                    } else it.teleopEnterMessage,
                     standupGuide = it.standupGuide.copy(commandOutcome = outcome)
                 )
             }
             // Only close the guide when MC02 accepts an actual launch (timed run or arm=1).
             // Never reset or close the dialog on firmware rejection so operator sees the exact fault.
-            if (ack.isOk && pending != null &&
-                (ack.cmdId == BridgeProtocol.ACT_TIMED_RUN || pending.op != 0)
+            if (ack.isOk && (pending != null || activeTeleopArm != null) &&
+                (ack.cmdId == BridgeProtocol.ACT_TIMED_RUN || activeTeleopArm != null || pending?.op != 0)
             ) {
                 _navState.update { it.copy(standupGuideOpen = false) }
             }
@@ -1602,6 +1754,8 @@ class BalanceViewModel(application: Application) : AndroidViewModel(application)
         imuCalTimeout?.cancel()
         pendingWrapTxn = null
         wrapTxnTimeout?.cancel()
+        pendingTeleopEnterTxn = null
+        teleopEnterTimeout?.cancel()
         val wasDemoWpm = _uiState.value.linkMode == LinkMode.DEMO_SIM && !_uiState.value.wpmPollingActive
         _uiState.update {
             it.copy(
@@ -1633,6 +1787,9 @@ class BalanceViewModel(application: Application) : AndroidViewModel(application)
                 hipWrapRecoveryPending = false,
                 hipWrapRecoverySucceeded = false,
                 hipWrapRecoveryMessage = "",
+                teleopEnterPending = false,
+                teleopEnterIsError = false,
+                teleopEnterMessage = "",
                 launchOutcomeMessage = "",
                 launchOutcomeIsError = false,
                 wpmPower = if (wasDemoWpm) WpmPowerTelemetry(host = it.wpmHostInput) else it.wpmPower,
@@ -1908,6 +2065,9 @@ class BalanceViewModel(application: Application) : AndroidViewModel(application)
         closeStandupGuide()
         startRequests.cancel()
         measuredZeroRequests.cancel()
+        teleopEnterTimeout?.cancel()
+        pendingTeleopEnterTxn = null
+        _uiState.update { it.copy(teleopEnterPending = false) }
         // Never replay a queued pre-stop command after the stop burst.
         clearDispatchQueue()
         clearPendingHipDiag("急停已触发，髋诊断请求已取消")
@@ -2194,11 +2354,14 @@ class BalanceViewModel(application: Application) : AndroidViewModel(application)
     }
 
     fun applyTeleopLimits(maxVx: Float, maxWz: Float, maxDz: Float) {
-        _uiState.update { it.copy(teleopMaxVx = maxVx, teleopMaxWz = maxWz, teleopMaxDz = maxDz) }
+        val safeVx = BridgeProtocol.clampTeleopVx(maxVx)
+        val safeWz = BridgeProtocol.clampTeleopWz(maxWz)
+        val safeDz = BridgeProtocol.clampTeleopDz(maxDz)
+        _uiState.update { it.copy(teleopMaxVx = safeVx, teleopMaxWz = safeWz, teleopMaxDz = safeDz) }
         publishUiProjection(forceDisplay = true)
         sendAppCommand(
             cmdId = BridgeProtocol.ACT_SET_TELEOP_LIMITS,
-            argF32 = floatArrayOf(maxVx, maxWz, maxDz)
+            argF32 = floatArrayOf(safeVx, safeWz, safeDz)
         )
     }
 

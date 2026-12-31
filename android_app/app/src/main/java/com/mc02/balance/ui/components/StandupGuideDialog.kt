@@ -61,6 +61,7 @@ import com.mc02.balance.viewmodel.Stage0PoseClass
 import com.mc02.balance.viewmodel.Stage0PoseEvaluation
 import com.mc02.balance.viewmodel.detectHipPowerCycleWrap
 import com.mc02.balance.viewmodel.evaluateProfileLaunchReadiness
+import com.mc02.balance.viewmodel.evaluateTeleopOneTapReadiness
 import com.mc02.balance.viewmodel.resolveEffectiveProfileLimits
 import kotlinx.coroutines.delay
 import java.util.Locale
@@ -731,26 +732,59 @@ fun StandupGuideDialog(
                             )
                         }
 
-                        Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
-                            HoldToConfirmKey(
-                                text = "启动 ${profile.code.uppercase()} ${profile.shortLabel} (${runSec}s)",
-                                sublabel = "静置 ≥2s 后长按 1.2s · 0x0D · ${if (stage0Effective) "平地自动进蹲 -> RL" else "严格限位直起"}",
-                                durationMs = 1200,
-                                fillColor = p.spot,
-                                fillInkColor = p.spotInk,
-                                enabled = state.linkConnected,
-                                onConfirm = { viewModel.startTetheredTimedRun(runSec * 1000) },
-                                modifier = Modifier.fillMaxWidth()
+                        val teleopStep3 = remember(
+                            profile, state.linkConnected, state.hasFreshTelemetry, t,
+                            state.bridgeStatus.isBtConnected, state.preCrouchCfg.enabledOverride, liveLimits, wrapDetection
+                        ) {
+                            evaluateTeleopOneTapReadiness(
+                                profile = profile,
+                                linkConnected = state.linkConnected,
+                                fresh = state.hasFreshTelemetry,
+                                t = t,
+                                bridgeBtConnected = state.bridgeStatus.isBtConnected,
+                                stage0EnabledOverride = state.preCrouchCfg.enabledOverride,
+                                liveLimits = liveLimits,
+                                wrapDetection = wrapDetection
                             )
+                        }
+                        if (teleopStep3.ds5Prompt != null) {
+                            GuideAlertLine(
+                                message = "⚠ ${teleopStep3.ds5Prompt}（不阻塞待命，解锁后轻点 L1 起身）",
+                                isError = false
+                            )
+                        }
+                        if (teleopStep3.liveBanner != null) {
+                            GuideAlertLine(
+                                message = teleopStep3.liveBanner,
+                                isError = false
+                            )
+                        }
+                        Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                            if (t.isArmed) {
+                                DangerKey(
+                                    text = "退出遥控 / 急停 [0x0C=0]",
+                                    sublabel = "点击立即卸力锁定",
+                                    onClick = viewModel::exitTeleopMode,
+                                    modifier = Modifier.fillMaxWidth()
+                                )
+                            } else {
+                                PrimaryKey(
+                                    text = if (state.teleopEnterPending) "正在同步限幅并进入遥控..." else "一键进入遥控模式 [0x0C]",
+                                    ledColor = p.spot,
+                                    enabled = state.linkConnected && teleopStep3.canEnterTeleop && !state.teleopEnterPending,
+                                    onClick = { viewModel.enterTeleopModeOneTap() },
+                                    modifier = Modifier.fillMaxWidth()
+                                )
+                            }
 
                             HoldToConfirmKey(
-                                text = "遥控解锁 · ${profile.code.uppercase()} ${profile.shortLabel}",
-                                sublabel = "静置 ≥2s 后长按 1.2s · 0x0C · 解锁后按住 L1 激活",
+                                text = "${runSec}s 定时平地起身测试 [0x0D] · ${profile.code.uppercase()}",
+                                sublabel = "次级定时测试 · 静置 ≥2s 后长按 1.2s · ${if (stage0Effective) "平地自动进蹲 -> RL" else "严格限位直起"}",
                                 durationMs = 1200,
-                                fillColor = p.knockout,
-                                fillInkColor = p.onKnockout,
-                                enabled = state.linkConnected,
-                                onConfirm = { viewModel.setArmTeleop(true) },
+                                fillColor = p.amber,
+                                fillInkColor = Color.Black,
+                                enabled = state.linkConnected && !t.isArmed,
+                                onConfirm = { viewModel.startTetheredTimedRun(runSec * 1000) },
                                 modifier = Modifier.fillMaxWidth()
                             )
                         }

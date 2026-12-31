@@ -227,9 +227,9 @@ fun RecordingsScreen(
                 item {
                     Panel(
                         index = 2,
-                        title = "本地会话列表",
-                        tag = "SESSIONS // ${rec.sessions.size}",
-                        subtitle = "不限时长与文件大小 · 断开或手动停止后可在下方通过 SAF 导出"
+                        title = "本地全量 REC 会话列表",
+                        tag = "FULL SESSIONS // ${rec.sessions.size}",
+                        subtitle = "全量 153 栏 CSV 与同会话 .log 同步写入（无限行，非 60s 环形缓冲）；每次断线重连自动新建会话，全部历史均保留在下方列表"
                     ) {
                         if (rec.exporting) {
                             ExportProgressStrip(rec.exportProgress ?: 0f)
@@ -830,14 +830,14 @@ private fun SessionRowCard(
             ) {
                 if (entry.hasCsv) {
                     SecondaryKey(
-                        text = "存 CSV",
+                        text = "存完整 CSV (${entry.sampleCount}行)",
                         onClick = onExportCsv,
                         enabled = !rec.exporting,
-                        modifier = Modifier.weight(1f)
+                        modifier = Modifier.weight(1.2f)
                     )
                 }
                 SecondaryKey(
-                    text = "存日志",
+                    text = "存完整日志",
                     onClick = onExportLog,
                     enabled = !rec.exporting,
                     modifier = Modifier.weight(1f)

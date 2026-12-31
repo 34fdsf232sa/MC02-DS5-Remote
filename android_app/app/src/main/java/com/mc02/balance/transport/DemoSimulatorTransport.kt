@@ -45,8 +45,9 @@ class DemoSimulatorTransport(
     )
     private val neutral = VirtualInput()
     @Volatile private var virtualInput: VirtualInput? = null
-    @Volatile private var maxVx = 1.2f
-    @Volatile private var maxWz = 2.5f
+    @Volatile private var maxVx = BridgeProtocol.TELEOP_DEFAULT_MAX_VX
+    @Volatile private var maxWz = BridgeProtocol.TELEOP_DEFAULT_MAX_WZ
+    @Volatile private var maxDz = BridgeProtocol.TELEOP_DEFAULT_MAX_DZ
 
     @Volatile
     private var armed = false
@@ -730,9 +731,17 @@ class DemoSimulatorTransport(
                 AckFrame(seq, cmdId, BridgeProtocol.ACK_OK, intArrayOf((torqueScale * 100f).roundToInt(), 0, 0, 0), 0L)
             }
             BridgeProtocol.ACT_SET_TELEOP_LIMITS -> {
-                maxVx = argF32[0]
-                maxWz = argF32[1]
-                AckFrame(seq, cmdId, BridgeProtocol.ACK_OK, IntArray(4), 0L)
+                maxVx = BridgeProtocol.clampTeleopVx(argF32[0])
+                maxWz = BridgeProtocol.clampTeleopWz(argF32[1])
+                maxDz = BridgeProtocol.clampTeleopDz(argF32[2])
+                AckFrame(
+                    seq = seq,
+                    cmdId = cmdId,
+                    status = BridgeProtocol.ACK_OK,
+                    resultI16 = intArrayOf((maxVx * 100f).roundToInt(), (maxWz * 100f).roundToInt(), (maxDz * 1000f).roundToInt(), 0),
+                    detailU32 = configVersion,
+                    reservedU32 = 0L
+                )
             }
             BridgeProtocol.ACT_ARM_TELEOP -> {
                 armed = argU8 != 0

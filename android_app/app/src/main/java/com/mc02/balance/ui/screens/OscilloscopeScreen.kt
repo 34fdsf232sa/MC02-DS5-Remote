@@ -522,10 +522,17 @@ private fun ScopeTransportKeys(
         }
 
         if (records.error.isNotBlank()) Text(records.error, color = p.danger)
+        val latestCsvSession = records.sessions.firstOrNull { it.hasCsv }
+        val csvSessionCount = records.sessions.count { it.hasCsv }
+        val exportSublabel = when {
+            records.active != null -> "全量 REC 会话 · ${records.samples} 帧（与 .log 同会话对齐）"
+            latestCsvSession != null -> "最近 REC 会话 · ${latestCsvSession.sampleCount} 帧（共 $csvSessionCount 个会话，历史见 06 页）"
+            else -> "尚无 REC 会话（示波器仅保留最近 9.6s 预览）"
+        }
         PrimaryKey(
-            text = if (records.exporting) "导出中…" else "导出完整 CSV",
-            sublabel = if (records.active != null) "本次会话 · ${records.samples} 帧" else "最近一次录制",
-            enabled = !records.exporting && (records.active != null || records.sessions.any { it.hasCsv }),
+            text = if (records.exporting) "导出中…" else "导出完整 REC 会话 CSV",
+            sublabel = exportSublabel,
+            enabled = !records.exporting && (records.active != null || latestCsvSession != null),
             onClick = onExportCsv,
             modifier = Modifier.fillMaxWidth()
         )

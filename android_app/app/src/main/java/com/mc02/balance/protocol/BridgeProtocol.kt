@@ -112,27 +112,47 @@ object BridgeProtocol {
     const val PRECROUCH_TIMEOUT_MS_DEFAULT = 3000
     const val PRECROUCH_UNSUPPORTED_FALLBACK = "固件默认随档位自动启用（P0/P2–P5 开启，P1 关闭）"
 
-    // 0x1B Live wheel / rock-damping tuning (BOOT-3 frozen P4 defaults & exact MC02 clamps)
+    // 0x1B Live wheel / rock-damping tuning (v4.1 verified defaults & exact MC02 clamps)
     const val WHEEL_TUNE_OP_QUERY = 0
     const val WHEEL_TUNE_OP_RESET = 1
     const val WHEEL_TUNE_OP_APPLY = 2
     const val WHEEL_TUNE_GAIN_MIN = 0
     const val WHEEL_TUNE_GAIN_MAX = 50
-    const val WHEEL_TUNE_GAIN_DEFAULT = 35
+    const val WHEEL_TUNE_GAIN_DEFAULT = 0
     const val WHEEL_TUNE_GAIN_UNCHANGED = -1
     const val WHEEL_TUNE_DQW_MIN = 50
     const val WHEEL_TUNE_DQW_MAX = 100
-    const val WHEEL_TUNE_DQW_DEFAULT = 90
+    const val WHEEL_TUNE_DQW_DEFAULT = 100
     const val WHEEL_TUNE_DQW_UNCHANGED = -1
     const val WHEEL_TUNE_FIR_MIN = 50
     const val WHEEL_TUNE_FIR_MAX = 100
-    const val WHEEL_TUNE_FIR_DEFAULT = 50
+    const val WHEEL_TUNE_FIR_DEFAULT = 100
     const val WHEEL_TUNE_FIR_UNCHANGED = -1
     const val WHEEL_TUNE_PITCH_MIN_CDEG = -300
     const val WHEEL_TUNE_PITCH_MAX_CDEG = 300
-    const val WHEEL_TUNE_PITCH_DEFAULT_CDEG = 70
+    const val WHEEL_TUNE_PITCH_DEFAULT_CDEG = 0
     const val WHEEL_TUNE_PITCH_UNCHANGED = -32768
     const val WHEEL_TUNE_UNSUPPORTED_FALLBACK = "固件使用内置轮控参数（暂未启用 0x1B 在线调参）"
+
+    // 0x0B Teleop limits v4.1 verified defaults & hard safety caps
+    const val TELEOP_DEFAULT_MAX_VX = 0.70f
+    const val TELEOP_DEFAULT_MAX_WZ = 1.20f
+    const val TELEOP_DEFAULT_MAX_DZ = 0.05f
+    const val TELEOP_MIN_VX = 0.10f
+    const val TELEOP_MAX_VX_CAP = 1.20f
+    const val TELEOP_MIN_WZ = 0.20f
+    const val TELEOP_MAX_WZ_CAP = 2.50f
+    const val TELEOP_MIN_DZ = 0.00f
+    const val TELEOP_MAX_DZ_CAP = 0.05f
+
+    fun clampTeleopVx(v: Float): Float = if (v.isFinite()) v.coerceIn(TELEOP_MIN_VX, TELEOP_MAX_VX_CAP) else TELEOP_DEFAULT_MAX_VX
+    fun clampTeleopWz(v: Float): Float = if (v.isFinite()) v.coerceIn(TELEOP_MIN_WZ, TELEOP_MAX_WZ_CAP) else TELEOP_DEFAULT_MAX_WZ
+    fun clampTeleopDz(v: Float): Float = if (v.isFinite()) v.coerceIn(TELEOP_MIN_DZ, TELEOP_MAX_DZ_CAP) else TELEOP_DEFAULT_MAX_DZ
+
+    // Live unlimited DS5 teleop status banners (Single-Tap L1 Toggle + Circle E-Stop)
+    const val TELEOP_STANDBY_BANNER = "遥控待命已就绪 (无限时长) · 轻点一下 DS5 L1 起身并锁定使能 · 再点 L1 或按 ○ 0ms 急停"
+    const val TELEOP_ACTIVE_BANNER = "遥控行驶中 · 左摇杆前后 / 右摇杆转向 / L2·R2 主动升降 (±5cm) · 再点 L1 或 ○ 急停"
+    const val TELEOP_DS5_OFFLINE_HINT = "请打开 DS5 手柄"
 
     // Xiaomi 9:1 planetary hip single-turn rotor wrap constants (1 rotor rev = 2*pi/9 rad = 40.0 deg = 698.1317 mrad)
     const val HIP_ROTOR_GEAR_RATIO = 9.0
@@ -143,6 +163,7 @@ object BridgeProtocol {
     const val HIP_ZERO_OFFSET_MAX_MRAD = 12500
     val HIP_SIGNS = floatArrayOf(-1f, -1f, 1f, 1f)
     const val RL_FAULT_HIP_LIMIT = 5
+    const val RL_FAULT_STANDUP_TIMEOUT = 7
 
     /**
      * Computes exact zero_offset delta (in mrad) to shift q[hipIdx] by -removeTurnsM * (2*pi/9) rad:
@@ -180,17 +201,17 @@ object BridgeProtocol {
     // Recommended pre-launch battery threshold (Run 1 sagged 22.70 V -> 19.26 V at 295.5 W / 15.34 A)
     const val PRELAUNCH_RECOMMENDED_BATTERY_V = 23.0f
 
-    // Firmware & CAN bus isolation sync metadata (MC02-Infantry feat/rl-v6.3-deploy BOOT-3 P4)
-    const val FIRMWARE_SYNC_TAG = "v6.3 Wave 2 · BOOT-3 P4 · 自适应"
+    // Firmware & CAN bus isolation sync metadata (MC02-Infantry v4.1 continuous cruise)
+    const val FIRMWARE_SYNC_TAG = "v6.3 v4.1 · P4 · 零PID连续巡航"
     const val BUS_FDCAN1_SUMMARY = "FDCAN1 · 4×Mi Hips (ID2..5 / 0x006)"
     const val BUS_FDCAN2_SUMMARY = "FDCAN2 · 2×M3508 (0x202/0x204) + M2006 ID5 (0x205/0x1FF)"
 
     val WAVE2_OPERATING_NOTICES: List<Pair<String, String>> = listOf(
-        "01 平地自主起身（BOOT-3 P4 冷启动主力）" to "BOOT-3 固件冷启动默认 P4（40°/50° 门限，Stage-0 平地自动进蹲入口 |q|<1.30 rad、前后差 (-1.28,+1.06) rad、倾角 ≤35°）；连车自动同步实车参数，请置于防滑橡胶垫（μ≥0.8），切勿在光滑瓷砖直接起立。",
+        "01 一键进入无限时长遥控模式（0x0B→0x0C）" to "主操作区点击「一键进入遥控模式 [0x0C]」即自动同步安全限幅并解锁待命（无限时长），轻点一下 DS5 L1 起身并锁定使能（左摇杆前后 / 右摇杆转向 / L2·R2 主动升降 ±5cm），再点 L1 或按 ○ 0ms 急停；P4 默认 40°/50° 门限，平地 Stage-0 入口 |q|<1.30 rad、前后差 (-1.28,+1.06) rad、倾角 ≤35°。",
         "02 上电未动车单髋跳圈（±40° / ±698 mrad 一键恢复）" to "小米 9:1 髋关节为单圈转子编码器，24V 重启后偶发边界跳圈（±2π/9 ≈ ±0.698 rad）导致超限；确认未动车且物理姿态左右对称时，直接使用界面 0x02→0x07 一键恢复并落盘 Sector 7 Flash，无需重新起立标定。",
-        "03 上力前静置 ≥2 秒与电压检查" to "每次上力/定时起立前请保持底盘静置 ≥2 秒，让失能态 Mahony（kp=1.50/ki=0.02）充分收敛陀螺零偏后再切入运行态；同时确认电池电压 ≥23.0 V（Run 1 峰值 295.5 W 下 22.70 V 压降至 19.26 V）。",
-        "04 四髋补偿 (0x1F) 与轮控调参 (0x1B)" to "BOOT-3 默认 0x1B 轮控 {gain=35%, dqw=90%, fir=50%, bias=+0.70°}、RF 补偿 {180%, 130%, 2.40Nm, 30.0Nm}（UI 硬上限 ≤30.0 Nm）；在线健康髋严禁发 0x15 清错。",
-        "05 急停优先" to "任意阶段红色急停（0x01）或松开 L1 立即卸力；跳圈修正后若遥测仍显示上次历史锁存 fault=5，实测姿态转绿即可直接起立（车端会在下次解锁时清零历史故障）。"
+        "03 上力前静置 ≥2 秒与电压检查" to "每次上力/遥控起立前请保持底盘静置 ≥2 秒，让失能态 Mahony（kp=1.50/ki=0.02）充分收敛陀螺零偏后再切入运行态；同时确认电池电压 ≥23.0 V（置于防滑橡胶垫 μ≥0.8，切勿在光滑瓷砖直接起立）。",
+        "04 v4.1 限幅与参数默认（0x0B / 0x1B / 0x1F）" to "0x0B 推荐默认 vx=0.70 m/s、wz=1.20 rad/s、dz=0.05 m（安全硬上限 1.20 m/s / 2.50 rad/s / 0.05 m）；v4.1 默认 0x1B {gain=0%, dqw=100%, fir=100%, bias=0.00°}（连车自动同步实车值）；RF 补偿 UI 硬上限 ≤30.0 Nm，在线健康髋严禁发 0x15 清错。",
+        "05 急停优先与历史锁存故障放行" to "任意阶段红色急停（0x01）或退出遥控（0x0C=0）立即卸力；失能态仅残留历史超限 (fault=5) 或起身超时 (fault=7) 且实测传感器全绿时可直接进遥控（车端 0x0C=1 自动清零历史故障）。"
     )
 
     const val ZERO_FLOOR_OP_CHECK = 0
