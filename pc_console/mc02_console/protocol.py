@@ -182,9 +182,54 @@ ZERO_FLOOR_OP_COMMIT = 1
 ZERO_FLOOR_OP_SHOW = 2
 
 # Firmware sync & bus isolation metadata
-FIRMWARE_SYNC_TAG = "v6.3 v4.1 · P4 · 零PID连续巡航"
+FIRMWARE_SYNC_TAG = "v6.3 v5 · P4 · 0.8s 断连刹停"
 BUS_FDCAN1_SUMMARY = "FDCAN1: 四髖 CyberGear (LF=5, LR=3, RF=4, RR=2) · 獨立匯流排"
 BUS_FDCAN2_SUMMARY = "FDCAN2: 雙輪電調 / 雲台 (與四髖 FDCAN1 硬隔離)"
+
+# Verified forensic audit of ds5_battery (Walk 9 DS5 BT disconnect, pico_flags 0x35->0x34, ds5_battery 1->0):
+# - Pico 2 W firmware (firmware/pico_bridge/src/main.c:177,290,711,715) passes ctl->battery verbatim to 0x84
+#   and 0x01 (forwarded by MC02 into 0x82). Zero 0/1 boolean clamping exists in Pico 2 W, MC02 adapter,
+#   Android, or PC Console.
+# - Bluepad32 (uni_hid_parser_ds5.c:30,176,825-827) parses Sony DualSense BT Report 0x31 byte 54
+#   (r->status & 0x0F) and computes: ctl->battery = (r->status & 0x0F) * 25 + 1.
+#     * raw=0: disconnected or battery telemetry unavailable (never alert on raw=0).
+#     * raw=1: DualSense Level 0 (0%..9%, genuinely critically empty).
+#     * raw=26: DualSense Level 1 (10%..19%, critically low).
+#     * raw=51..251: Levels 2..10 (20%..100%).
+DS5_LOW_BATTERY_RAW_THRESHOLD = 38
+DS5_BT_DROPPED_BANNER = "DS5 手柄蓝牙断连！底盘执行 0.8s 受控刹停后停机，请检查手柄电量与连接"
+DS5_BT_DROPPED_MARKER = "DS5_BT_DROPPED"
+
+
+def is_ds5_low_battery(ds5_online: bool, battery_raw: int) -> bool:
+    """Return True iff DS5 is online and battery_raw is in 1..38 (never false-alarming on raw=0)."""
+    return bool(ds5_online) and 1 <= int(battery_raw) <= DS5_LOW_BATTERY_RAW_THRESHOLD
+
+
+def ds5_battery_pct(battery_raw: int) -> int:
+    """Convert raw 0..255 DS5 battery byte to rounded percentage (0 when <=0)."""
+    raw = int(battery_raw)
+    if raw <= 0:
+        return 0
+    return round(min(255, raw) * 100 / 255)
+
+
+def format_ds5_battery_label(battery_raw: int) -> str:
+    """Format DS5 battery raw value with explicit <10% label for Bluepad32 Level 0 (raw=1)."""
+    raw = int(battery_raw)
+    if raw <= 0:
+        return "--"
+    if raw == 1:
+        return "<10% (raw=1)"
+    return f"{round(min(255, raw) * 100 / 255)}% (raw={raw})"
+
+
+def format_ds5_low_battery_message(battery_raw: int) -> str:
+    return f"DS5 手柄电量极低 ({format_ds5_battery_label(battery_raw)})！请立即充电，避免行驶中蓝牙断连"
+
+
+def format_ds5_low_battery_arm_hint(battery_raw: int) -> str:
+    return f"警告：DS5 手柄电量极低 ({format_ds5_battery_label(battery_raw)})，建议充电后再进入遥控，避免行驶中蓝牙断连"
 
 # Command / observation physical limits (v6.3)
 OBS_DIM_V63 = 145
@@ -1524,6 +1569,8 @@ class TelemetryFrame:
         d["is_pure_torque_mit"] = self.is_pure_torque_mit
         d["rl_mode_name"] = rl_mode_name(self.rl_mode)
         d["rl_fault_name"] = rl_fault_name(self.rl_fault)
+        d["ds5_battery_label"] = format_ds5_battery_label(self.ds5_battery)
+        d["ds5_low_battery"] = is_ds5_low_battery(self.is_ds5_online, self.ds5_battery)
         return d
 
 
@@ -1691,6 +1738,8 @@ class BridgeStatusFrame:
         d["is_ble_connected"] = self.is_ble_connected
         d["is_wifi_ap_up"] = self.is_wifi_ap_up
         d["battery_percent"] = self.battery_percent
+        d["ds5_battery_label"] = format_ds5_battery_label(self.ds5_battery)
+        d["ds5_low_battery"] = is_ds5_low_battery(self.is_bt_connected, self.ds5_battery)
         return d
 
 
@@ -2495,6 +2544,7 @@ def evaluate_teleop_readiness(
     profile_idx: int = PRIMARY_DEFAULT_PROFILE_IDX,
     live_profile: Optional[Dict[str, object]] = None,
     known_offsets_mrad: Optional[Sequence[int]] = None,
+    ds5_battery_raw: Optional[int] = None,
 ) -> Dict[str, object]:
     """Evaluate 1-tap unlimited DS5 teleop readiness (0x0B -> 0x0C=1) with non-blocking DS5 prompt."""
     stage0 = classify_stage0_readiness(
@@ -2508,6 +2558,9 @@ def evaluate_teleop_readiness(
     ds5_online = bool(tlm is not None and tlm.is_ds5_online)
     ds5_warning = bool(tlm is not None and not tlm.is_ds5_online)
     ds5_warning_msg = TELEOP_DS5_WARNING_MSG if ds5_warning else ""
+    raw_src = ds5_battery_raw if ds5_battery_raw is not None else (tlm.ds5_battery if tlm is not None else 0)
+    bat_raw = max(0, min(255, int(raw_src)))
+    low_bat = is_ds5_low_battery(ds5_online, bat_raw)
 
     if armed:
         banner_text = TELEOP_BANNER_ACTIVE_MSG if hw_enabled else TELEOP_BANNER_STANDBY_MSG
@@ -2581,6 +2634,12 @@ def evaluate_teleop_readiness(
         "ds5_online": ds5_online,
         "ds5_warning": ds5_warning,
         "ds5_warning_message": ds5_warning_msg,
+        "ds5_low_battery": low_bat,
+        "ds5_battery_raw": bat_raw,
+        "ds5_battery_pct": ds5_battery_pct(bat_raw),
+        "ds5_battery_label": format_ds5_battery_label(bat_raw),
+        "ds5_low_battery_message": format_ds5_low_battery_message(bat_raw) if low_bat else "",
+        "ds5_low_battery_arm_hint": format_ds5_low_battery_arm_hint(bat_raw) if low_bat else "",
         "gyro_norm_rad_s": gyro_norm,
         "wrap_detected": wrap_detected,
         "stage0": stage0,

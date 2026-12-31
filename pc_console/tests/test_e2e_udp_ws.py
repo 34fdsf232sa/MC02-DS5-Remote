@@ -879,11 +879,11 @@ class E2eUdpWsTest(unittest.TestCase):
                     _, port = await app.start()
                     st, _, body = await _http_get("127.0.0.1", port, "/")
                     self.assertEqual(st, 200)
-                    self.assertIn(b"v4.3.2", body)
+                    self.assertIn(b"v4.3.3", body)
 
                     ws = await _MiniWsClient.connect("127.0.0.1", port)
                     init_msg = await ws.recv_json()
-                    self.assertEqual(init_msg["status"]["version"], "4.3.2")
+                    self.assertEqual(init_msg["status"]["version"], "4.3.3")
                     self.assertEqual(init_msg["stage0_specs"]["launch_duration_presets_s"], [6, 8, 10])
                     self.assertEqual(init_msg["stage0_specs"]["hip_q_limit_rad"], 1.30)
 
@@ -1420,7 +1420,7 @@ class E2eUdpWsTest(unittest.TestCase):
                     _, port = await app.start()
                     ws = await _MiniWsClient.connect("127.0.0.1", port)
                     init_msg = await ws.recv_json()
-                    self.assertEqual(init_msg["status"]["version"], "4.3.2")
+                    self.assertEqual(init_msg["status"]["version"], "4.3.3")
                     self.assertEqual(init_msg["teleop_specs"]["hard_caps"]["max_vx"], 1.20)
                     self.assertEqual(init_msg["teleop_specs"]["hard_caps"]["max_wz"], 2.50)
 
@@ -1599,7 +1599,7 @@ class E2eUdpWsTest(unittest.TestCase):
                     _, port = await app.start()
                     ws = await _MiniWsClient.connect("127.0.0.1", port)
                     init_msg = await ws.recv_json()
-                    self.assertEqual(init_msg["status"]["version"], "4.3.2")
+                    self.assertEqual(init_msg["status"]["version"], "4.3.3")
                     self.assertFalse(init_msg["status"]["estop_latched_hint"])
 
                     deadline = asyncio.get_running_loop().time() + 2.0
@@ -1740,7 +1740,7 @@ class E2eUdpWsTest(unittest.TestCase):
                     ws2 = await _MiniWsClient.connect("127.0.0.1", port)
                     init1 = await ws1.recv_json()
                     _ = await ws2.recv_json()
-                    self.assertEqual(init1["status"]["version"], "4.3.2")
+                    self.assertEqual(init1["status"]["version"], "4.3.3")
 
                     # Start recording via WS, write 12 telemetry rows
                     await ws1.send_json({"type": "recorder_start"})
@@ -1848,6 +1848,180 @@ class E2eUdpWsTest(unittest.TestCase):
 
                     await ws1.close()
                     await ws2.close()
+                finally:
+                    await app.stop()
+
+        asyncio.run(_run())
+
+    def test_v433_ds5_low_battery_mid_drive_bt_drop_marker_dedup_and_dismiss_e2e(self):
+        import csv
+
+        async def _run():
+            with tempfile.TemporaryDirectory() as tmp:
+                app = Mc02ConsoleApp(
+                    web_dir=PC_CONSOLE_DIR / "web",
+                    assets_dir=None,
+                    data_dir=Path(tmp),
+                    bind_host="127.0.0.1",
+                    http_port=0,
+                    initial_mode="idle",
+                    auto_sync_on_connect=False,
+                )
+                try:
+                    _, port = await app.start()
+                    ws = await _MiniWsClient.connect("127.0.0.1", port)
+                    init_msg = await ws.recv_json()
+                    self.assertEqual(init_msg["status"]["version"], "4.3.3")
+                    self.assertEqual(init_msg["v63_specs"]["firmware_sync_tag"], "v6.3 v5 · P4 · 0.8s 断连刹停")
+
+                    # 1. Disarmed low-battery (raw=1) alerts without blocking
+                    sid = app.recorder.start("UDP")
+                    app._on_rx_bytes(
+                        proto.encode_bridge_status(
+                            proto.BridgeStatusFrame(seq=1, bridge_flags=0x35, ds5_battery=1)
+                        )
+                    )
+                    app._on_rx_bytes(
+                        proto.encode_telemetry(
+                            proto.TelemetryFrame(
+                                seq=1,
+                                rl_mode=0,
+                                status_flags=(
+                                    proto.TLM_STATUS_IMU_ONLINE
+                                    | proto.TLM_STATUS_HIPS_ONLINE
+                                    | proto.TLM_STATUS_WHEELS_ONLINE
+                                    | proto.TLM_STATUS_DS5_ONLINE
+                                ),
+                                motor_online_mask=0x3F,
+                                ds5_battery=1,
+                            )
+                        )
+                    )
+                    st1 = app.status_dict()
+                    self.assertTrue(st1["ds5_low_battery"])
+                    self.assertEqual(st1["ds5_battery_raw"], 1)
+                    self.assertIn("<10% (raw=1)", st1["ds5_low_battery_message"])
+
+                    # 2. Disarmed DS5 drop (0x35 -> 0x34, rl_mode=0) must NOT latch DS5_BT_DROPPED; raw=0 safe
+                    app._on_rx_bytes(
+                        proto.encode_bridge_status(
+                            proto.BridgeStatusFrame(seq=2, bridge_flags=0x34, ds5_battery=0)
+                        )
+                    )
+                    st2 = app.status_dict()
+                    self.assertFalse(st2["ds5_bt_dropped_alert"])
+                    self.assertFalse(st2["ds5_low_battery"])
+                    self.assertNotIn("DS5_BT_DROPPED", app.cli.export_text())
+
+                    # 3. Reconnect while driving (armed=1, rl_mode=2, raw=1), then drop via 0x84 + 0x82
+                    app._on_rx_bytes(
+                        proto.encode_bridge_status(
+                            proto.BridgeStatusFrame(seq=3, bridge_flags=0x35, ds5_battery=1)
+                        )
+                    )
+                    app._on_rx_bytes(
+                        proto.encode_telemetry(
+                            proto.TelemetryFrame(
+                                seq=2,
+                                rl_mode=2,
+                                status_flags=(
+                                    proto.TLM_STATUS_IMU_ONLINE
+                                    | proto.TLM_STATUS_HIPS_ONLINE
+                                    | proto.TLM_STATUS_WHEELS_ONLINE
+                                    | proto.TLM_STATUS_DS5_ONLINE
+                                    | proto.TLM_STATUS_ARMED
+                                    | proto.TLM_STATUS_HW_ENABLED
+                                ),
+                                motor_online_mask=0x3F,
+                                ds5_battery=1,
+                            )
+                        )
+                    )
+                    app._on_rx_bytes(
+                        proto.encode_bridge_status(
+                            proto.BridgeStatusFrame(seq=4, bridge_flags=0x34, ds5_battery=0)
+                        )
+                    )
+                    app._on_rx_bytes(
+                        proto.encode_telemetry(
+                            proto.TelemetryFrame(
+                                seq=3,
+                                rl_mode=2,
+                                status_flags=(
+                                    proto.TLM_STATUS_IMU_ONLINE
+                                    | proto.TLM_STATUS_HIPS_ONLINE
+                                    | proto.TLM_STATUS_WHEELS_ONLINE
+                                    | proto.TLM_STATUS_ARMED
+                                    | proto.TLM_STATUS_HW_ENABLED
+                                ),
+                                motor_online_mask=0x3F,
+                                ds5_battery=0,
+                            )
+                        )
+                    )
+                    st3 = app.status_dict()
+                    self.assertTrue(st3["ds5_bt_dropped_alert"])
+                    self.assertEqual(st3["ds5_bt_dropped_banner"], proto.DS5_BT_DROPPED_BANNER)
+                    self.assertIn("source=0x84", st3["ds5_bt_dropped_detail"])
+                    self.assertIn("armed=1", st3["ds5_bt_dropped_detail"])
+                    self.assertIn("rl_mode=2", st3["ds5_bt_dropped_detail"])
+                    self.assertIn("last_bat=1", st3["ds5_bt_dropped_detail"])
+                    self.assertIn("pico_flags=0x34", st3["ds5_bt_dropped_detail"])
+
+                    app.recorder.stop()
+                    log_text = app.recorder.get_session_path(sid, "log").read_text(encoding="utf-8")
+                    self.assertEqual(log_text.count("DS5_BT_DROPPED source="), 1)
+                    self.assertEqual(log_text.count("MARKER DS5_BT_DROPPED"), 1)
+                    self.assertEqual(app.cli.export_text().count("DS5_BT_DROPPED"), 1)
+
+                    with open(app.recorder.get_session_path(sid, "csv"), "r", encoding="utf-8", newline="") as fp:
+                        rows = list(csv.reader(fp))
+                    self.assertEqual(len(rows[0]), 148)
+                    marker_col = [r[-1] for r in rows[1:]]
+                    self.assertEqual(marker_col.count("DS5_BT_DROPPED"), 1)
+
+                    # 4. Dismiss via WS clears alert and broadcasts status
+                    await ws.send_json({"type": "dismiss_ds5_drop_alert"})
+                    cleared = None
+                    deadline = asyncio.get_running_loop().time() + 2.0
+                    while asyncio.get_running_loop().time() < deadline and cleared is None:
+                        msg = await ws.recv_json(timeout=1.5)
+                        if msg["type"] == "status" and msg["data"]["ds5_bt_dropped_alert"] is False:
+                            cleared = msg["data"]
+                    self.assertIsNotNone(cleared)
+                    self.assertFalse(app.status_dict()["ds5_bt_dropped_alert"])
+
+                    # 5. 0x82-only drop while rl_mode=2 (even if armed=0) lands marker on that exact CSV row
+                    sid2 = app.recorder.start("UDP")
+                    app._on_rx_bytes(
+                        proto.encode_telemetry(
+                            proto.TelemetryFrame(
+                                seq=10,
+                                rl_mode=2,
+                                status_flags=proto.TLM_STATUS_DS5_ONLINE | proto.TLM_STATUS_IMU_ONLINE,
+                                ds5_battery=26,
+                            )
+                        )
+                    )
+                    app._on_rx_bytes(
+                        proto.encode_telemetry(
+                            proto.TelemetryFrame(
+                                seq=11,
+                                rl_mode=2,
+                                status_flags=proto.TLM_STATUS_IMU_ONLINE,
+                                ds5_battery=0,
+                            )
+                        )
+                    )
+                    app.recorder.stop()
+                    self.assertTrue(app.status_dict()["ds5_bt_dropped_alert"])
+                    self.assertIn("source=0x82", app.status_dict()["ds5_bt_dropped_detail"])
+                    self.assertIn("last_bat=26", app.status_dict()["ds5_bt_dropped_detail"])
+                    with open(app.recorder.get_session_path(sid2, "csv"), "r", encoding="utf-8", newline="") as fp:
+                        rows2 = list(csv.reader(fp))
+                    self.assertEqual(rows2[-1][-1], "DS5_BT_DROPPED")
+
+                    await ws.close()
                 finally:
                     await app.stop()
 

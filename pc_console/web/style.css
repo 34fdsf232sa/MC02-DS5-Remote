@@ -1808,6 +1808,46 @@ canvas {
   color: var(--passInk);
 }
 
+.ds5-top-banner {
+  background: var(--fault);
+  color: #FFFFFF;
+  padding: 6px 14px;
+  font: 700 12.5px/1.35 var(--mono);
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  border-bottom: 1px solid #000000;
+  flex: none;
+  z-index: 19;
+}
+
+.ds5-banner-dismiss {
+  flex: 0 0 auto;
+  min-height: 24px;
+  padding: 2px 10px;
+  border: 1px solid #FFFFFF;
+  background: rgba(0, 0, 0, 0.25);
+  color: #FFFFFF;
+  font: 700 11px/1.2 var(--mono);
+  cursor: pointer;
+}
+
+.ds5-banner-dismiss:hover {
+  background: rgba(0, 0, 0, 0.45);
+}
+
+.ds5-alert-box {
+  border: 1px solid var(--fault);
+  border-left: 4px solid var(--fault);
+  background: var(--faultSurface);
+  color: var(--faultInk);
+  padding: 8px 12px;
+  font: 700 12px/1.45 var(--mono);
+  display: grid;
+  gap: 6px;
+}
+
 [hidden] {
   display: none !important;
 }

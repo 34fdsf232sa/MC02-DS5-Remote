@@ -344,10 +344,22 @@
       </div>
     `;
 
+    const ds5OnlineLink = Boolean(
+      (st.bridge && st.bridge.is_bt_connected)
+      || (status.ds5_online)
+      || (st.tlm && !status.is_stale && st.tlm.is_ds5_online)
+    );
+    const ds5RawLink = Number(
+      (st.bridge && st.bridge.ds5_battery > 0)
+        ? st.bridge.ds5_battery
+        : (status.ds5_battery_raw || (st.tlm && !status.is_stale ? st.tlm.ds5_battery : 0) || 0)
+    );
+    const ds5LowLink = isDs5LowBattery(ds5OnlineLink, ds5RawLink);
+    const ds5LblLink = formatDs5BatteryLabel(ds5RawLink);
     const ds5Body = `
       <div class="matrix" style="--cols:2">
         <div><label>藍牙狀態</label><output id="ds5-bt">--</output></div>
-        <div><label>手柄電量</label><output id="ds5-bat">--%</output></div>
+        <div><label>手柄電量</label><div class="between" style="gap:6px"><output id="ds5-bat">${esc(ds5LblLink)}</output><span id="ds5-bat-badge" class="badge ${ds5LowLink ? "fail" : (ds5RawLink > 0 ? "" : "outline")}">${esc(ds5LowLink ? `LOW ${ds5LblLink}` : (ds5RawLink > 0 ? "OK" : "--"))}</span></div></div>
         <div><label>DS5 MAC</label><output id="ds5-mac" style="font-size:13px">--</output></div>
         <div><label>Pico Uptime / MC02</label><output id="ds5-up" style="font-size:13px">--</output></div>
       </div>
@@ -582,7 +594,7 @@
     const tlm = st.tlm || {};
     const disarmed = !tlm.is_armed && !tlm.is_hw_enabled && !tlm.is_ds5_deadman;
     const specs = st.v63Specs || {};
-    const syncTag = specs.firmware_sync_tag || "v6.3 Wave 2 · Run 18+ · 自适应";
+    const syncTag = specs.firmware_sync_tag || "v6.3 v5 · P4 · 0.8s 断连刹停";
     const bus1 = specs.bus_fdcan1_summary || "FDCAN1: 四髖 CyberGear (LF=5, LR=3, RF=4, RR=2) · 獨立匯流排";
     const bus2 = specs.bus_fdcan2_summary || "FDCAN2: 雙輪電調 / 雲台 (與四髖 FDCAN1 硬隔離)";
     const guideBadge = g.loaded
@@ -1125,6 +1137,11 @@
       "Max Temp <50°C",
       "WPM Sag <10%",
     ];
+    const ds5BatRawSrc = Number(
+      (st.bridge && st.bridge.ds5_battery > 0)
+        ? st.bridge.ds5_battery
+        : (st.status?.ds5_battery_raw || (freshTlm ? freshTlm.ds5_battery : 0) || 0)
+    );
     const teleopRes = evaluateTeleopReadiness(freshTlm, {
       connected: Boolean(st.status?.link_connected),
       fresh: Boolean(freshTlm),
@@ -1132,7 +1149,14 @@
       profileIdx: activeProfileIdx,
       liveProfile: activeProf,
       knownOffsetsMrad: st.lastHipOffsetsMrad,
+      ds5BatteryRaw: ds5BatRawSrc,
     });
+    const ds5LowBat = Boolean(st.status?.ds5_low_battery || teleopRes.ds5_low_battery);
+    const ds5LowBatMsg = st.status?.ds5_low_battery_message || teleopRes.ds5_low_battery_message || "";
+    const ds5LowBatHint = st.status?.ds5_low_battery_arm_hint || teleopRes.ds5_low_battery_arm_hint || "";
+    const ds5Dropped = Boolean(st.status?.ds5_bt_dropped_alert);
+    const ds5DropBanner = st.status?.ds5_bt_dropped_banner || DS5_BT_DROPPED_BANNER;
+    const ds5DropDetail = st.status?.ds5_bt_dropped_detail || "";
     const clampedLim = clampTeleopLimits(st.uiMaxVx, st.uiMaxWz, st.uiMaxDz);
     const estopHint = Boolean(
       !teleopRes.armed && (
@@ -1149,6 +1173,17 @@
             <span class="badge outline" id="teleop-lim-chip">${esc(`0x0B: vx≤${clampedLim.max_vx.toFixed(2)} / wz≤${clampedLim.max_wz.toFixed(2)} / dz≤${clampedLim.max_dz.toFixed(2)}`)}</span>
           </div>
           <span class="badge ${batBadgeCls}">${esc(batBadgeTxt)}</span>
+        </div>
+        <div id="teleop-ds5-lowbat-box" class="ds5-alert-box" role="alert" ${ds5LowBat ? "" : "hidden"}>
+          <div id="teleop-ds5-lowbat-msg">${esc(ds5LowBatMsg)}</div>
+          <small id="teleop-ds5-lowbat-hint">${esc(ds5LowBatHint)}</small>
+        </div>
+        <div id="teleop-ds5-drop-box" class="ds5-alert-box" role="alert" ${ds5Dropped ? "" : "hidden"}>
+          <div class="between" style="flex-wrap:wrap;gap:6px">
+            <span id="teleop-ds5-drop-msg">${esc(ds5DropBanner)}</span>
+            <button type="button" class="ds5-banner-dismiss" data-act="dismiss-ds5-drop">關閉提醒</button>
+          </div>
+          <small id="teleop-ds5-drop-detail" class="mono">${esc(ds5DropDetail)}</small>
         </div>
         <div id="teleop-estop-callout" class="estop-callout" ${estopHint ? "" : "hidden"}>檢測到急停鎖存 (floor_estop_)：0x01 急停會鎖存並阻擋 DS5 L1 起身，請先點擊右側「解除急停 [0x0C=0]」清除鎖存。</div>
         <div id="teleop-live-banner" class="teleop-banner${teleopRes.hw_enabled ? " active" : ""}" ${teleopRes.armed ? "" : "hidden"}>${esc(teleopRes.banner_text || TELEOP_BANNER_STANDBY_MSG)}</div>
@@ -1262,7 +1297,8 @@
         <div class="well mono v63-echo" id="v63-hc-echo">${esc(hcEchoTxt)}</div>
       </div>
       <div class="well notice-list stack" style="gap:4px">
-        <strong>v4.3.1 v4.1 無限時長 DS5 遙控須知</strong>
+        <strong>v4.3.3 v5 無限時長 DS5 遙控與 0.8s 斷連剎停須知</strong>
+        <small>• <strong>DS5 低電量紅燈與 0.8s 斷連剎停</strong>：Bluepad32 <code>ctl-&gt;battery = (r-&gt;status &amp; 0x0F)*25+1</code> 原樣透傳，<code>raw=1</code> 為 Level 0（<code>&lt;10%</code>）、<code>raw=26</code> 為 Level 1（<code>10%..19%</code>）；<code>1 ≤ raw ≤ 38</code> 且在線時顯示不可關閉紅條警告（<code>raw=0</code> 不誤報）。行駛中（<code>armed=1</code> 或 <code>rl_mode=2</code>）若藍牙斷連將觸發底盤 <code>0.8s</code> 受控剎停並寫入 <code>DS5_BT_DROPPED</code> 至 <code>.log</code> / CSV <code>event_marker</code> / CLI <code>.txt</code>。</small>
         <small>• <strong>一鍵進入遙控模式 [0x0C]</strong>：點擊上方置頂主按鈕自動依序執行 <code>0x0B → ACK → 0x0C=1</code>（新韌體零延遲）；遇舊韌體 <code>StartWindow</code> 重填 <code>fault=13</code> 時自動等待 <code>350 ms</code> 單次重試。待命態輕點 DS5 <code>L1</code> 起身並鎖定使能，再點 <code>L1</code> 或按 <code>○</code> 0ms 急停；<code>ds5_online=0</code> 僅提示非阻塞提醒「请打开 DS5 手柄」。</small>
         <small>• <strong>0x01 急停鎖存解除 [0x0C=0]</strong>：觸發 <code>0x01</code> 急停後韌體會鎖存 <code>floor_estop_</code> 並阻擋 DS5 <code>L1</code> 起身，點擊「解除急停 [0x0C=0]」即可一鍵清除鎖存。</small>
         <small>• <strong>v4.1 安全限幅與輪控預設</strong>：<code>0x0B</code> 推薦預設 <code>0.70 / 1.20 / 0.05</code>（硬上限 <code>vx ≤ 1.20 m/s / wz ≤ 2.50 rad/s / dz ≤ 0.05 m</code>，L2/R2 主動升降預設開啟）；<code>0x1B</code> v4.1 預設為 <code>[0, 100, 100, 0]</code>。</small>
@@ -1294,7 +1330,7 @@
     const disarmedNow = !tlm.is_armed && !tlm.is_hw_enabled && !tlm.is_ds5_deadman;
     const v63QuickBody = `
       <div class="v63-sync-strip">
-        <span class="badge knock">${esc(specs.firmware_sync_tag || "v6.3 v4.1 · P4 · 零PID连续巡航")}</span>
+        <span class="badge knock">${esc(specs.firmware_sync_tag || "v6.3 v5 · P4 · 0.8s 断连刹停")}</span>
         <div class="bus-iso-chip"><strong>FDCAN1</strong><span>${esc(specs.bus_fdcan1_summary || "FDCAN1: 四髖 CyberGear (LF=5, LR=3, RF=4, RR=2)")}</span></div>
         <div class="bus-iso-chip"><strong>FDCAN2</strong><span>${esc(specs.bus_fdcan2_summary || "FDCAN2: 雙輪電調 / 雲台 (硬隔離)")}</span></div>
       </div>
@@ -1650,6 +1686,35 @@
   const TELEOP_DS5_WARNING_MSG = "请打开 DS5 手柄";
   const TELEOP_BANNER_STANDBY_MSG = "遥控待命已就绪 (无限时长) · 轻点一下 DS5 L1 起身并锁定使能 · 再点 L1 或按 ○ 0ms 急停";
   const TELEOP_BANNER_ACTIVE_MSG = "遥控行驶中 · 左摇杆前后 / 右摇杆转向 / L2·R2 主动升降 (±5cm) · 再点 L1 或 ○ 急停";
+  const DS5_LOW_BATTERY_RAW_THRESHOLD = 38;
+  const DS5_BT_DROPPED_BANNER = "DS5 手柄蓝牙断连！底盘执行 0.8s 受控刹停后停机，请检查手柄电量与连接";
+  const DS5_BT_DROPPED_MARKER = "DS5_BT_DROPPED";
+
+  function isDs5LowBattery(ds5Online, batteryRaw) {
+    const raw = Math.floor(Number(batteryRaw || 0));
+    return Boolean(ds5Online) && raw >= 1 && raw <= DS5_LOW_BATTERY_RAW_THRESHOLD;
+  }
+
+  function ds5BatteryPct(batteryRaw) {
+    const raw = Math.floor(Number(batteryRaw || 0));
+    if (raw <= 0) return 0;
+    return Math.round((Math.min(255, raw) * 100) / 255);
+  }
+
+  function formatDs5BatteryLabel(batteryRaw) {
+    const raw = Math.floor(Number(batteryRaw || 0));
+    if (raw <= 0) return "--";
+    if (raw === 1) return "<10% (raw=1)";
+    return `${Math.round((Math.min(255, raw) * 100) / 255)}% (raw=${raw})`;
+  }
+
+  function formatDs5LowBatteryMessage(batteryRaw) {
+    return `DS5 手柄电量极低 (${formatDs5BatteryLabel(batteryRaw)})！请立即充电，避免行驶中蓝牙断连`;
+  }
+
+  function formatDs5LowBatteryArmHint(batteryRaw) {
+    return `警告：DS5 手柄电量极低 (${formatDs5BatteryLabel(batteryRaw)})，建议充电后再进入遥控，避免行驶中蓝牙断连`;
+  }
 
   function clampTeleopLimits(vx, wz, dz) {
     const pick = (v, def, cap) => {
@@ -1934,6 +1999,12 @@
     const hwEnabled = Boolean(tlm && tlm.is_hw_enabled);
     const ds5Online = Boolean(tlm && tlm.is_ds5_online);
     const ds5Warning = Boolean(tlm && !tlm.is_ds5_online);
+    const ds5BatRaw = Math.max(0, Math.min(255, Math.floor(Number(
+      opts.ds5BatteryRaw !== undefined && opts.ds5BatteryRaw !== null
+        ? opts.ds5BatteryRaw
+        : (tlm ? tlm.ds5_battery || 0 : 0)
+    ))));
+    const ds5LowBattery = isDs5LowBattery(ds5Online, ds5BatRaw);
     const bannerText = armed ? (hwEnabled ? TELEOP_BANNER_ACTIVE_MSG : TELEOP_BANNER_STANDBY_MSG) : "";
     let gyroNorm = null;
     let gyroOk = false;
@@ -1972,6 +2043,12 @@
       ds5_online: ds5Online,
       ds5_warning: ds5Warning,
       ds5_warning_message: ds5Warning ? TELEOP_DS5_WARNING_MSG : "",
+      ds5_low_battery: ds5LowBattery,
+      ds5_battery_raw: ds5BatRaw,
+      ds5_battery_pct: ds5BatteryPct(ds5BatRaw),
+      ds5_battery_label: formatDs5BatteryLabel(ds5BatRaw),
+      ds5_low_battery_message: ds5LowBattery ? formatDs5LowBatteryMessage(ds5BatRaw) : "",
+      ds5_low_battery_arm_hint: ds5LowBattery ? formatDs5LowBatteryArmHint(ds5BatRaw) : "",
       gyro_norm_rad_s: gyroNorm,
       wrap_detected: Boolean(wrap.detected),
       stage0,
@@ -2253,6 +2330,14 @@
     TELEOP_DS5_WARNING_MSG,
     TELEOP_BANNER_STANDBY_MSG,
     TELEOP_BANNER_ACTIVE_MSG,
+    DS5_LOW_BATTERY_RAW_THRESHOLD,
+    DS5_BT_DROPPED_BANNER,
+    DS5_BT_DROPPED_MARKER,
+    isDs5LowBattery,
+    ds5BatteryPct,
+    formatDs5BatteryLabel,
+    formatDs5LowBatteryMessage,
+    formatDs5LowBatteryArmHint,
     clampTeleopLimits,
     historicalFaultClearedMessage,
     hipWrapDeltaOffsetMrad,

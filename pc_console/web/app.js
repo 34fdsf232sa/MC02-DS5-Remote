@@ -607,6 +607,22 @@
       faultStrip.hidden = true;
     }
 
+    const ds5Info = resolveDs5AlertState();
+    const lowBatStrip = $("ds5-lowbat-strip");
+    if (lowBatStrip) {
+      lowBatStrip.hidden = !ds5Info.lowBat;
+      if (ds5Info.lowBat && lowBatStrip.textContent !== ds5Info.lowBatMsg) {
+        lowBatStrip.textContent = ds5Info.lowBatMsg;
+      }
+    }
+    const dropStrip = $("ds5-drop-strip");
+    if (dropStrip) {
+      dropStrip.hidden = !ds5Info.dropped;
+      if (ds5Info.dropped) {
+        put("ds5-drop-strip-text", ds5Info.dropBanner);
+      }
+    }
+
     paintBeatCanvas("beat", online, stale);
     const themeBtn = $("top-theme-btn");
     if (themeBtn) {
@@ -645,7 +661,7 @@
       }
     }
 
-    put("footer-left", `MC02 PC CONSOLE v${st.version || "4.3.2"} // ORBIT × DITHER // PROTOCOL 0xA55A`);
+    put("footer-left", `MC02 PC CONSOLE v${st.version || "4.3.3"} // ORBIT × DITHER // PROTOCOL 0xA55A`);
     put("footer-right", `WS: ${state.wsConnected ? "LIVE" : "RECONNECTING"} // SPACE = E-STOP`);
   }
 
@@ -712,6 +728,35 @@
     }
   }
 
+  function resolveDs5AlertState() {
+    const ui = window.MC02Ui;
+    const st = state.status || {};
+    const br = state.bridge;
+    const tlm = state.tlm;
+    const fresh = Boolean(st.link_connected && !st.is_stale);
+    const ds5Online = fresh && Boolean(
+      (br && br.is_bt_connected)
+      || st.ds5_online
+      || (tlm && tlm.is_ds5_online)
+    );
+    const raw = fresh
+      ? Number((br && br.ds5_battery > 0) ? br.ds5_battery : (st.ds5_battery_raw || (tlm ? tlm.ds5_battery : 0) || 0))
+      : 0;
+    const lowBat = Boolean(st.ds5_low_battery || (ui && ui.isDs5LowBattery && ui.isDs5LowBattery(ds5Online, raw)));
+    const label = ui && ui.formatDs5BatteryLabel ? ui.formatDs5BatteryLabel(raw) : (raw > 0 ? `${raw}` : "--");
+    const pct = ui && ui.ds5BatteryPct ? ui.ds5BatteryPct(raw) : 0;
+    const lowBatMsg = lowBat
+      ? (st.ds5_low_battery_message || (ui && ui.formatDs5LowBatteryMessage ? ui.formatDs5LowBatteryMessage(raw) : `DS5 手柄电量极低 (${label})！`))
+      : "";
+    const lowBatHint = lowBat
+      ? (st.ds5_low_battery_arm_hint || (ui && ui.formatDs5LowBatteryArmHint ? ui.formatDs5LowBatteryArmHint(raw) : lowBatMsg))
+      : "";
+    const dropped = Boolean(st.ds5_bt_dropped_alert);
+    const dropBanner = st.ds5_bt_dropped_banner || (ui && ui.DS5_BT_DROPPED_BANNER) || "DS5 手柄蓝牙断连！";
+    const dropDetail = st.ds5_bt_dropped_detail || "";
+    return { ds5Online, raw, pct, label, lowBat, lowBatMsg, lowBatHint, dropped, dropBanner, dropDetail };
+  }
+
   function paintDynamic() {
     paintTopChrome();
     paintWrapCardsAndPreview();
@@ -737,15 +782,23 @@
           dangerFrac: 1.1,
         });
         put("mb-link-hz-lbl", `${hzVal} / 50 Hz`);
-        const ds5Pct = br ? Number(br.battery_percent || 0) : 0;
-        window.MC02Ui.updateMatrixBar("mb-ds5-bat", ds5Pct / 100, {
-          spot: ds5Pct >= 30,
-          warnFrac: ds5Pct < 20 ? 0 : 1.1,
+        const ds5Info = resolveDs5AlertState();
+        window.MC02Ui.updateMatrixBar("mb-ds5-bat", ds5Info.pct / 100, {
+          spot: !ds5Info.lowBat && ds5Info.pct >= 30,
+          warnFrac: ds5Info.lowBat ? 1.1 : (ds5Info.pct < 20 ? 0 : 1.1),
+          dangerFrac: ds5Info.lowBat ? 0 : 1.1,
         });
-        put("mb-ds5-bat-lbl", br ? `${ds5Pct}%` : "--%");
+        put("mb-ds5-bat-lbl", ds5Info.raw > 0 ? ds5Info.label : "--%");
       }
+      const ds5Info = resolveDs5AlertState();
       put("ds5-bt", br ? (br.is_bt_connected ? (br.is_deadman_pressed ? "ONLINE (L1使能)" : "ONLINE") : "DISCONNECTED") : "--");
-      put("ds5-bat", br ? `${br.battery_percent}%` : "--%");
+      put("ds5-bat", ds5Info.label);
+      const ds5Badge = $("ds5-bat-badge");
+      if (ds5Badge) {
+        const bTxt = ds5Info.lowBat ? `LOW ${ds5Info.label}` : (ds5Info.raw > 0 ? "OK" : "--");
+        if (ds5Badge.textContent !== bTxt) ds5Badge.textContent = bTxt;
+        ds5Badge.className = "badge " + (ds5Info.lowBat ? "fail" : (ds5Info.raw > 0 ? "" : "outline"));
+      }
       put("ds5-mac", br ? `${br.ds5_mac}${br.is_mac_locked ? " [LOCKED]" : ""}` : "--");
       put("ds5-up", br ? `${(br.pico_uptime_ms / 1000).toFixed(1)}s / ${br.is_mc02_alive ? "ALIVE" : "WAIT"}` : "--");
       const extBadge = $("lk-ext-badge");
@@ -1170,6 +1223,23 @@
           );
           const estopCallout = $("teleop-estop-callout");
           if (estopCallout) estopCallout.hidden = !estopHintNow;
+          const ds5InfoP = resolveDs5AlertState();
+          const lowBox = $("teleop-ds5-lowbat-box");
+          if (lowBox) {
+            lowBox.hidden = !ds5InfoP.lowBat;
+            if (ds5InfoP.lowBat) {
+              put("teleop-ds5-lowbat-msg", ds5InfoP.lowBatMsg);
+              put("teleop-ds5-lowbat-hint", ds5InfoP.lowBatHint);
+            }
+          }
+          const dropBox = $("teleop-ds5-drop-box");
+          if (dropBox) {
+            dropBox.hidden = !ds5InfoP.dropped;
+            if (ds5InfoP.dropped) {
+              put("teleop-ds5-drop-msg", ds5InfoP.dropBanner);
+              put("teleop-ds5-drop-detail", ds5InfoP.dropDetail);
+            }
+          }
           const clrBtn = $("teleop-clear-estop-btn");
           if (clrBtn) {
             clrBtn.hidden = Boolean(teleopRes.armed);
@@ -2443,6 +2513,9 @@
         state.quickRenameError = "";
         state.renameSource = null;
         renderActiveTab(true);
+        return;
+      case "dismiss-ds5-drop":
+        sendWs({ type: "dismiss_ds5_drop_alert" });
         return;
       case "rec-del":
         if (state.pendingDel === arg) {
