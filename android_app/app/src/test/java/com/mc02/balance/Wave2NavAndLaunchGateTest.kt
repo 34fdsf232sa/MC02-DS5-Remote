@@ -354,14 +354,15 @@ class Wave2NavAndLaunchGateTest {
         val rfWriteArmed = requireNotNull(replies.poll(2, TimeUnit.SECONDS))
         assertEquals(BridgeProtocol.ACK_ERR_ARMED, rfWriteArmed.status)
 
-        // Verify all 5 Wave 2 / Run 18+ operating notices include >=2s Mahony bias + 40/50 deg + >=23.0 V
-        assertEquals(5, BridgeProtocol.WAVE2_OPERATING_NOTICES.size)
+        // Verify all 6 operating notices include >=2s Mahony bias + 40/50 deg + >=23.0 V + DS5 low-battery / 0.8s BT drop
+        assertEquals(6, BridgeProtocol.WAVE2_OPERATING_NOTICES.size)
         val noticeJoined = BridgeProtocol.WAVE2_OPERATING_NOTICES.joinToString("\n") { "${it.first}: ${it.second}" }
         assertTrue(noticeJoined.contains("1.30"))
         assertTrue(noticeJoined.contains("-1.28"))
         assertTrue(noticeJoined.contains("23.0 V"))
         assertTrue(noticeJoined.contains("≥2 秒"))
         assertTrue(noticeJoined.contains("40°/50°"))
+        assertTrue(noticeJoined.contains("DS5_BT_DROPPED"))
     }
 
     @Test
