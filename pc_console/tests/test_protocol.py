@@ -302,7 +302,7 @@ class ProtocolAndKeymapTest(unittest.TestCase):
         self.assertEqual(proto.ZERO_FLOOR_OP_CHECK, 0)
         self.assertEqual(proto.ZERO_FLOOR_OP_COMMIT, 1)
         self.assertEqual(proto.ZERO_FLOOR_OP_SHOW, 2)
-        self.assertEqual(proto.FIRMWARE_SYNC_TAG, "v6.3 Wave 2 · BOOT-3 P4 · 自适应")
+        self.assertEqual(proto.FIRMWARE_SYNC_TAG, "v6.3 v4.1 · P4 · 零PID连续巡航")
         self.assertEqual(proto.ACK_DETAIL_HIP_ONLINE_HEALTHY, 0x1501)
         ack_1501 = proto.AckFrame(
             seq=80,
@@ -599,7 +599,7 @@ class ProtocolAndKeymapTest(unittest.TestCase):
     def test_v401_0x1a_precrouch_cfg_and_stage0_3state_gates(self):
         from mc02_console import VERSION
 
-        self.assertEqual(VERSION, "4.2.0")
+        self.assertEqual(VERSION, "4.3.0")
         self.assertEqual(proto.ACT_SET_PRECROUCH_CFG, 0x1A)
         self.assertEqual(proto.LAUNCH_DURATION_PRESETS_S, (6, 8, 10))
         self.assertEqual(proto.BATTERY_RECOMMENDED_MIN_V, 23.0)
@@ -937,7 +937,7 @@ class ProtocolAndKeymapTest(unittest.TestCase):
             self.assertIn(dep_id, proto.DEPRECATED_ACT_IDS)
         self.assertIn(proto.ACT_ZERO_HIPS_FLOOR, proto.RETIRED_ACT_IDS)
 
-        # BOOT-3 frozen 0x1B defaults
+        # v4.1 verified 0x1B defaults
         self.assertEqual(
             (
                 proto.WHEEL_TUNE_GAIN_DEFAULT,
@@ -945,9 +945,9 @@ class ProtocolAndKeymapTest(unittest.TestCase):
                 proto.WHEEL_TUNE_FIR_DEFAULT,
                 proto.WHEEL_TUNE_PITCH_BIAS_DEFAULT,
             ),
-            (35, 90, 50, 70),
+            (0, 100, 100, 0),
         )
-        self.assertEqual(proto.FIRMWARE_SYNC_TAG, "v6.3 Wave 2 · BOOT-3 P4 · 自适应")
+        self.assertEqual(proto.FIRMWARE_SYNC_TAG, "v6.3 v4.1 · P4 · 零PID连续巡航")
 
         # 2. 0x02 & 0x07 encoding / validation / ACK parsing (incl. Sector 7 Flash status)
         raw02 = proto.encode_ping_sensors(seq=5)
@@ -1093,7 +1093,7 @@ class ProtocolAndKeymapTest(unittest.TestCase):
         self.assertTrue(r_f5_ok["ready"])
         self.assertTrue(r_f5_ok["historical_fault5_cleared"])
         self.assertFalse(r_f5_ok["fault_blocked"])
-        self.assertEqual(r_f5_ok["fault_notice"], "上次锁存故障: 超限 (已修正，可直接起立)")
+        self.assertEqual(r_f5_ok["fault_notice"], "上次锁存故障: 超限 (已修正，可直接进遥控)")
 
         # Still blocks rl_mode==3, non-5 fault, offline motor, or out-of-range live pose
         r_m3 = proto.classify_stage0_readiness(_mk_tlm((0.40, 0.20, 0.40, 0.20), rl_mode=3, rl_fault=5), stage0_active=True, profile_idx=4)
@@ -1111,6 +1111,93 @@ class ProtocolAndKeymapTest(unittest.TestCase):
         r_bad_pose = proto.classify_stage0_readiness(_mk_tlm((0.724, 1.156, 0.724, 1.854), rl_mode=0, rl_fault=5), stage0_active=True, profile_idx=4)
         self.assertFalse(r_bad_pose["ready"])
         self.assertTrue(r_bad_pose["fault_blocked"])
+
+    def test_v430_teleop_readiness_caps_fault57_and_v41_defaults(self):
+        # 1. Teleop defaults & hard cap clamping
+        self.assertEqual(
+            (proto.TELEOP_DEFAULT_VX_MPS, proto.TELEOP_DEFAULT_WZ_RAD_S, proto.TELEOP_DEFAULT_DZ_M),
+            (0.70, 1.20, 0.05),
+        )
+        self.assertEqual(proto.clamp_teleop_limits(None, None, None), (0.70, 1.20, 0.05))
+        self.assertEqual(proto.clamp_teleop_limits(2.14, 4.0, 0.12), (1.20, 2.50, 0.05))
+        self.assertEqual(proto.clamp_teleop_limits(-0.5, -1.0, -0.02), (0.0, 0.0, 0.0))
+        for bad in (float("nan"), float("inf"), True, "fast"):
+            with self.assertRaises(ValueError):
+                proto.clamp_teleop_limits(bad, 1.0, 0.05)
+
+        raw_0b, clamped_0b = proto.encode_set_teleop_limits(seq=11, max_vx=2.14, max_wz=3.0, max_dz=0.10)
+        self.assertEqual(clamped_0b, (1.20, 2.50, 0.05))
+        dec_0b = proto.decode_app_command(raw_0b)
+        self.assertEqual(dec_0b["cmd_id"], proto.ACT_SET_TELEOP_LIMITS)
+        self.assertAlmostEqual(dec_0b["arg_f32"][0], 1.20, places=4)
+        self.assertAlmostEqual(dec_0b["arg_f32"][1], 2.50, places=4)
+        self.assertAlmostEqual(dec_0b["arg_f32"][2], 0.05, places=4)
+
+        # 2. v4.1 0x1B defaults & FIRMWARE_SYNC_TAG
+        self.assertEqual(
+            (
+                proto.WHEEL_TUNE_GAIN_DEFAULT,
+                proto.WHEEL_TUNE_DQW_DEFAULT,
+                proto.WHEEL_TUNE_FIR_DEFAULT,
+                proto.WHEEL_TUNE_PITCH_BIAS_DEFAULT,
+            ),
+            (0, 100, 100, 0),
+        )
+        self.assertEqual(proto.FIRMWARE_SYNC_TAG, "v6.3 v4.1 · P4 · 零PID连续巡航")
+
+        base_flags = (
+            proto.TLM_STATUS_IMU_ONLINE
+            | proto.TLM_STATUS_HIPS_ONLINE
+            | proto.TLM_STATUS_WHEELS_ONLINE
+        )
+
+        def _mk(q_hip=(0.40, 0.20, 0.40, 0.20), *, flags=base_flags, mask=0x3F, rl_mode=0, rl_fault=0, up_z=0.98, gyro=(0.01, 0.0, 0.0)):
+            p_raw = tuple(proto.PRESET_HIP_OFFSETS_RAD[i] + proto.HIP_SIGNS[i] * q_hip[i] for i in range(4))
+            return proto.TelemetryFrame(
+                status_flags=flags,
+                motor_online_mask=mask,
+                rl_mode=rl_mode,
+                rl_fault=rl_fault,
+                q_hip_rad=tuple(q_hip),
+                p_hip_raw_rad=p_raw,
+                gyro_rad_s=gyro,
+                up_in_body=(0.0, 0.0, up_z),
+            )
+
+        # 3. Non-blocking DS5 warning when ds5_online==0 + fault==5 and fault==7 bypass
+        t_f5 = _mk(rl_fault=5, flags=base_flags)  # ds5 offline
+        r_f5 = proto.evaluate_teleop_readiness(t_f5)
+        self.assertTrue(r_f5["ready"])
+        self.assertTrue(r_f5["ds5_warning"])
+        self.assertEqual(r_f5["ds5_warning_message"], "请打开 DS5 手柄")
+        self.assertTrue(r_f5["historical_fault_cleared"])
+        self.assertEqual(r_f5["fault_notice"], "上次锁存故障: 超限 (已修正，可直接进遥控)")
+
+        t_f7 = _mk(rl_fault=7, flags=base_flags | proto.TLM_STATUS_DS5_ONLINE)
+        r_f7 = proto.evaluate_teleop_readiness(t_f7)
+        self.assertTrue(r_f7["ready"])
+        self.assertFalse(r_f7["ds5_warning"])
+        self.assertTrue(r_f7["historical_fault_cleared"])
+        self.assertEqual(r_f7["fault_notice"], "上次锁存故障: 起身超时 (已就绪，可直接进遥控)")
+
+        # 4. Strict blocking cases
+        for f_bad in (1, 2, 3, 8):
+            self.assertFalse(proto.evaluate_teleop_readiness(_mk(rl_fault=f_bad))["ready"])
+        self.assertFalse(proto.evaluate_teleop_readiness(_mk(rl_mode=3, rl_fault=5))["ready"])
+        self.assertFalse(proto.evaluate_teleop_readiness(_mk(rl_fault=7, mask=0x3E))["ready"])
+        self.assertFalse(proto.evaluate_teleop_readiness(_mk(rl_fault=7, gyro=(0.45, 0.0, 0.0)))["ready"])
+        self.assertFalse(proto.evaluate_teleop_readiness(_mk(q_hip=(0.724, 1.156, 0.724, 1.854)))["ready"])
+        self.assertFalse(proto.evaluate_teleop_readiness(_mk(up_z=0.75))["ready"])
+
+        # 5. Standby & active banners
+        r_stby = proto.evaluate_teleop_readiness(_mk(flags=base_flags | proto.TLM_STATUS_ARMED))
+        self.assertTrue(r_stby["armed"])
+        self.assertFalse(r_stby["hw_enabled"])
+        self.assertEqual(r_stby["banner_text"], proto.TELEOP_BANNER_STANDBY_MSG)
+        r_act = proto.evaluate_teleop_readiness(_mk(flags=base_flags | proto.TLM_STATUS_ARMED | proto.TLM_STATUS_HW_ENABLED, rl_mode=2))
+        self.assertTrue(r_act["armed"])
+        self.assertTrue(r_act["hw_enabled"])
+        self.assertEqual(r_act["banner_text"], proto.TELEOP_BANNER_ACTIVE_MSG)
 
 
 if __name__ == "__main__":

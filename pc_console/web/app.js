@@ -47,7 +47,8 @@
     hipCompEditIdx: 2,
     hipCompDraft: { kp_scale_pct: 180, ff_scale_pct: 130, coulomb_cnm: 240, max_tau_cnm: 3000 },
     lastWheelTune: null,
-    wheelTuneDraft: { wheel_gain_pct: 35, dqw_obs_scale_pct: 90, fir_alpha_pct: 50, pitch_bias_cdeg: 70 },
+    wheelTuneDraft: { wheel_gain_pct: 0, dqw_obs_scale_pct: 100, fir_alpha_pct: 100, pitch_bias_cdeg: 0 },
+    lastTeleopEcho: "",
     lastHipOffsetsMrad: null,
     lastHipZeroAck: null,
     lastWrapEcho: "",
@@ -119,9 +120,9 @@
     hajimiLoaded: false,
     hajimiBoard: "dm_mc02",
     hajimiReloadSeq: 0,
-    uiMaxVx: 1.2,
-    uiMaxWz: 2.5,
-    uiMaxDz: 0.04,
+    uiMaxVx: 0.70,
+    uiMaxWz: 1.20,
+    uiMaxDz: 0.05,
     benchText: "--",
     cliFilter: "ALL",
     cliSearch: "",
@@ -548,9 +549,9 @@
     put("top-rx", `${st.rx_tlm_count || 0} / ${String(Math.floor(upSec / 60)).padStart(2, "0")}:${String(upSec % 60).padStart(2, "0")}`);
 
     const ui = window.MC02Ui;
-    const histF5Ok = Boolean(
-      tlm && tlm.rl_fault === 5 && ui && ui.isHistoricalFault5NonBlocking
-      && ui.isHistoricalFault5NonBlocking(
+    const histFaultOk = Boolean(
+      tlm && (tlm.rl_fault === 5 || tlm.rl_fault === 7) && ui && ui.isHistoricalFaultNonBlocking
+      && ui.isHistoricalFaultNonBlocking(
         tlm,
         ui.classifyStage0Readiness(
           online && !stale ? tlm : null,
@@ -563,9 +564,9 @@
 
     const stateEl = $("top-state");
     if (tlm) {
-      const modeLbl = (tlm.rl_fault && !histF5Ok) ? "FAULT" : tlm.is_hw_enabled ? "ACTIVE" : tlm.is_armed ? "ARMED" : "LOCKED";
+      const modeLbl = (tlm.rl_fault && !histFaultOk) ? "FAULT" : tlm.is_hw_enabled ? "ACTIVE" : tlm.is_armed ? "ARMED" : "LOCKED";
       stateEl.textContent = modeLbl;
-      stateEl.className = "badge " + ((tlm.rl_fault && !histF5Ok) ? "fail" : tlm.is_hw_enabled ? "" : tlm.is_armed ? "warn" : "knock");
+      stateEl.className = "badge " + ((tlm.rl_fault && !histFaultOk) ? "fail" : tlm.is_hw_enabled ? "" : tlm.is_armed ? "warn" : "knock");
     } else {
       stateEl.textContent = "LOCKED";
       stateEl.className = "badge knock";
@@ -583,14 +584,14 @@
     if (lanBadge) lanBadge.hidden = st.bind_host !== "0.0.0.0";
 
     const faultStrip = $("fault-strip");
-    if (tlm && tlm.rl_fault && !histF5Ok) {
+    if (tlm && tlm.rl_fault && !histFaultOk) {
       faultStrip.hidden = false;
       faultStrip.className = "";
       faultStrip.textContent = `FAULT // ${tlm.rl_fault_name || "FAULT"} — 按 [SPACE] 急停`;
-    } else if (histF5Ok) {
+    } else if (histFaultOk) {
       faultStrip.hidden = false;
       faultStrip.className = "stale";
-      faultStrip.textContent = ui.HISTORICAL_FAULT5_CLEARED_MSG;
+      faultStrip.textContent = ui.historicalFaultClearedMessage(tlm.rl_fault);
     } else if (stale) {
       faultStrip.hidden = false;
       faultStrip.className = "stale";
@@ -637,7 +638,7 @@
       }
     }
 
-    put("footer-left", `MC02 PC CONSOLE v${st.version || "4.2.0"} // ORBIT × DITHER // PROTOCOL 0xA55A`);
+    put("footer-left", `MC02 PC CONSOLE v${st.version || "4.3.0"} // ORBIT × DITHER // PROTOCOL 0xA55A`);
     put("footer-right", `WS: ${state.wsConnected ? "LIVE" : "RECONNECTING"} // SPACE = E-STOP`);
   }
 
@@ -950,6 +951,7 @@
           }
         });
       }
+      if (st.recorder?.active) put("sc-rec-rows", st.recorder.samples || 0);
     } else if (state.tab === 4) {
       const pe = $("pol-ext-badge");
       if (pe) {
@@ -1110,10 +1112,58 @@
         }
         const s0f = $("s0-fault-note");
         if (s0f) {
-          s0f.hidden = !s0.historicalFault5Cleared;
-          if (s0.historicalFault5Cleared) {
+          s0f.hidden = !s0.historicalFaultCleared;
+          if (s0.historicalFaultCleared) {
             const strongEl = s0f.querySelector("strong");
             if (strongEl) strongEl.textContent = s0.faultNotice || window.MC02Ui.HISTORICAL_FAULT5_CLEARED_MSG;
+          }
+        }
+        if (window.MC02Ui.evaluateTeleopReadiness) {
+          const teleopRes = window.MC02Ui.evaluateTeleopReadiness(tlm && !st.is_stale ? tlm : null, {
+            connected: Boolean(st.link_connected),
+            fresh: Boolean(tlm && !st.is_stale),
+            stage0Active: s0Active,
+            profileIdx: pIdx,
+            liveProfile: state.lastSafeProfile,
+            knownOffsetsMrad: state.lastHipOffsetsMrad,
+          });
+          const tb = $("teleop-state-badge");
+          if (tb) {
+            tb.textContent = teleopRes.armed ? (teleopRes.hw_enabled ? "TELEOP ACTIVE" : "TELEOP STANDBY") : (teleopRes.ready ? "READY FOR 0x0C" : "WAIT / BLOCKED");
+            tb.className = "badge " + (teleopRes.armed ? (teleopRes.hw_enabled ? "" : "warn") : (teleopRes.ready ? "" : "fail"));
+          }
+          const ds5b = $("teleop-ds5-badge");
+          if (ds5b) {
+            ds5b.hidden = !teleopRes.ds5_warning;
+            ds5b.textContent = window.MC02Ui.TELEOP_DS5_WARNING_MSG;
+          }
+          const limNow = window.MC02Ui.clampTeleopLimits(state.uiMaxVx, state.uiMaxWz, state.uiMaxDz);
+          put("teleop-lim-chip", `0x0B: vx≤${limNow.max_vx.toFixed(2)} / wz≤${limNow.max_wz.toFixed(2)} / dz≤${limNow.max_dz.toFixed(2)}`);
+          const banner = $("teleop-live-banner");
+          if (banner) {
+            banner.hidden = !teleopRes.armed;
+            if (teleopRes.armed) {
+              banner.className = "teleop-banner" + (teleopRes.hw_enabled ? " active" : "");
+              banner.textContent = teleopRes.banner_text || window.MC02Ui.TELEOP_BANNER_STANDBY_MSG;
+            }
+          }
+          const cta = $("teleop-cta-btn");
+          if (cta) {
+            const wantAct = teleopRes.armed ? "teleop-exit" : "teleop-enter";
+            if (cta.dataset.act !== wantAct) cta.dataset.act = wantAct;
+            cta.className = (teleopRes.armed ? "danger" : "primary") + " teleop-hero-btn";
+            const wantTxt = teleopRes.armed ? "退出遥控 / 急停 [0x0C=0]" : "一键进入遥控模式 [0x0C]";
+            if (cta.textContent !== wantTxt) cta.textContent = wantTxt;
+          }
+          const rl = $("teleop-readiness-line");
+          if (rl) {
+            const txt = teleopRes.armed
+              ? "已解鎖無線遙控（無限時長），可使用 DS5 Single-Tap L1 起身/急停或點擊上方紅色按鈕退出。"
+              : (teleopRes.ready
+                ? (teleopRes.fault_notice || "就緒：點擊主按鈕將先下發 0x0B 安全限幅，收到 ACK 後立即下發 0x0C=1 進入無限時長遙控待命。")
+                : `未就緒: ${teleopRes.blockers.join(" | ")}`);
+            if (rl.textContent !== txt) rl.textContent = txt;
+            rl.className = (teleopRes.ready || teleopRes.armed) ? "passText" : "warnText";
           }
         }
       }
@@ -1169,6 +1219,7 @@
       const rec = st.recorder || {};
       put("rc-elapsed", window.MC02Ui.fmtClockMs(rec.elapsed_ms));
       put("rc-rows", rec.samples || 0);
+      if (rec.active) put("rec-active-rows", `RECORDING · FULL-SESSION CSV (${rec.samples || 0} rows)`);
       put("rc-bytes", window.MC02Ui.fmtBytes(rec.bytes_written));
       put("rc-rate", `${rec.write_hz || 0}Hz / ${window.MC02Ui.fmtBytes(rec.write_bps)}/s`);
       put("rc-free", window.MC02Ui.fmtBytes(rec.free_bytes));
@@ -1237,12 +1288,18 @@
         state.lastWheelTune = msg.last_wheel_tune;
         if (msg.last_wheel_tune.supported) {
           state.wheelTuneDraft = {
-            wheel_gain_pct: Number(msg.last_wheel_tune.wheel_gain_pct ?? 35),
-            dqw_obs_scale_pct: Number(msg.last_wheel_tune.dqw_obs_scale_pct ?? 90),
-            fir_alpha_pct: Number(msg.last_wheel_tune.fir_alpha_pct ?? 50),
-            pitch_bias_cdeg: Number(msg.last_wheel_tune.pitch_bias_cdeg ?? 70),
+            wheel_gain_pct: Number(msg.last_wheel_tune.wheel_gain_pct ?? 0),
+            dqw_obs_scale_pct: Number(msg.last_wheel_tune.dqw_obs_scale_pct ?? 100),
+            fir_alpha_pct: Number(msg.last_wheel_tune.fir_alpha_pct ?? 100),
+            pitch_bias_cdeg: Number(msg.last_wheel_tune.pitch_bias_cdeg ?? 0),
           };
         }
+      }
+      if (Array.isArray(msg.last_teleop_limits) && msg.last_teleop_limits.length === 3) {
+        const cl = window.MC02Ui.clampTeleopLimits(msg.last_teleop_limits[0], msg.last_teleop_limits[1], msg.last_teleop_limits[2]);
+        state.uiMaxVx = cl.max_vx;
+        state.uiMaxWz = cl.max_wz;
+        state.uiMaxDz = cl.max_dz;
       }
       if (Array.isArray(msg.last_hip_offsets_mrad)) state.lastHipOffsetsMrad = msg.last_hip_offsets_mrad.slice(0, 4);
       if (msg.last_hip_zero_ack) state.lastHipZeroAck = msg.last_hip_zero_ack;
@@ -1387,10 +1444,10 @@
         state.lastWheelTune = a.wheel_tune;
         if (a.wheel_tune.supported && a.wheel_tune.ok) {
           state.wheelTuneDraft = {
-            wheel_gain_pct: Number(a.wheel_tune.wheel_gain_pct ?? 35),
-            dqw_obs_scale_pct: Number(a.wheel_tune.dqw_obs_scale_pct ?? 90),
-            fir_alpha_pct: Number(a.wheel_tune.fir_alpha_pct ?? 50),
-            pitch_bias_cdeg: Number(a.wheel_tune.pitch_bias_cdeg ?? 70),
+            wheel_gain_pct: Number(a.wheel_tune.wheel_gain_pct ?? 0),
+            dqw_obs_scale_pct: Number(a.wheel_tune.dqw_obs_scale_pct ?? 100),
+            fir_alpha_pct: Number(a.wheel_tune.fir_alpha_pct ?? 100),
+            pitch_bias_cdeg: Number(a.wheel_tune.pitch_bias_cdeg ?? 0),
           };
         }
         if (state.tab === 4) renderActiveTab(true);
@@ -1458,6 +1515,20 @@
         if (activeTag !== "INPUT" && activeTag !== "SELECT") {
           renderActiveTab(true);
         }
+      }
+    } else if (type === "teleop_result") {
+      const r = msg.data || {};
+      state.lastTeleopEcho = r.message || (r.ok ? "0x0B→0x0C 完成" : "0x0B→0x0C 失敗");
+      if (Array.isArray(r.limits) && r.limits.length === 3) {
+        const cl = window.MC02Ui.clampTeleopLimits(r.limits[0], r.limits[1], r.limits[2]);
+        state.uiMaxVx = cl.max_vx;
+        state.uiMaxWz = cl.max_wz;
+        state.uiMaxDz = cl.max_dz;
+      }
+      showAckBanner(`[TELEOP] ${state.lastTeleopEcho}`, Boolean(r.ok));
+      if (state.tab === 4) {
+        put("teleop-echo", state.lastTeleopEcho);
+        paintDynamic();
       }
     } else if (type === "hip_wrap_result") {
       const r = msg.data || {};
@@ -2085,12 +2156,41 @@
       case "pol-apply-torque":
         sendWs({ type: "cmd", cmd_id: 0x0A, arg_f32: [state.uiTorquePct / 100.0, 0, 0] });
         return;
-      case "pol-apply-limits":
-        state.uiMaxVx = Number($("pol-vx")?.value || 1.2);
-        state.uiMaxWz = Number($("pol-wz")?.value || 2.5);
-        state.uiMaxDz = Number($("pol-dz")?.value || 0.04);
+      case "teleop-enter": {
+        const cl = window.MC02Ui.clampTeleopLimits(
+          $("pol-vx")?.value ?? state.uiMaxVx,
+          $("pol-wz")?.value ?? state.uiMaxWz,
+          $("pol-dz")?.value ?? state.uiMaxDz
+        );
+        state.uiMaxVx = cl.max_vx;
+        state.uiMaxWz = cl.max_wz;
+        state.uiMaxDz = cl.max_dz;
+        if ($("pol-vx")) $("pol-vx").value = String(cl.max_vx);
+        if ($("pol-wz")) $("pol-wz").value = String(cl.max_wz);
+        if ($("pol-dz")) $("pol-dz").value = String(cl.max_dz);
+        sendWs({ type: "enter_teleop_mode", max_vx: cl.max_vx, max_wz: cl.max_wz, max_dz: cl.max_dz });
+        return;
+      }
+      case "teleop-exit":
+        sendWs({ type: "exit_teleop_mode" });
+        return;
+      case "pol-apply-limits": {
+        const rawVx = Number($("pol-vx")?.value ?? state.uiMaxVx);
+        const rawWz = Number($("pol-wz")?.value ?? state.uiMaxWz);
+        const rawDz = Number($("pol-dz")?.value ?? state.uiMaxDz);
+        const cl = window.MC02Ui.clampTeleopLimits(rawVx, rawWz, rawDz);
+        state.uiMaxVx = cl.max_vx;
+        state.uiMaxWz = cl.max_wz;
+        state.uiMaxDz = cl.max_dz;
+        if ($("pol-vx")) $("pol-vx").value = String(cl.max_vx);
+        if ($("pol-wz")) $("pol-wz").value = String(cl.max_wz);
+        if ($("pol-dz")) $("pol-dz").value = String(cl.max_dz);
+        if (rawVx > cl.max_vx || rawWz > cl.max_wz || rawDz > cl.max_dz) {
+          showAckBanner(`已依 v4.1 硬上限鉗位 0x0B: vx≤${cl.max_vx.toFixed(2)}, wz≤${cl.max_wz.toFixed(2)}, dz≤${cl.max_dz.toFixed(2)}`, true);
+        }
         sendWs({ type: "cmd", cmd_id: 0x0B, arg_f32: [state.uiMaxVx, state.uiMaxWz, state.uiMaxDz] });
         return;
+      }
       case "pol-timed-run":
         sendWs({
           type: "cmd",

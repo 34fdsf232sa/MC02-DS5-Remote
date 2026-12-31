@@ -141,17 +141,17 @@ WHEEL_TUNE_OP_RESET = 1
 WHEEL_TUNE_OP_APPLY = 2
 WHEEL_TUNE_GAIN_MIN = 0
 WHEEL_TUNE_GAIN_MAX = 50
-WHEEL_TUNE_GAIN_DEFAULT = 35
+WHEEL_TUNE_GAIN_DEFAULT = 0
 WHEEL_TUNE_UNCHANGED_I16 = -1
 WHEEL_TUNE_DQW_MIN = 50
 WHEEL_TUNE_DQW_MAX = 100
-WHEEL_TUNE_DQW_DEFAULT = 90
+WHEEL_TUNE_DQW_DEFAULT = 100
 WHEEL_TUNE_FIR_MIN = 50
 WHEEL_TUNE_FIR_MAX = 100
-WHEEL_TUNE_FIR_DEFAULT = 50
+WHEEL_TUNE_FIR_DEFAULT = 100
 WHEEL_TUNE_PITCH_BIAS_MIN = -300
 WHEEL_TUNE_PITCH_BIAS_MAX = 300
-WHEEL_TUNE_PITCH_BIAS_DEFAULT = 70
+WHEEL_TUNE_PITCH_BIAS_DEFAULT = 0
 WHEEL_TUNE_PITCH_UNCHANGED = -32768
 WHEEL_TUNE_FLAG_MODIFIED = 1 << 0
 WHEEL_TUNE_UNSUPPORTED_FALLBACK_MSG = "固件使用内置轮控参数（暂未启用 0x1B 在线调参）"
@@ -182,7 +182,7 @@ ZERO_FLOOR_OP_COMMIT = 1
 ZERO_FLOOR_OP_SHOW = 2
 
 # Firmware sync & bus isolation metadata
-FIRMWARE_SYNC_TAG = "v6.3 Wave 2 · BOOT-3 P4 · 自适应"
+FIRMWARE_SYNC_TAG = "v6.3 v4.1 · P4 · 零PID连续巡航"
 BUS_FDCAN1_SUMMARY = "FDCAN1: 四髖 CyberGear (LF=5, LR=3, RF=4, RR=2) · 獨立匯流排"
 BUS_FDCAN2_SUMMARY = "FDCAN2: 雙輪電調 / 雲台 (與四髖 FDCAN1 硬隔離)"
 
@@ -269,7 +269,21 @@ HIP_WRAP_VALID_PAIR_DIFF_MIN_RAD = -1.24
 HIP_WRAP_VALID_PAIR_DIFF_MAX_RAD = 1.02
 HIP_WRAP_MIRROR_TOL_RAD = 0.25
 HIP_WRAP_SAFETY_CONFIRM_MSG = "仅在未动车/物理姿态与对侧对称时使用"
-HISTORICAL_FAULT5_CLEARED_MSG = "上次锁存故障: 超限 (已修正，可直接起立)"
+HISTORICAL_FAULT5_CLEARED_MSG = "上次锁存故障: 超限 (已修正，可直接进遥控)"
+HISTORICAL_FAULT7_CLEARED_MSG = "上次锁存故障: 起身超时 (已就绪，可直接进遥控)"
+NONBLOCKING_HISTORICAL_FAULTS = frozenset({5, 7})
+
+# v4.3.0 / v4.1 verified unlimited DS5 teleop defaults & hard caps (0x0B / 0x0C)
+TELEOP_DEFAULT_VX_MPS = 0.70
+TELEOP_DEFAULT_WZ_RAD_S = 1.20
+TELEOP_DEFAULT_DZ_M = 0.05
+TELEOP_HARD_CAP_VX_MPS = 1.20
+TELEOP_HARD_CAP_WZ_RAD_S = 2.50
+TELEOP_HARD_CAP_DZ_M = 0.05
+TELEOP_STATIONARY_GYRO_MAX_RAD_S = 0.40
+TELEOP_DS5_WARNING_MSG = "请打开 DS5 手柄"
+TELEOP_BANNER_STANDBY_MSG = "遥控待命已就绪 (无限时长) · 轻点一下 DS5 L1 起身并锁定使能 · 再点 L1 或按 ○ 0ms 急停"
+TELEOP_BANNER_ACTIVE_MSG = "遥控行驶中 · 左摇杆前后 / 右摇杆转向 / L2·R2 主动升降 (±5cm) · 再点 L1 或 ○ 急停"
 
 # Reserved future gimbal/shoot/referee command ID block
 RESERVED_GIMBAL_CMD_RANGE = (0x30, 0x3F)
@@ -1047,61 +1061,144 @@ def evaluate_screening(
     return {"overall": overall, "checks": checks}
 
 
-def is_historical_fault5_nonblocking(
+def historical_fault_cleared_message(rl_fault: int) -> str:
+    if rl_fault == 5:
+        return HISTORICAL_FAULT5_CLEARED_MSG
+    if rl_fault == 7:
+        return HISTORICAL_FAULT7_CLEARED_MSG
+    return ""
+
+
+def clamp_teleop_limits(
+    max_vx: Optional[float],
+    max_wz: Optional[float],
+    max_dz: Optional[float],
+) -> Tuple[float, float, float]:
+    """Clamp 0x0B teleop limits to v4.1 verified hard caps (vx<=1.20, wz<=2.50, dz<=0.05)."""
+    raw_vals = (
+        TELEOP_DEFAULT_VX_MPS if max_vx is None else max_vx,
+        TELEOP_DEFAULT_WZ_RAD_S if max_wz is None else max_wz,
+        TELEOP_DEFAULT_DZ_M if max_dz is None else max_dz,
+    )
+    names = ("max_vx", "max_wz", "max_dz")
+    caps = (TELEOP_HARD_CAP_VX_MPS, TELEOP_HARD_CAP_WZ_RAD_S, TELEOP_HARD_CAP_DZ_M)
+    out: List[float] = []
+    for name, val, cap in zip(names, raw_vals, caps):
+        if isinstance(val, bool) or not isinstance(val, (int, float)):
+            raise ValueError(f"{name} must be finite number, got {val!r}")
+        fv = float(val)
+        if not math.isfinite(fv):
+            raise ValueError(f"{name} must be finite number, got {val!r}")
+        out.append(round(_clamp(fv, 0.0, cap), 4))
+    return (out[0], out[1], out[2])
+
+
+def encode_set_teleop_limits(
+    seq: int,
+    max_vx: Optional[float] = None,
+    max_wz: Optional[float] = None,
+    max_dz: Optional[float] = None,
+) -> Tuple[bytes, Tuple[float, float, float]]:
+    """Clamp and encode 0x0B ACT_SET_TELEOP_LIMITS."""
+    clamped = clamp_teleop_limits(max_vx, max_wz, max_dz)
+    raw = encode_app_command(
+        seq=seq,
+        cmd_id=ACT_SET_TELEOP_LIMITS,
+        arg_u8=0,
+        arg_i16=(0, 0, 0, 0),
+        arg_f32=clamped,
+    )
+    return (raw, clamped)
+
+
+def is_historical_fault_nonblocking(
     tlm: Optional["TelemetryFrame"],
     stage0_result: Optional[Dict[str, object]],
 ) -> bool:
-    """True when latched rl_fault==5 may be bypassed cleanly on next arming."""
+    """True when latched rl_fault in {5, 7} may be bypassed cleanly on next arming."""
     if tlm is None or stage0_result is None or not bool(stage0_result.get("ready")):
         return False
+    if len(tlm.gyro_rad_s) != 3 or not all(math.isfinite(float(v)) for v in tlm.gyro_rad_s):
+        return False
+    gx, gy, gz = (float(v) for v in tlm.gyro_rad_s)
+    gyro_norm = math.sqrt(gx * gx + gy * gy + gz * gz)
     return (
         not tlm.is_armed
         and not tlm.is_hw_enabled
         and not tlm.is_ds5_deadman
         and tlm.rl_mode == 0
-        and tlm.rl_fault == 5
+        and tlm.rl_fault in NONBLOCKING_HISTORICAL_FAULTS
         and (tlm.motor_online_mask & 0x3F) == 0x3F
         and tlm.are_hips_online
         and tlm.are_wheels_online
         and tlm.is_imu_online
+        and gyro_norm <= TELEOP_STATIONARY_GYRO_MAX_RAD_S
     )
+
+
+def is_historical_fault5_nonblocking(
+    tlm: Optional["TelemetryFrame"],
+    stage0_result: Optional[Dict[str, object]],
+) -> bool:
+    """Backward-compatible helper for historical latched rl_fault==5 check."""
+    return bool(tlm is not None and tlm.rl_fault == 5 and is_historical_fault_nonblocking(tlm, stage0_result))
 
 
 def _apply_fault_policy(
     result: Dict[str, object],
     tlm: Optional["TelemetryFrame"],
 ) -> Dict[str, object]:
-    """Attach historical latched fault==5 non-blocking metadata to Stage-0 readiness."""
+    """Attach historical latched fault==5/7 non-blocking metadata to Stage-0 readiness."""
+    result["historical_fault_cleared"] = False
+    result["historical_fault_code"] = 0
     result["historical_fault5_cleared"] = False
+    result["historical_fault7_cleared"] = False
     result["fault_blocked"] = False
     result["fault_notice"] = ""
     if tlm is None or (tlm.rl_fault == 0 and tlm.rl_mode != 3):
         return result
-    if is_historical_fault5_nonblocking(tlm, result):
-        result["historical_fault5_cleared"] = True
-        result["fault_notice"] = HISTORICAL_FAULT5_CLEARED_MSG
+    if is_historical_fault_nonblocking(tlm, result):
+        result["historical_fault_cleared"] = True
+        result["historical_fault_code"] = int(tlm.rl_fault)
+        result["historical_fault5_cleared"] = tlm.rl_fault == 5
+        result["historical_fault7_cleared"] = tlm.rl_fault == 7
+        result["fault_notice"] = historical_fault_cleared_message(tlm.rl_fault)
         return result
 
     axes = list(result.get("violating_axes") or [])
     viols = list(result.get("violations") or [])
+    gyro_ok = len(tlm.gyro_rad_s) == 3 and all(math.isfinite(float(v)) for v in tlm.gyro_rad_s)
+    gyro_norm = (
+        math.sqrt(sum(float(v) * float(v) for v in tlm.gyro_rad_s)) if gyro_ok else float("inf")
+    )
     if tlm.rl_mode == 3:
         msg = f"rl_mode=3 故障鎖態 ({rl_fault_name(tlm.rl_fault)})"
         if "fault" not in axes:
             axes.append("fault")
         viols.append(msg)
-    elif tlm.rl_fault != 5 and tlm.rl_fault != 0:
+    elif tlm.rl_fault not in NONBLOCKING_HISTORICAL_FAULTS and tlm.rl_fault != 0:
         msg = f"鎖存故障 {rl_fault_name(tlm.rl_fault)} 不可自動放行"
         if "fault" not in axes:
             axes.append("fault")
         viols.append(msg)
+    elif (
+        (tlm.motor_online_mask & 0x3F) != 0x3F
+        or not tlm.are_hips_online
+        or not tlm.are_wheels_online
+        or not tlm.is_imu_online
+    ):
+        msg = f"電機/IMU 未全部在線 (mask=0x{tlm.motor_online_mask & 0x3F:02X})"
+        if "nodes" not in axes:
+            axes.append("nodes")
+        viols.append(msg)
+    elif not gyro_ok or gyro_norm > TELEOP_STATIONARY_GYRO_MAX_RAD_S:
+        msg = f"陀螺儀未靜止 (||gyro||={gyro_norm:.3f} > {TELEOP_STATIONARY_GYRO_MAX_RAD_S:.2f} rad/s)"
+        if "gyro" not in axes:
+            axes.append("gyro")
+        viols.append(msg)
     else:
-        if (tlm.motor_online_mask & 0x3F) != 0x3F or not tlm.are_hips_online or not tlm.are_wheels_online or not tlm.is_imu_online:
-            msg = f"電機/IMU 未全部在線 (mask=0x{tlm.motor_online_mask & 0x3F:02X})"
-            if "nodes" not in axes:
-                axes.append("nodes")
-            viols.append(msg)
-        else:
-            msg = "上次鎖存故障: 超限 (當前姿態尚未恢復綠燈)"
+        lbl = "起身超时" if tlm.rl_fault == 7 else "超限"
+        msg = f"上次鎖存故障: {lbl} (當前姿態尚未恢復綠燈)"
     result["state"] = "blocked"
     result["state_num"] = 3
     result["ready"] = False
@@ -1173,7 +1270,10 @@ def classify_stage0_readiness(
             "metrics": None,
             "violating_axes": [],
             "violations": [],
+            "historical_fault_cleared": False,
+            "historical_fault_code": 0,
             "historical_fault5_cleared": False,
+            "historical_fault7_cleared": False,
             "fault_blocked": False,
             "fault_notice": "",
         }
@@ -2351,6 +2451,112 @@ def detect_hip_wrap(
         "pair_diff_after_rad": pair_diff_after,
         "summary": summary,
         "confirm_prompt": HIP_WRAP_SAFETY_CONFIRM_MSG,
+    }
+
+
+def evaluate_teleop_readiness(
+    tlm: Optional["TelemetryFrame"],
+    *,
+    connected: bool = True,
+    fresh: bool = True,
+    stage0_active: bool = True,
+    profile_idx: int = PRIMARY_DEFAULT_PROFILE_IDX,
+    live_profile: Optional[Dict[str, object]] = None,
+    known_offsets_mrad: Optional[Sequence[int]] = None,
+) -> Dict[str, object]:
+    """Evaluate 1-tap unlimited DS5 teleop readiness (0x0B -> 0x0C=1) with non-blocking DS5 prompt."""
+    stage0 = classify_stage0_readiness(
+        tlm if (connected and fresh) else None,
+        stage0_active=stage0_active,
+        profile_idx=profile_idx,
+        live_profile=live_profile,
+    )
+    armed = bool(tlm is not None and tlm.is_armed)
+    hw_enabled = bool(tlm is not None and tlm.is_hw_enabled)
+    ds5_online = bool(tlm is not None and tlm.is_ds5_online)
+    ds5_warning = bool(tlm is not None and not tlm.is_ds5_online)
+    ds5_warning_msg = TELEOP_DS5_WARNING_MSG if ds5_warning else ""
+
+    if armed:
+        banner_text = TELEOP_BANNER_ACTIVE_MSG if hw_enabled else TELEOP_BANNER_STANDBY_MSG
+    else:
+        banner_text = ""
+
+    gyro_norm: Optional[float] = None
+    gyro_ok = False
+    if (
+        tlm is not None
+        and len(tlm.gyro_rad_s) == 3
+        and all(math.isfinite(float(v)) for v in tlm.gyro_rad_s)
+    ):
+        gx, gy, gz = (float(v) for v in tlm.gyro_rad_s)
+        gyro_norm = round(math.sqrt(gx * gx + gy * gy + gz * gz), 4)
+        gyro_ok = gyro_norm <= TELEOP_STATIONARY_GYRO_MAX_RAD_S
+
+    wrap = detect_hip_wrap(
+        tlm,
+        connected=connected,
+        fresh=fresh,
+        known_offsets_mrad=known_offsets_mrad,
+    )
+    wrap_detected = bool(wrap.get("detected"))
+
+    blockers: List[str] = []
+    if not connected or not fresh or tlm is None:
+        blockers.append("無新鮮 0x82 遙測（未連線或 >500 ms 逾時）")
+    else:
+        if tlm.is_armed or tlm.is_hw_enabled or tlm.is_ds5_deadman or tlm.rl_mode != 0:
+            if tlm.rl_mode == 3:
+                blockers.append(f"rl_mode=3 故障鎖態 ({rl_fault_name(tlm.rl_fault)})")
+            else:
+                blockers.append(
+                    f"非失能待命態 (armed={int(tlm.is_armed)}, hw={int(tlm.is_hw_enabled)}, mode={tlm.rl_mode})"
+                )
+        if (
+            (tlm.motor_online_mask & 0x3F) != 0x3F
+            or not tlm.are_hips_online
+            or not tlm.are_wheels_online
+            or not tlm.is_imu_online
+        ):
+            blockers.append(
+                f"傳感器/電機未全在線 (mask=0x{tlm.motor_online_mask & 0x3F:02X}, imu={int(tlm.is_imu_online)}, "
+                f"hips={int(tlm.are_hips_online)}, wheels={int(tlm.are_wheels_online)})"
+            )
+        if not gyro_ok:
+            if gyro_norm is None:
+                blockers.append("陀螺儀讀數異常")
+            else:
+                blockers.append(
+                    f"陀螺儀未靜止 (||gyro||={gyro_norm:.3f} > {TELEOP_STATIONARY_GYRO_MAX_RAD_S:.2f} rad/s)"
+                )
+        if not bool(stage0.get("ready")):
+            f_notice = str(stage0.get("fault_notice") or "")
+            viols = list(stage0.get("violations") or [])
+            if f_notice and f_notice not in blockers:
+                blockers.append(f_notice)
+            for v in viols:
+                if str(v) not in blockers:
+                    blockers.append(str(v))
+            if not f_notice and not viols:
+                blockers.append("當前姿態未滿足起立就緒條件")
+        if wrap_detected:
+            blockers.append(str(wrap.get("summary") or "檢測到 9:1 上電單髖跳圈，請先執行 0x02→0x07 修正"))
+
+    return {
+        "ready": len(blockers) == 0,
+        "armed": armed,
+        "hw_enabled": hw_enabled,
+        "ds5_online": ds5_online,
+        "ds5_warning": ds5_warning,
+        "ds5_warning_message": ds5_warning_msg,
+        "gyro_norm_rad_s": gyro_norm,
+        "wrap_detected": wrap_detected,
+        "stage0": stage0,
+        "historical_fault_cleared": bool(stage0.get("historical_fault_cleared")),
+        "historical_fault_code": int(stage0.get("historical_fault_code") or 0),
+        "fault_notice": str(stage0.get("fault_notice") or ""),
+        "blockers": blockers,
+        "banner_text": banner_text,
     }
 
 

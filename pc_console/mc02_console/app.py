@@ -146,6 +146,12 @@ class Mc02ConsoleApp:
         self.last_hip_offsets_mrad: Optional[List[int]] = None
         self.last_hip_zero_ack: Optional[Dict[str, object]] = None
         self._hip_wrap_busy: bool = False
+        self._teleop_busy: bool = False
+        self.last_teleop_limits: Tuple[float, float, float] = (
+            proto.TELEOP_DEFAULT_VX_MPS,
+            proto.TELEOP_DEFAULT_WZ_RAD_S,
+            proto.TELEOP_DEFAULT_DZ_M,
+        )
         self._sync_task: Optional[asyncio.Task] = None
         self._sync_triggered_for_conn: bool = False
 
@@ -1016,6 +1022,182 @@ class Mc02ConsoleApp:
         finally:
             self._hip_wrap_busy = False
 
+    def _current_stage0_context(self) -> Tuple[bool, int]:
+        if self.last_safe_profile is not None:
+            raw_idx = int(self.last_safe_profile.get("profile_idx", proto.PRIMARY_DEFAULT_PROFILE_IDX))  # type: ignore[arg-type]
+            profile_idx = raw_idx if raw_idx == -1 or (0 <= raw_idx <= 5) else proto.PRIMARY_DEFAULT_PROFILE_IDX
+        else:
+            profile_idx = proto.PRIMARY_DEFAULT_PROFILE_IDX
+        if self.last_precrouch is not None and self.last_precrouch.get("supported") is True and isinstance(
+            self.last_precrouch.get("enabled"), bool
+        ):
+            stage0_active = bool(self.last_precrouch.get("enabled"))
+        else:
+            stage0_active = profile_idx != 1
+        return (stage0_active, profile_idx)
+
+    async def enter_teleop_mode(
+        self,
+        max_vx: Optional[float] = None,
+        max_wz: Optional[float] = None,
+        max_dz: Optional[float] = None,
+        *,
+        timeout_s: float = 2.0,
+    ) -> Dict[str, Any]:
+        """1-tap unlimited DS5 teleop: validate -> clamp 0x0B -> wait ACK -> 0x0C(1) -> wait ACK."""
+        def _finish(result: Dict[str, Any]) -> Dict[str, Any]:
+            ev = self.cli.add_event(
+                "SYS",
+                f"一鍵進入遙控 [0x0B→0x0C]: {result['message']}",
+                level="INFO" if result.get("ok") else "WARN",
+            )
+            self._cli_batch.append(ev.to_dict())
+            self.server.broadcast_json({"type": "teleop_result", "data": result}, droppable=False)
+            self._broadcast_status()
+            return result
+
+        if self._teleop_busy:
+            return _finish({"ok": False, "stage": "busy", "message": "已有進行中的遙控切換流程，請稍候"})
+
+        stage0_active, profile_idx = self._current_stage0_context()
+        readiness = proto.evaluate_teleop_readiness(
+            self.last_tlm,
+            connected=bool(self.link_connected and self.transport is not None),
+            fresh=not self.is_stale,
+            stage0_active=stage0_active,
+            profile_idx=profile_idx,
+            live_profile=self.last_safe_profile,
+            known_offsets_mrad=self.last_hip_offsets_mrad,
+        )
+        if not readiness["ready"]:
+            return _finish(
+                {
+                    "ok": False,
+                    "stage": "not_ready",
+                    "message": " / ".join(readiness["blockers"]) or "尚未滿足遙控進入條件",
+                    "readiness": readiness,
+                }
+            )
+
+        try:
+            vx_in = self.last_teleop_limits[0] if max_vx is None else max_vx
+            wz_in = self.last_teleop_limits[1] if max_wz is None else max_wz
+            dz_in = self.last_teleop_limits[2] if max_dz is None else max_dz
+            clamped = proto.clamp_teleop_limits(vx_in, wz_in, dz_in)
+        except ValueError as exc:
+            return _finish({"ok": False, "stage": "invalid_arg", "message": str(exc), "readiness": readiness})
+
+        self._teleop_busy = True
+        try:
+            seq0b = self._next_seq()
+            raw0b, clamped = proto.encode_set_teleop_limits(seq0b, clamped[0], clamped[1], clamped[2])
+            ack0b = await self._send_and_wait_ack(
+                raw0b,
+                seq0b,
+                proto.ACT_SET_TELEOP_LIMITS,
+                proto.cmd_name(proto.ACT_SET_TELEOP_LIMITS),
+                timeout_s=timeout_s,
+            )
+            if ack0b is None:
+                return _finish({"ok": False, "stage": "0x0B_timeout", "message": "等待 0x0B 遙控限幅 ACK 逾時（未發送 0x0C）", "readiness": readiness})
+            if not ack0b.get("ok"):
+                return _finish(
+                    {
+                        "ok": False,
+                        "stage": "0x0B_rejected",
+                        "message": f"0x0B 設定失敗: {ack0b.get('status_message', '')}（未發送 0x0C）",
+                        "readiness": readiness,
+                        "ack_0b": ack0b,
+                    }
+                )
+            self.last_teleop_limits = clamped
+
+            seq0c = self._next_seq()
+            raw0c = proto.encode_app_command(seq0c, proto.ACT_ARM_TELEOP, 1, (0, 0, 0, 0), (0.0, 0.0, 0.0))
+            ack0c = await self._send_and_wait_ack(
+                raw0c,
+                seq0c,
+                proto.ACT_ARM_TELEOP,
+                proto.cmd_name(proto.ACT_ARM_TELEOP),
+                timeout_s=timeout_s,
+            )
+            if ack0c is None:
+                return _finish(
+                    {
+                        "ok": False,
+                        "stage": "0x0C_timeout",
+                        "message": "0x0B 已套用，但等待 0x0C 解鎖 ACK 逾時",
+                        "limits": list(clamped),
+                        "readiness": readiness,
+                        "ack_0b": ack0b,
+                    }
+                )
+            res_i16 = list(ack0c.get("result_i16") or [])
+            armed_confirmed = bool(ack0c.get("ok")) and (not res_i16 or int(res_i16[0]) == 1)
+            if not armed_confirmed:
+                return _finish(
+                    {
+                        "ok": False,
+                        "stage": "0x0C_rejected",
+                        "message": f"0x0C 解鎖失敗: {ack0c.get('status_message', '')} {ack0c.get('detail_message', '')}".strip(),
+                        "limits": list(clamped),
+                        "readiness": readiness,
+                        "ack_0b": ack0b,
+                        "ack_0c": ack0c,
+                    }
+                )
+            ds5_suffix = f" · {readiness['ds5_warning_message']}" if readiness["ds5_warning"] else ""
+            msg = (
+                f"限幅 vx≤{clamped[0]:.2f} / wz≤{clamped[1]:.2f} / dz≤{clamped[2]:.2f} 已套用，"
+                f"已進入無線遙控待命 (0x0C=1){ds5_suffix}"
+            )
+            return _finish(
+                {
+                    "ok": True,
+                    "stage": "armed",
+                    "limits": list(clamped),
+                    "ds5_warning": bool(readiness["ds5_warning"]),
+                    "ds5_warning_message": str(readiness["ds5_warning_message"]),
+                    "banner_text": proto.TELEOP_BANNER_STANDBY_MSG,
+                    "message": msg,
+                    "readiness": readiness,
+                    "ack_0b": ack0b,
+                    "ack_0c": ack0c,
+                }
+            )
+        finally:
+            self._teleop_busy = False
+
+    async def exit_teleop_mode(self, *, timeout_s: float = 2.0) -> Dict[str, Any]:
+        """Exit unlimited DS5 teleop cleanly via 0x0C arg_u8=0."""
+        def _finish(result: Dict[str, Any]) -> Dict[str, Any]:
+            ev = self.cli.add_event(
+                "SYS",
+                f"退出遙控 [0x0C=0]: {result['message']}",
+                level="INFO" if result.get("ok") else "WARN",
+            )
+            self._cli_batch.append(ev.to_dict())
+            self.server.broadcast_json({"type": "teleop_result", "data": result}, droppable=False)
+            self._broadcast_status()
+            return result
+
+        if self.transport is None:
+            return _finish({"ok": False, "stage": "offline", "message": "尚未連線目標設備"})
+        seq0c = self._next_seq()
+        raw0c = proto.encode_app_command(seq0c, proto.ACT_ARM_TELEOP, 0, (0, 0, 0, 0), (0.0, 0.0, 0.0))
+        ack0c = await self._send_and_wait_ack(
+            raw0c,
+            seq0c,
+            proto.ACT_ARM_TELEOP,
+            proto.cmd_name(proto.ACT_ARM_TELEOP),
+            timeout_s=timeout_s,
+        )
+        if ack0c is None:
+            return _finish({"ok": False, "stage": "0x0C_timeout", "message": "等待 0x0C=0 退出 ACK 逾時"})
+        if not ack0c.get("ok"):
+            return _finish({"ok": False, "stage": "0x0C_rejected", "message": f"退出失敗: {ack0c.get('status_message', '')}", "ack_0c": ack0c})
+        return _finish({"ok": True, "stage": "disarmed", "message": "已退出遙控模式並上鎖 (0x0C=0)", "ack_0c": ack0c})
+
     def send_pico_get_version(self, *, silent: bool = False) -> bool:
         label = proto.cmd_name(proto.ACT_PICO_GET_VERSION)
         seq = self._next_seq()
@@ -1261,6 +1443,20 @@ class Mc02ConsoleApp:
                     status=proto.ACK_ERR_INVALID_ARG,
                 )
             return self.send_pico_get_version()
+        if cmd_id == proto.ACT_SET_TELEOP_LIMITS:
+            try:
+                clamped = proto.clamp_teleop_limits(arg_f32[0], arg_f32[1], arg_f32[2])
+            except ValueError as exc:
+                return self._reject_local_ack(
+                    cmd_id,
+                    proto.cmd_name(cmd_id),
+                    str(exc),
+                    status=proto.ACK_ERR_INVALID_ARG,
+                )
+            self.last_teleop_limits = clamped
+            seq = self._next_seq()
+            raw = proto.encode_app_command(seq, cmd_id, 0, (0, 0, 0, 0), clamped)
+            return self._dispatch_raw(raw, seq, cmd_id, proto.cmd_name(cmd_id))
         if cmd_id == proto.ACT_CLEAR_HIP_ERROR:
             label = proto.cmd_name(cmd_id)
             if not self._require_disarmed(cmd_id, label):
@@ -1326,7 +1522,24 @@ class Mc02ConsoleApp:
             "last_wheel_tune": self.last_wheel_tune,
             "last_hip_offsets_mrad": list(self.last_hip_offsets_mrad) if self.last_hip_offsets_mrad is not None else None,
             "last_hip_zero_ack": self.last_hip_zero_ack,
+            "last_teleop_limits": list(self.last_teleop_limits),
             "primary_default_profile_idx": proto.PRIMARY_DEFAULT_PROFILE_IDX,
+            "teleop_specs": {
+                "defaults": {
+                    "max_vx": proto.TELEOP_DEFAULT_VX_MPS,
+                    "max_wz": proto.TELEOP_DEFAULT_WZ_RAD_S,
+                    "max_dz": proto.TELEOP_DEFAULT_DZ_M,
+                },
+                "hard_caps": {
+                    "max_vx": proto.TELEOP_HARD_CAP_VX_MPS,
+                    "max_wz": proto.TELEOP_HARD_CAP_WZ_RAD_S,
+                    "max_dz": proto.TELEOP_HARD_CAP_DZ_M,
+                },
+                "gyro_max_rad_s": proto.TELEOP_STATIONARY_GYRO_MAX_RAD_S,
+                "ds5_warning_msg": proto.TELEOP_DS5_WARNING_MSG,
+                "banner_standby": proto.TELEOP_BANNER_STANDBY_MSG,
+                "banner_active": proto.TELEOP_BANNER_ACTIVE_MSG,
+            },
             "pico_version": self.last_pico_version,
             "tx_cmd_count": self.tx_cmd_count,
             "crc_errors": self.parser.crc_errors,
@@ -1458,6 +1671,7 @@ class Mc02ConsoleApp:
             "last_wheel_tune": self.last_wheel_tune,
             "last_hip_offsets_mrad": list(self.last_hip_offsets_mrad) if self.last_hip_offsets_mrad is not None else None,
             "last_hip_zero_ack": self.last_hip_zero_ack,
+            "last_teleop_limits": list(self.last_teleop_limits),
             "primary_default_profile_idx": proto.PRIMARY_DEFAULT_PROFILE_IDX,
             "stage0_specs": {
                 "default_enabled_profiles": sorted(proto.STAGE0_DEFAULT_ENABLED_PROFILES),
@@ -1491,6 +1705,22 @@ class Mc02ConsoleApp:
                     "timeout_ms": [proto.PRECROUCH_TIMEOUT_MS_MIN, proto.PRECROUCH_TIMEOUT_MS_MAX],
                 },
                 "unsupported_fallback_msg": proto.PRECROUCH_UNSUPPORTED_FALLBACK_MSG,
+            },
+            "teleop_specs": {
+                "defaults": {
+                    "max_vx": proto.TELEOP_DEFAULT_VX_MPS,
+                    "max_wz": proto.TELEOP_DEFAULT_WZ_RAD_S,
+                    "max_dz": proto.TELEOP_DEFAULT_DZ_M,
+                },
+                "hard_caps": {
+                    "max_vx": proto.TELEOP_HARD_CAP_VX_MPS,
+                    "max_wz": proto.TELEOP_HARD_CAP_WZ_RAD_S,
+                    "max_dz": proto.TELEOP_HARD_CAP_DZ_M,
+                },
+                "gyro_max_rad_s": proto.TELEOP_STATIONARY_GYRO_MAX_RAD_S,
+                "ds5_warning_msg": proto.TELEOP_DS5_WARNING_MSG,
+                "banner_standby": proto.TELEOP_BANNER_STANDBY_MSG,
+                "banner_active": proto.TELEOP_BANNER_ACTIVE_MSG,
             },
             "pico_version": self.last_pico_version,
             "wpm_pro": self.wpm_poller.status_dict(),
@@ -1684,6 +1914,18 @@ class Mc02ConsoleApp:
             return
         if mtype == "sync_all_params":
             self._schedule_auto_sync(silent=False)
+            return
+        if mtype == "enter_teleop_mode":
+            asyncio.create_task(
+                self.enter_teleop_mode(
+                    max_vx=msg.get("max_vx"),
+                    max_wz=msg.get("max_wz"),
+                    max_dz=msg.get("max_dz"),
+                )
+            )
+            return
+        if mtype == "exit_teleop_mode":
+            asyncio.create_task(self.exit_teleop_mode())
             return
         if mtype == "ping_sensors":
             self.send_ping_sensors()
@@ -1924,6 +2166,7 @@ class Mc02ConsoleApp:
             parts = [p for p in rest.split("/") if p]
             if len(parts) == 2 and req.method == "GET":
                 sid, kind = parts[0], parts[1]
+                self.recorder.flush_session(sid)
                 p = self.recorder.get_session_path(sid, kind)
                 if p is None:
                     return HttpResponse(status=404, reason="Not Found", body=b'{"error":"Not found"}')

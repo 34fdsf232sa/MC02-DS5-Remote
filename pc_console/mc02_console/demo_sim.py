@@ -67,6 +67,9 @@ class DemoSimulator:
         self.pitch_bias_cdeg: int = proto.WHEEL_TUNE_PITCH_BIAS_DEFAULT
         self.wheel_tune_modified: bool = False
         self.hip_offsets_mrad: List[int] = [round(v * 1000.0) for v in proto.PRESET_HIP_OFFSETS_RAD]
+        self.teleop_max_vx: float = proto.TELEOP_DEFAULT_VX_MPS
+        self.teleop_max_wz: float = proto.TELEOP_DEFAULT_WZ_RAD_S
+        self.teleop_max_dz: float = proto.TELEOP_DEFAULT_DZ_M
         self._cli_tx_buf: str = ""
         self._t0 = time.monotonic()
         self._seq = 0
@@ -620,7 +623,24 @@ class DemoSimulator:
                 proto.encode_ack(proto.AckFrame(seq, cmd_id, proto.ACK_OK, (round(self.torque_scale * 100.0), 0, 0, 0)))
             )
         elif cmd_id == proto.ACT_SET_TELEOP_LIMITS:
-            self._on_wire(proto.encode_ack(proto.AckFrame(seq, cmd_id, proto.ACK_OK)))
+            try:
+                vx, wz, dz = proto.clamp_teleop_limits(arg_f32[0], arg_f32[1], arg_f32[2])
+            except ValueError:
+                self._on_wire(proto.encode_ack(proto.AckFrame(seq, cmd_id, proto.ACK_ERR_INVALID_ARG)))
+                return
+            self.teleop_max_vx = vx
+            self.teleop_max_wz = wz
+            self.teleop_max_dz = dz
+            self._on_wire(
+                proto.encode_ack(
+                    proto.AckFrame(
+                        seq,
+                        cmd_id,
+                        proto.ACK_OK,
+                        (round(vx * 100.0), round(wz * 100.0), round(dz * 1000.0), 0),
+                    )
+                )
+            )
         elif cmd_id == proto.ACT_ARM_TELEOP:
             self.armed = arg_u8 != 0
             if not self.armed:
